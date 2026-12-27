@@ -1,10 +1,9 @@
-//! Панель LootTrack: второе окно с полным набором функций старого Tkinter-UI.
-//!
-//! Разделы: неизвестные трофеи, база цен, история сессий, аналитика,
-//! настройки. Все правки уходят движку командами v2 с `id`; ответы `result`
-//! возвращаются в [`PanelState::apply_result`] и обновляют списки. Данные
-//! неизвестных берутся из снимка `stats` — движок сам присылает новый снимок
-//! после любой мутации.
+//! Панель LootTrack: единое окно со всеми разделами (неизвестные трофеи,
+//! цены, история сессий, текущая сессия, аналитика, настройки). Все правки
+//! уходят движку командами v2 с `id`; ответы `result` возвращаются в
+//! [`PanelState::apply_result`] и обновляют списки. Данные неизвестных и
+//! текущей сессии берутся из снимка `stats` — движок сам присылает новый
+//! снимок после любой мутации.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,8 +14,10 @@ use serde_json::{Value, json};
 use crate::hud;
 use crate::theme::Theme;
 
-pub const WIDTH: f32 = 1000.0;
-pub const HEIGHT: f32 = 700.0;
+/// Единый размер окна панели для всех вкладок (включая «Текущую сессию» и
+/// встроенную «Аналитику» — бывший размер окна аналитики 1160×780).
+pub const WIDTH: f32 = 1160.0;
+pub const HEIGHT: f32 = 780.0;
 
 // Палитра панели в стиле OpenCode: тёмный плоский фон, нейтральные поверхности,
 // белый акцент, без «стеклянных» градиентов.
@@ -29,7 +30,6 @@ const OK: Color = Color { r: 0.32, g: 0.76, b: 0.50, a: 1.0 };
 const DANGER: Color = Color { r: 0.89, g: 0.33, b: 0.30, a: 1.0 };
 const WARN: Color = Color { r: 0.85, g: 0.65, b: 0.26, a: 1.0 };
 const BTN_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
-const TRACK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 
 const TITLE: TextStyle = TextStyle::new(19.0, 700.0);
 const SECTION: TextStyle = TextStyle::new(12.0, 600.0);
@@ -41,6 +41,8 @@ pub enum Section {
     Unknown,
     Prices,
     History,
+    /// Текущая сессия (или сохранённая, открытая кнопкой «Просмотр»).
+    Session,
     Analytics,
     Settings,
 }
@@ -52,10 +54,11 @@ impl Default for Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 5] = [
+    pub const ALL: [Section; 6] = [
         Section::Unknown,
         Section::Prices,
         Section::History,
+        Section::Session,
         Section::Analytics,
         Section::Settings,
     ];
@@ -65,6 +68,7 @@ impl Section {
             Section::Unknown => "Неизвестные",
             Section::Prices => "Цены",
             Section::History => "Сессии",
+            Section::Session => "Текущая сессия",
             Section::Analytics => "Аналитика",
             Section::Settings => "Настройки",
         }
@@ -395,24 +399,6 @@ pub fn session_detail_from_payload(session: &Value) -> Option<SessionDetail> {
     })
 }
 
-pub struct AnalyticsData {
-    pub sessions: i64,
-    pub total: i64,
-    pub gold: i64,
-    pub items_value: i64,
-    pub seconds: i64,
-    pub per_hour: i64,
-    pub gold_per_hour: i64,
-    pub exp: i64,
-    pub exp_per_hour: i64,
-    pub kills: i64,
-    pub monsters: Vec<(String, i64)>,
-    pub locations: Vec<(String, i64, i64, i64, i64)>,
-    pub items: Vec<(String, i64, i64)>,
-    /// (подпись периода, итого, золото, секунды)
-    pub buckets: Vec<(String, i64, i64, i64)>,
-}
-
 #[derive(Default)]
 pub struct PanelState {
     pub section: Section,
@@ -457,18 +443,14 @@ pub struct PanelState {
     pub price_shown: i64,
     pub price_sort: PriceSort,
     pub alias_rows: Vec<(String, String)>,
-    // История.
+    // История и текущая сессия.
     pub session_rows: Vec<SessionRow>,
-    /// Открытое модальное окно сессии (текущей или сохранённой).
+    /// Сессия на вкладке «Текущая сессия»: живая (current = true, обновляется
+    /// на каждом снимке `stats`) или сохранённая (открыта «Просмотром»).
     pub session_view: Option<SessionDetail>,
-    // Аналитика.
-    pub analytics_days: TextEdit,
-    pub analytics_location: TextEdit,
-    pub analytics_group: String,
-    pub analytics_items: bool,
-    pub analytics_loc_pick: bool,
-    pub analytics_locations: Vec<String>,
-    pub analytics: Option<AnalyticsData>,
+    /// Нужно перечитать встроенную аналитику после успешной мутации
+    /// (`delete_session`, `clear_history`, смена профиля) — обрабатывает `hud.rs`.
+    pub analytics_stale: bool,
     // Настройки.
     pub cfg_interval: TextEdit,
     pub cfg_autosave: TextEdit,
@@ -859,10 +841,30 @@ pub fn request(s: &mut crate::hud::State, name: &str, data: Option<Value>) {
     }
 }
 
-/// Открывает панель с модальным окном «Текущая сессия» по последнему снимку
-/// `stats` (кнопка «Предметы» на HUD). Дальше окно обновляется на каждом `stats`.
+/// «Открыть предметы» (кнопка HUD): открывает панель на вкладке «Текущая
+/// сессия» по последнему снимку `stats` (обновляется на каждом `stats`).
 pub fn open_current(s: &mut crate::hud::State) {
+    s.panel.section = Section::Session;
+    s.panel.error.clear();
+    s.panel.status.clear();
+    s.panel.confirm = None;
+    s.panel.profiles_open = false;
+    s.panel.profile_rename = None;
     s.panel.session_view = Some(SessionDetail::from_stats(&s.stats));
+    crate::open_panel();
+}
+
+/// «Аналитика и история» (HUD/трей): открывает панель на вкладке «Аналитика»
+/// и запрашивает свежие данные (окно аналитики встроено в панель).
+pub fn open_analytics(s: &mut crate::hud::State) {
+    s.panel.section = Section::Analytics;
+    s.panel.error.clear();
+    s.panel.status.clear();
+    s.panel.confirm = None;
+    s.panel.profiles_open = false;
+    s.panel.profile_rename = None;
+    s.panel.session_view = None;
+    crate::analytics_window::request_refresh(s);
     crate::open_panel();
 }
 
@@ -888,19 +890,13 @@ pub fn select(s: &mut crate::hud::State, section: Section) {
         Section::History => {
             request(s, "get_sessions", None);
         }
+        Section::Session => {
+            // Вкладка «Текущая сессия» показывает живую сессию из снимка stats.
+            s.panel.session_view = Some(SessionDetail::from_stats(&s.stats));
+        }
         Section::Analytics => {
-            let days = num(&s.panel.analytics_days.text);
-            let group = if s.panel.analytics_group.is_empty() {
-                "month".to_string()
-            } else {
-                s.panel.analytics_group.clone()
-            };
-            let location = s.panel.analytics_location.text.trim().to_string();
-            request(
-                s,
-                "get_analytics",
-                Some(json!({ "days": days, "group": group, "location": location })),
-            );
+            // Встроенная аналитика: те же данные, что раньше грузило окно.
+            crate::analytics_window::request_refresh(s);
         }
         Section::Settings => {
             request(s, "get_settings", None);
@@ -1037,92 +1033,6 @@ fn parse_unknown_history(data: &Value) -> Vec<UnknownHistoryRow> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn parse_analytics(data: &Value) -> AnalyticsData {
-    let field = |key: &str| data.get(key).and_then(Value::as_i64).unwrap_or(0);
-    let locations = data
-        .get("locations")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let obj = row.as_object()?;
-                    let num = |key: &str| obj.get(key).and_then(Value::as_i64).unwrap_or(0);
-                    Some((
-                        obj.get("location").and_then(Value::as_str).unwrap_or_default().to_string(),
-                        num("seconds"),
-                        num("total"),
-                        num("gold"),
-                        num("items_value"),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let items = data
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let row = row.as_array()?;
-                    let name = row.first()?.as_str()?;
-                    Some((
-                        name.to_string(),
-                        row.get(1).and_then(Value::as_i64).unwrap_or(0),
-                        row.get(2).and_then(Value::as_i64).unwrap_or(0),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let buckets = data
-        .get("buckets")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let obj = row.as_object()?;
-                    Some((
-                        obj.get("label").and_then(Value::as_str).unwrap_or_default().to_string(),
-                        obj.get("total").and_then(Value::as_i64).unwrap_or(0),
-                        obj.get("gold").and_then(Value::as_i64).unwrap_or(0),
-                        obj.get("seconds").and_then(Value::as_i64).unwrap_or(0),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let monsters = data
-        .get("monsters")
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let row = row.as_array()?;
-                    let name = row.first()?.as_str()?;
-                    Some((name.to_string(), row.get(1).and_then(Value::as_i64).unwrap_or(0)))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    AnalyticsData {
-        sessions: field("sessions"),
-        total: field("total"),
-        gold: field("gold"),
-        items_value: field("items_value"),
-        seconds: field("seconds"),
-        per_hour: field("per_hour"),
-        gold_per_hour: field("gold_per_hour"),
-        exp: field("exp"),
-        exp_per_hour: field("exp_per_hour"),
-        kills: field("kills"),
-        monsters,
-        locations,
-        items,
-        buckets,
-    }
 }
 
 /// Заполняет поля настроек из вложенного словаря `settings`.
@@ -1372,8 +1282,20 @@ impl PanelState {
                 self.unknown_price.text.clear();
                 self.unknown_slots = 0;
                 self.session_rows.clear();
-                self.analytics = None;
-                self.analytics_locations.clear();
+                if self.session_view.as_ref().is_some_and(|v| !v.current) {
+                    self.session_view = None;
+                }
+                // Встроенная аналитика должна перечитаться под новый профиль.
+                self.analytics_stale = true;
+            }
+            "clear_unknown" => {
+                if data.get("history_cleared").is_some() {
+                    self.unknown_history.clear();
+                    self.unknown_suggestions.clear();
+                    self.status = "неизвестные и история очищены".to_string();
+                }
+                // Перечитываем историю неизвестных из движка (и после полной очистки тоже).
+                self.queue_follow_up("get_unknowns", "get_unknowns", None);
             }
             "get_unknowns" => self.unknown_history = parse_unknown_history(data),
             "get_price_suggestions" => self.unknown_suggestions = parse_price_suggestions(data),
@@ -1399,22 +1321,11 @@ impl PanelState {
             "get_sessions" => self.session_rows = parse_session_rows(data),
             "get_session" => {
                 self.session_view = data.get("session").and_then(session_detail_from_payload);
-            }
-            "get_analytics" => {
-                self.analytics_locations = data
-                    .get("locations")
-                    .and_then(Value::as_array)
-                    .map(|rows| {
-                        rows.iter()
-                            .filter_map(|row| {
-                                row.get("location")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.analytics = Some(parse_analytics(data));
+                // «Просмотр» открывает сохранённую сессию во вкладке «Текущая сессия».
+                self.section = Section::Session;
+                self.error.clear();
+                self.status.clear();
+                self.confirm = None;
             }
             "get_settings" => {
                 if let Some(sounds) = data.get("sounds").and_then(Value::as_array) {
@@ -1489,10 +1400,19 @@ impl PanelState {
                 if data.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
                     // Список сессий обновляем только после успешного удаления.
                     self.queue_follow_up("get_sessions", "get_sessions", None);
+                    if self.session_view.as_ref().is_some_and(|v| !v.current) {
+                        self.session_view = None;
+                    }
+                    // Удалённая сессия должна исчезнуть и из встроенной аналитики.
+                    self.analytics_stale = true;
                 }
             }
             "clear_history" => {
                 self.queue_follow_up("get_sessions", "get_sessions", None);
+                if self.session_view.as_ref().is_some_and(|v| !v.current) {
+                    self.session_view = None;
+                }
+                self.analytics_stale = true;
             }
             "export_session" => {
                 let path = data.get("path").and_then(Value::as_str).unwrap_or("");
@@ -1602,7 +1522,7 @@ fn display_cmd(cmd: &str) -> &str {
 /// Команда и данные, которые отправляет подтверждение модалки.
 fn confirm_action_request(action: &ConfirmAction) -> (&'static str, Option<Value>) {
     match action {
-        ConfirmAction::ClearUnknown => ("clear_unknown", None),
+        ConfirmAction::ClearUnknown => ("clear_unknown", Some(json!({ "history": true }))),
         ConfirmAction::ClearAliases => ("clear_aliases", None),
         ConfirmAction::ResetSettings => ("reset_settings", None),
         ConfirmAction::DeletePrice(name) => ("delete_price", Some(json!({ "name": name }))),
@@ -1825,10 +1745,10 @@ fn unknown_view(s: &State) -> El {
     left = left.child(
         row().w_full().gap(10.0).child(
             btn("unknown-clear", "Очистить все", DANGER)
-                .help("Убрать все неизвестные трофеи из текущей сессии")
+                .help("Очистить все неизвестные: текущую сессию, историю и упоминания в сохранённых сессиях (с подтверждением)")
                 .on_press(|s: &mut State| {
                     s.panel.confirm = Some(Confirm {
-                        question: "Убрать все неизвестные трофеи из текущей сессии?".to_string(),
+                        question: "Очистить все неизвестные — текущую сессию и историю неизвестных? Упоминания в сохранённых сессиях тоже будут убраны.".to_string(),
                         action: ConfirmAction::ClearUnknown,
                     });
                 }),
@@ -2475,349 +2395,6 @@ fn history_view(s: &State) -> El {
     root
 }
 
-fn request_analytics(s: &mut State) {
-    let days = num(&s.panel.analytics_days.text);
-    let group = if s.panel.analytics_group.is_empty() {
-        "month".to_string()
-    } else {
-        s.panel.analytics_group.clone()
-    };
-    let location = s.panel.analytics_location.text.trim().to_string();
-    request(
-        s,
-        "get_analytics",
-        Some(json!({ "days": days, "group": group, "location": location })),
-    );
-}
-
-fn analytics_view(s: &State) -> El {
-    let p = &s.panel;
-    let group_button = |key: &str, label: &str, group: &str| {
-        let group = group.to_string();
-        let current = if p.analytics_group.is_empty() {
-            "month"
-        } else {
-            p.analytics_group.as_str()
-        };
-        let active = current == group;
-        btn(key, label, if active { GOLD } else { DIM }).on_press(move |s: &mut State| {
-            s.panel.analytics_group = group.clone();
-            request_analytics(s);
-        })
-    };
-    let location_label = {
-        let current = p.analytics_location.text.trim();
-        if current.is_empty() {
-            "Локация: все".to_string()
-        } else {
-            format!("Локация: {current}")
-        }
-    };
-    let mut root = col()
-        .key("analytics-section")
-        .gap(8.0)
-        .child(
-            btn("open-analytics-window-inline", "Открыть окно «Аналитика и история»", GOLD)
-                .help("Отдельное немодальное окно: обзор, сессии, трофеи, монстры, локации и экспорт CSV/JSON")
-                .on_press(|_: &mut State| crate::open_analytics_window()),
-        )
-        .child(
-            row()
-                .key("analytics-filter")
-                .gap(8.0)
-                .items_center()
-                .child(text("Период:").font(SECTION).color(DIM))
-                .child(
-                    btn("period-7", "7 дн", DIM).on_press(|s: &mut State| {
-                        s.panel.analytics_days.text = "7".to_string();
-                        request_analytics(s);
-                    }),
-                )
-                .child(
-                    btn("period-30", "30 дн", DIM).on_press(|s: &mut State| {
-                        s.panel.analytics_days.text = "30".to_string();
-                        request_analytics(s);
-                    }),
-                )
-                .child(
-                    btn("period-90", "90 дн", DIM).on_press(|s: &mut State| {
-                        s.panel.analytics_days.text = "90".to_string();
-                        request_analytics(s);
-                    }),
-                )
-                .child(
-                    btn("period-365", "Год", DIM).on_press(|s: &mut State| {
-                        s.panel.analytics_days.text = "365".to_string();
-                        request_analytics(s);
-                    }),
-                )
-                .child(
-                    btn("period-all", "Всё", DIM).on_press(|s: &mut State| {
-                        s.panel.analytics_days.text = "0".to_string();
-                        request_analytics(s);
-                    }),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    btn("analytics-loc-btn", &location_label, DIM).on_press(|s: &mut State| {
-                        s.panel.analytics_loc_pick = !s.panel.analytics_loc_pick;
-                    }),
-                )
-                .child(
-                    btn(
-                        "analytics-items-btn",
-                        "Трофеи",
-                        if p.analytics_items { GOLD } else { DIM },
-                    )
-                    .on_press(|s: &mut State| {
-                        s.panel.analytics_items = !s.panel.analytics_items;
-                        request_analytics(s);
-                    }),
-                ),
-        )
-        .child(
-            row()
-                .key("analytics-group")
-                .gap(6.0)
-                .child(group_button("group-day", "День", "day"))
-                .child(group_button("group-week", "Неделя", "week"))
-                .child(group_button("group-month", "Месяц", "month"))
-                .child(group_button("group-year", "Год", "year")),
-        );
-    if p.analytics_loc_pick {
-        let mut picker = col()
-            .key("analytics-loc-picker")
-            .w_full()
-            .gap(4.0)
-            .padding(10.0)
-            .radius(8.0)
-            .fill(CARD)
-            .child(text("Фильтр по локации").font(SECTION).color(DIM))
-            .child(
-                btn("loc-all", "Все локации", DIM).on_press(|s: &mut State| {
-                    s.panel.analytics_location.text.clear();
-                    s.panel.analytics_loc_pick = false;
-                    request_analytics(s);
-                }),
-            );
-        for name in p.analytics_locations.iter().take(40) {
-            let pick = name.clone();
-            picker.push_child(
-                btn(&format!("loc-{name}"), name, GOLD).on_press(move |s: &mut State| {
-                    s.panel.analytics_location.text = pick.clone();
-                    s.panel.analytics_loc_pick = false;
-                    request_analytics(s);
-                }),
-            );
-        }
-        root.push_child(picker);
-    }
-    if p.analytics_items {
-        return items_view(s);
-    }
-    if let Some(data) = &p.analytics {
-        let mut summary_rows = vec![
-            text(format!(
-                "{} · всего {} · Золото {}",
-                plural(data.sessions, "сессия", "сессии", "сессий"),
-                hud::money(data.total),
-                hud::money(data.gold)
-            ))
-            .font(BODY)
-            .color(TEXT),
-            text(format!(
-                "трофеи {}  · в час {}  · золото/час {} ",
-                hud::money(data.items_value),
-                hud::money(data.per_hour),
-                hud::money(data.gold_per_hour)
-            ))
-            .font(BODY)
-            .color(TEXT),
-        ];
-        if s.stats.exp_enabled {
-            summary_rows.push(
-                text(format!(
-                    "опыт {} · опыт/час {} · убито монстров {}",
-                    hud::money(data.exp),
-                    hud::money(data.exp_per_hour),
-                    hud::money(data.kills)
-                ))
-                .font(BODY)
-                .color(TEXT),
-            );
-        }
-        summary_rows.push(text(format!("время {}", hud::duration(data.seconds))).font(SECTION).color(DIM));
-        root.push_child(settings_card("analytics-summary", "ИТОГО ЗА ПЕРИОД", summary_rows));
-        if !data.buckets.is_empty() {
-            root.push_child(text("По периодам").font(SECTION).color(DIM));
-            let max_total = data.buckets.iter().map(|b| b.1).max().unwrap_or(1).max(1);
-            let bar_max = (WIDTH - 60.0).max(100.0);
-            for (label, total, gold, seconds) in &data.buckets {
-                let width = bar_max * (*total as f32 / max_total as f32).clamp(0.0, 1.0);
-                root.push_child(
-                    col()
-                        .key(format!("bucket-{label}"))
-                        .gap(2.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .items_center()
-                                .child(text(label.clone()).font(SECTION).color(TEXT))
-                                .child(el().grow(1.0))
-                                .child(text(format!("{} ", hud::money(*total))).font(SECTION).color(GOLD))
-                                .child(text(format!(" ({} , {})", hud::money(*gold), hud::duration(*seconds))).font(SECTION).color(DIM)),
-                        )
-                        .child(
-                            el()
-                                .w_full()
-                                .h(6.0)
-                                .radius(3.0)
-                                .fill(TRACK)
-                                .child(
-                                    el()
-                                        .h(6.0)
-                                        .w(width)
-                                        .radius(3.0)
-                                        .fill(GOLD),
-                                ),
-                        ),
-                );
-            }
-        }
-        root.push_child(text("По локациям").font(SECTION).color(DIM));
-        for (location, seconds, total, gold, items_value) in &data.locations {
-            root.push_child(
-                text(format!(
-                    "{location}: {}  · золото {} · трофеи {} · {}",
-                    hud::money(*total),
-                    hud::money(*gold),
-                    hud::money(*items_value),
-                    hud::duration(*seconds)
-                ))
-                .font(BODY)
-                .color(TEXT)
-                .key(format!("analytics-loc-{location}")),
-            );
-        }
-        root.push_child(text("Топ трофеев").font(SECTION).color(DIM));
-        for (name, qty, value) in &data.items {
-            root.push_child(
-                text(format!("{name} ×{qty} — {}", hud::money(*value)))
-                    .font(BODY)
-                    .color(TEXT)
-                    .key(format!("analytics-item-{name}")),
-            );
-        }
-        if s.stats.exp_enabled && !data.monsters.is_empty() {
-            root.push_child(text("Убитые монстры").font(SECTION).color(DIM));
-            for (name, qty) in &data.monsters {
-                root.push_child(
-                    text(format!("{name} ×{qty}"))
-                        .font(BODY)
-                        .color(TEXT)
-                        .key(format!("analytics-monster-{name}")),
-                );
-            }
-        }
-    }
-    root
-}
-
-fn items_view(s: &State) -> El {
-    let p = &s.panel;
-    let mut root = col().key("items-section").gap(8.0).child(
-        row()
-            .gap(6.0)
-            .items_center()
-            .child(text("Период:").font(SECTION).color(DIM))
-            .child(btn("items-7", "7 дн", DIM).on_press(|s: &mut State| {
-                s.panel.analytics_days.text = "7".to_string();
-                request_analytics(s);
-            }))
-            .child(btn("items-30", "30 дн", DIM).on_press(|s: &mut State| {
-                s.panel.analytics_days.text = "30".to_string();
-                request_analytics(s);
-            }))
-            .child(btn("items-90", "90 дн", DIM).on_press(|s: &mut State| {
-                s.panel.analytics_days.text = "90".to_string();
-                request_analytics(s);
-            }))
-            .child(btn("items-year", "Год", DIM).on_press(|s: &mut State| {
-                s.panel.analytics_days.text = "365".to_string();
-                request_analytics(s);
-            }))
-            .child(btn("items-all", "Всё", DIM).on_press(|s: &mut State| {
-                s.panel.analytics_days.text = "0".to_string();
-                request_analytics(s);
-            }))
-            .child(el().grow(1.0))
-            .child(
-                btn("items-back", "← К локациям", GOLD).on_press(|s: &mut State| {
-                    s.panel.analytics_items = false;
-                    request_analytics(s);
-                }),
-            ),
-    );
-    if let Some(data) = &p.analytics {
-        let total_qty: i64 = data.items.iter().map(|(_, qty, _)| *qty).sum();
-        let unique = data.items.len() as i64;
-        // Ответ аналитики отдаёт только топ-50 трофеев; полная стоимость — в items_value.
-        let top_note = if data.items.len() >= 50 { "топ-50: " } else { "" };
-        root.push_child(settings_card(
-            "items-summary",
-            "ИТОГО ПО ТРОФЕЯМ",
-            vec![
-                text(format!(
-                    "{}{} · {} шт · стоимость {}",
-                    top_note,
-                    plural(unique, "вид", "вида", "видов"),
-                    total_qty,
-                    hud::money(data.items_value)
-                ))
-                .font(BODY)
-                .color(TEXT),
-                text("локация не учитывается: в сессиях хранятся только общие итоги по трофеям")
-                    .font(SECTION)
-                    .color(DIM),
-            ],
-        ));
-        if data.items.is_empty() {
-            root.push_child(text("за период нет поднятых трофеев").font(SECTION).color(DIM));
-        }
-        let max_value = data.items.iter().map(|(_, _, v)| *v).max().unwrap_or(1).max(1);
-        let bar_max = (WIDTH - 60.0).max(100.0);
-        for (name, qty, value) in data.items.iter().take(40) {
-            let width = bar_max * (*value as f32 / max_value as f32).clamp(0.0, 1.0);
-            root.push_child(
-                col()
-                    .key(format!("item-{name}"))
-                    .gap(2.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .items_center()
-                            .child(text(name.clone()).font(BODY).color(TEXT))
-                            .child(el().grow(1.0))
-                            .child(
-                                text(format!("×{qty} — {}", hud::money(*value)))
-                                    .font(BODY)
-                                    .color(GOLD),
-                            ),
-                    )
-                    .child(
-                        el()
-                            .w_full()
-                            .h(6.0)
-                            .radius(3.0)
-                            .fill(TRACK)
-                            .child(el().h(6.0).w(width).radius(3.0).fill(GOLD)),
-                    ),
-            );
-        }
-    }
-    root
-}
-
 fn threshold_field(edit: &TextEdit, width: f32) -> El {
     field("tier-threshold", edit, width).on_edit(|s: &mut State| {
         hud::format_money_input(&mut s.panel.new_threshold);
@@ -2929,20 +2506,21 @@ fn trophies_summary(detail: &SessionDetail) -> String {
     )
 }
 
-/// Модальное окно «Текущая сессия» / «Сохранённая сессия»: итоги и список,
-/// где сначала идут неопознанные трофеи («Не опознано: N шт»), затем таблица
-/// «Предмет | Кол-во | Цена | Сумма» и убитые монстры.
-fn session_modal(s: &State) -> El {
-    let Some(detail) = s.panel.session_view.as_ref() else {
-        return el().key("session-empty");
+/// Вкладка «Текущая сессия»: живая сессия (обновляется на каждом `stats`) или
+/// сохранённая, открытая кнопкой «Просмотр» в «Сессиях». Всё внутри единого
+/// окна панели, без модального окна поверх.
+fn session_tab_view(s: &State) -> El {
+    let live;
+    let detail = match s.panel.session_view.as_ref() {
+        Some(v) => v,
+        None => {
+            live = SessionDetail::from_stats(&s.stats);
+            &live
+        }
     };
     let dash = || "—".to_string();
     let money_or_dash = |value: Option<i64>| value.map(hud::money).unwrap_or_else(dash);
-    let mut list = col()
-        .key("session-items")
-        .w_full()
-        .gap(2.0)
-        .scroll(ScrollSpec { stick_bottom: false });
+    let mut list = col().key("session-items").w_full().gap(2.0);
     for block in session_block_order(detail, s.stats.exp_enabled) {
         match block {
             SessionBlock::Unknown => {
@@ -3085,42 +2663,44 @@ fn session_modal(s: &State) -> El {
     let exp_total = format!("Опыт: {}", opt_money(detail.exp));
     let exp_rate = format!("Опыт в час: {}", opt_money(detail.exp_per_hour));
     let kills_text = format!("Убито монстров: {}", opt_money(kills_total));
-    let mut card = col()
-        .key("session-card")
-        .w(680.0)
-        .max_h(500.0)
+
+    let mut head = row()
+        .key("session-title-row")
+        .w_full()
+        .items_center()
         .gap(8.0)
-        .padding(12.0)
-        .radius(10.0)
-        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .child(text(detail.title.clone()).font(BODY).color(TEXT))
-                .child(el().grow(1.0))
-                .child(
-                    btn("session-close", "×", DIM)
-                        .help("Закрыть окно сессии")
-                        .on_press(|s: &mut State| {
-                            s.panel.session_view = None;
-                        }),
-                ),
-        )
-        .child(text(subtitle).font(SECTION).color(DIM))
-        .child(
-            row()
-                .key("session-totals")
-                .w_full()
-                .gap(16.0)
-                .items_center()
-                .child(text(total).font(BODY).color(GOLD))
-                .child(text(gold).font(BODY).color(TEXT))
-                .child(text(items_value).font(BODY).color(TEXT)),
+            text(if detail.current {
+                "Обновляется автоматически по мере фарма".to_string()
+            } else {
+                detail.title.clone()
+            })
+            .font(BODY)
+            .color(TEXT)
+            .grow(1.0),
         );
+    if !detail.current {
+        head = head.child(
+            btn("session-live-btn", "Текущая сессия", GOLD)
+                .help("Вернуться к текущей (живой) сессии")
+                .on_press(|s: &mut State| {
+                    s.panel.session_view = Some(SessionDetail::from_stats(&s.stats));
+                }),
+        );
+    }
+    let mut summary = vec![head, text(subtitle).font(SECTION).color(DIM)];
+    summary.push(
+        row()
+            .key("session-totals")
+            .w_full()
+            .gap(16.0)
+            .items_center()
+            .child(text(total).font(BODY).color(GOLD))
+            .child(text(gold).font(BODY).color(TEXT))
+            .child(text(items_value).font(BODY).color(TEXT)),
+    );
     if s.stats.exp_enabled {
-        card = card.child(
+        summary.push(
             row()
                 .key("session-exp-totals")
                 .w_full()
@@ -3131,22 +2711,24 @@ fn session_modal(s: &State) -> El {
                 .child(text(kills_text).font(BODY).color(TEXT)),
         );
     }
-    let card = card.child(list.max_h(320.0));
-    col()
-        .key("session-overlay")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .items_center()
-        .justify_center()
-        .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
-        .child(card)
+    let mut root = col().key("session-section").w_full().gap(8.0);
+    root.push_child(panel_card(
+        "session-summary",
+        if detail.current { "ТЕКУЩАЯ СЕССИЯ" } else { "СОХРАНЁННАЯ СЕССИЯ" },
+        summary,
+    ));
+    root.push_child(panel_card(
+        "session-items-card",
+        "ПРЕДМЕТЫ И МОНСТРЫ",
+        vec![list],
+    ));
+    root
 }
 
-/// Доступ к модалке сессии для unit-тестов (проверка сборки view без Cx).
+/// Доступ к вкладке сессии для unit-тестов (проверка сборки view без Cx).
 #[cfg(test)]
-pub(crate) fn session_modal_for_test(s: &crate::hud::State) -> El {
-    session_modal(s)
+pub(crate) fn session_tab_for_test(s: &crate::hud::State) -> El {
+    session_tab_view(s)
 }
 
 fn picker_modal(s: &State) -> El {
@@ -3847,7 +3429,7 @@ fn settings_view(s: &State) -> El {
         "ИНТЕРФЕЙС",
         vec![
             scale_row,
-            text("Масштаб 50–150% с шагом 10%; действует на HUD, панель и окно аналитики")
+            text("Масштаб 50–150% с шагом 10%; действует на HUD и панель (все вкладки)")
                 .font(SECTION)
                 .color(DIM),
         ],
@@ -4219,27 +3801,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let nav = Section::ALL
         .into_iter()
         .map(|section| {
-            // «Аналитика» в панели — не раздел со старой сводкой, а кнопка
-            // открытия отдельного окна «Аналитика и история».
-            let opens_window = section == Section::Analytics;
-            let active = !opens_window && p.section == section;
-            let help = if opens_window {
-                "Открыть окно «Аналитика и история»".to_string()
-            } else {
-                format!("Открыть раздел «{}»", section.label())
-            };
+            let active = p.section == section;
             btn(
                 &format!("nav-{}", section.label()),
                 section.label(),
                 if active { GOLD } else { DIM },
             )
-            .help(help)
+            .help(format!("Открыть раздел «{}»", section.label()))
             .on_press(move |s: &mut State| {
-                if opens_window {
-                    crate::open_analytics_window();
-                } else {
-                    select(s, section);
-                }
+                select(s, section);
             })
         })
         .collect::<Vec<_>>();
@@ -4284,7 +3854,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Section::Unknown => unknown_view(s),
         Section::Prices => prices_view(s),
         Section::History => history_view(s),
-        Section::Analytics => analytics_view(s),
+        Section::Session => session_tab_view(s),
+        Section::Analytics => crate::analytics_window::embedded_view(s),
         Section::Settings => settings_view(s),
     };
     // Содержимое разделов бывает длинным (500+ цен, история): прокручиваем,
@@ -4331,9 +3902,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if p.picker.is_some() {
         root.push_child(picker_modal(s));
-    }
-    if p.session_view.is_some() {
-        root.push_child(session_modal(s));
     }
     if p.profiles_open {
         root.push_child(profiles_modal(s));
@@ -4545,20 +4113,72 @@ mod tests {
         assert_eq!(s.panel.session_rows.len(), 1);
         assert_eq!(s.panel.session_rows[0].total, 5000);
 
-        s.panel.pending.push((2, "get_analytics".to_string()));
+        // «Просмотр» открывает сохранённую сессию во вкладке «Текущая сессия».
+        s.panel.section = Section::History;
+        s.panel.pending.push((2, "get_session".to_string()));
         s.panel.apply_result(
             2,
             true,
-            &json!({"sessions": 1, "total": 5000, "gold": 4000, "items_value": 1000,
-                "seconds": 600, "per_hour": 30000,
-                "locations": [{"location": "Пещеры", "seconds": 600, "total": 5000, "gold": 4000, "items_value": 1000}],
-                "items": [["Морион", 2, 19800]]}),
+            &json!({"session": {
+                "saved_at": "2026-12-12T10:00:00", "location": "Пещеры",
+                "elapsed_seconds": 600, "total": 5000, "gold_picked": 4000,
+                "items_value": 1000, "items": {"Морион": 2}, "unknown": {},
+                "event_log": [{"type": "item", "name": "Морион", "quantity": 2, "total": 19800}]
+            }}),
             "",
         );
-        let data = s.panel.analytics.expect("analytics");
-        assert_eq!(data.sessions, 1);
-        assert_eq!(data.locations[0].0, "Пещеры");
-        assert_eq!(data.items[0], ("Морион".to_string(), 2, 19800));
+        assert_eq!(s.panel.section, Section::Session);
+        let saved = s.panel.session_view.as_ref().expect("сохранённая сессия");
+        assert!(!saved.current);
+        assert_eq!(saved.location, "Пещеры");
+        assert_eq!(saved.total, 5000);
+
+        // Удаление сессии помечает встроенную аналитику устаревшей и убирает
+        // сохранённую сессию из вкладки «Текущая сессия».
+        s.panel.pending.push((3, "delete_session".to_string()));
+        s.panel.apply_result(3, true, &json!({"deleted": true, "file": "a.json", "reset": false}), "");
+        assert!(s.panel.analytics_stale);
+        assert!(s.panel.session_view.is_none());
+    }
+
+    #[test]
+    fn clear_unknown_history_response_and_session_navigation() {
+        let mut s = state();
+        s.panel.unknown_history = vec![UnknownHistoryRow {
+            name: "Шкура".to_string(),
+            qty: 2,
+            last_date: "2026-12-01 10:00".to_string(),
+            sessions: 1,
+        }];
+        s.panel.unknown_suggestions = vec![("Шкура".to_string(), 100)];
+        s.panel.pending.push((1, "clear_unknown".to_string()));
+        s.panel.apply_result(1, true, &json!({"cleared": 3, "history_cleared": 2}), "");
+        assert!(s.panel.unknown_history.is_empty());
+        assert!(s.panel.unknown_suggestions.is_empty());
+        assert_eq!(s.panel.status, "неизвестные и история очищены");
+        // Без флага history — прежний статус, история не трогается локально.
+        s.panel.unknown_history = vec![UnknownHistoryRow {
+            name: "Шкура".to_string(),
+            qty: 2,
+            last_date: "2026-12-01 10:00".to_string(),
+            sessions: 1,
+        }];
+        s.panel.pending.push((2, "clear_unknown".to_string()));
+        s.panel.apply_result(2, true, &json!({"cleared": 1}), "");
+        assert_eq!(s.panel.status, "неизвестные очищены");
+        assert_eq!(s.panel.unknown_history.len(), 1);
+
+        // «Текущая сессия»: переключение на вкладку заполняет живую сессию,
+        // «Аналитика» — запрашивает get_analytics_full.
+        select(&mut s, Section::Session);
+        assert_eq!(s.panel.section, Section::Session);
+        let live = s.panel.session_view.as_ref().expect("живая сессия");
+        assert!(live.current);
+        select(&mut s, Section::Analytics);
+        assert_eq!(s.panel.section, Section::Analytics);
+        assert!(s.panel.session_view.is_none());
+        // Движка нет — request_refresh пишет ошибку в состояние аналитики.
+        assert_eq!(s.analytics_win.error, "движок не запущен");
     }
 
     #[test]
@@ -4936,25 +4556,35 @@ mod tests {
     }
 
     #[test]
-    fn analytics_parses_exp_and_monsters() {
-        let mut s = state();
-        s.panel.pending.push((3, "get_analytics".to_string()));
-        s.panel.apply_result(
-            3,
-            true,
-            &json!({"sessions": 1, "total": 10, "seconds": 60, "exp": 500,
-                "exp_per_hour": 30000, "kills": 4,
-                "monsters": [["Кабан", 3], ["Луговая Жужа", 1]]}),
-            "",
-        );
-        let data = s.panel.analytics.expect("analytics");
-        assert_eq!(data.exp, 500);
-        assert_eq!(data.exp_per_hour, 30000);
-        assert_eq!(data.kills, 4);
+    fn panel_navigation_sections_and_open_helpers() {
+        // Разделы единого окна: «Текущая сессия» и «Аналитика» — обычные вкладки.
+        let labels: Vec<&str> = Section::ALL.iter().map(|s| s.label()).collect();
         assert_eq!(
-            data.monsters,
-            vec![("Кабан".to_string(), 3), ("Луговая Жужа".to_string(), 1)]
+            labels,
+            vec!["Неизвестные", "Цены", "Сессии", "Текущая сессия", "Аналитика", "Настройки"]
         );
+        let mut s = state();
+        s.panel.section = Section::Unknown;
+        s.panel.profiles_open = true;
+        s.panel.confirm = Some(Confirm {
+            question: "?".to_string(),
+            action: ConfirmAction::ClearUnknown,
+        });
+        s.panel.session_view = Some(SessionDetail::from_stats(&s.stats));
+        crate::panel::open_current(&mut s);
+        assert_eq!(s.panel.section, Section::Session);
+        assert!(!s.panel.profiles_open);
+        assert!(s.panel.confirm.is_none());
+        assert!(s.panel.session_view.as_ref().is_some_and(|v| v.current));
+        crate::panel::open_analytics(&mut s);
+        assert_eq!(s.panel.section, Section::Analytics);
+        assert!(s.panel.session_view.is_none());
+        // Вкладка «Текущая сессия» строится и без сохранённой сессии (живая из stats).
+        s.panel.section = Section::Session;
+        s.panel.session_view = None;
+        let _ = session_tab_for_test(&s);
+        s.panel.section = Section::Analytics;
+        let _ = crate::analytics_window::embedded_view(&s);
     }
 
     #[test]
@@ -5231,7 +4861,10 @@ mod tests {
             confirm_action_request(&ConfirmAction::RemoveUnknown("Шкура".into())),
             ("remove_unknown", Some(json!({"name": "Шкура"})))
         );
-        assert_eq!(confirm_action_request(&ConfirmAction::ClearUnknown), ("clear_unknown", None));
+        assert_eq!(
+            confirm_action_request(&ConfirmAction::ClearUnknown),
+            ("clear_unknown", Some(json!({"history": true})))
+        );
         assert_eq!(confirm_action_request(&ConfirmAction::ClearAliases), ("clear_aliases", None));
         assert_eq!(confirm_action_request(&ConfirmAction::ResetSettings), ("reset_settings", None));
 
@@ -5467,7 +5100,7 @@ mod tests {
         s.panel.profiles_open = true;
         s.panel.profile_rename = Some(("p1".to_string(), TextEdit::default()));
         s.panel.alias_rows = vec![("марион".to_string(), "Морион".to_string())];
-        s.panel.analytics_locations = vec!["Пещеры".to_string()];
+        s.panel.analytics_stale = false;
         s.panel.price_rows = vec![("Морион".to_string(), 9900)];
         s.panel.price_total = 1;
         s.panel.session_rows = vec![SessionRow {
@@ -5504,7 +5137,7 @@ mod tests {
         assert_eq!(s.panel.price_total, 0);
         assert!(s.panel.session_rows.is_empty());
         assert!(s.panel.alias_rows.is_empty(), "синонимы прошлого профиля очищены");
-        assert!(s.panel.analytics_locations.is_empty());
+        assert!(s.panel.analytics_stale, "встроенная аналитика перечитается под новый профиль");
         // Переход в другой раздел закрывает меню профилей и форму переименования.
         assert!(s.panel.profiles_open);
         select(&mut s, Section::Prices);

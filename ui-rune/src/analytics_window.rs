@@ -1,19 +1,18 @@
-//! Отдельное немодальное окно «LootTrack — Аналитика и история».
+//! Аналитика «Аналитика и история», встроенная во вкладку единого окна панели.
 //!
-//! Живёт независимо от HUD и панели (shared-окно процесса), читает только
-//! сохранённые сессии через команды `get_analytics_full` и `export_analytics`.
-//! Вкладки: Обзор, Сессии, Трофеи, Монстры, Локации; сортировка таблиц
-//! клиентская, экспорт CSV/JSON — на стороне движка.
+//! Читает только сохранённые сессии через команды `get_analytics_full` и
+//! `export_analytics`. Подвкладки: Обзор, Сессии, Трофеи, Монстры, Локации;
+//! сортировка таблиц клиентская, экспорт CSV/JSON — на стороне движка.
+//! В таблице «Сессии» можно удалить сохранённую сессию (с подтверждением).
 
 use rune::tok::TextStyle;
-use rune::{Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune::{Color, El, ScrollSpec, TextEdit, col, el, row, text};
 use serde_json::{Value, json};
 
 use crate::hud::{self, State};
 
-// Палитра окна аналитики в стиле OpenCode: тёмный плоский фон, нейтральные
-// поверхности, белый акцент, без «стеклянных» градиентов.
-const AW_BG: Color = Color { r: 0.071, g: 0.071, b: 0.078, a: 1.0 };
+// Палитра встроенной аналитики в стиле OpenCode: нейтральные поверхности,
+// белый акцент, без «стеклянных» градиентов.
 const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.045 };
 const TEXT: Color = Color { r: 0.925, g: 0.925, b: 0.935, a: 1.0 };
 const DIM: Color = Color { r: 0.545, g: 0.545, b: 0.575, a: 1.0 };
@@ -27,7 +26,7 @@ const SECTION: TextStyle = TextStyle::new(12.0, 600.0);
 const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 const BTN: TextStyle = TextStyle::new(13.0, 600.0);
 
-/// Строка таблицы сессий в окне аналитики.
+/// Строка таблицы сессий во вкладке «Аналитика».
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionTableRow {
     pub file: String,
@@ -825,7 +824,8 @@ fn overview_view(w: &AnalyticsWindowState) -> El {
     out
 }
 
-fn sessions_view(w: &AnalyticsWindowState) -> El {
+fn sessions_view(s: &State) -> El {
+    let w = &s.analytics_win;
     let Some(d) = &w.data else {
         return panel_card("aw-sessions", "СЕССИИ", vec![empty_state("Нет данных — нажмите «Обновить»")]);
     };
@@ -851,9 +851,13 @@ fn sessions_view(w: &AnalyticsWindowState) -> El {
             .child(sort_header("sessions", SortKey::Gold, "Золото", Some(78.0), w))
             .child(sort_header("sessions", SortKey::Items, "Трофеи", Some(78.0), w))
             .child(sort_header("sessions", SortKey::Total, "Итог", Some(88.0), w))
-            .child(sort_header("sessions", SortKey::PerHour, "В час", Some(78.0), w)),
+            .child(sort_header("sessions", SortKey::PerHour, "В час", Some(78.0), w))
+            .child(text("Действия").font(SECTION).color(DIM).w(110.0).justify_end()),
     );
     for row_data in &rows {
+        let file_del = row_data.file.clone();
+        let date_q = row_data.date.clone();
+        let loc_q = row_data.location.clone();
         list.push_child(
             row()
                 .key(format!("session-row-{}", row_data.file))
@@ -867,7 +871,25 @@ fn sessions_view(w: &AnalyticsWindowState) -> El {
                 .child(cell_num(hud::money(row_data.gold_picked), 78.0, GOLD))
                 .child(cell_num(hud::money(row_data.items_value), 78.0, TEXT))
                 .child(cell_num(hud::money(row_data.total), 88.0, GOLD))
-                .child(cell_num(hud::money(row_data.per_hour), 78.0, TEXT)),
+                .child(cell_num(hud::money(row_data.per_hour), 78.0, TEXT))
+                .child(
+                    row()
+                        .w(110.0)
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            small_btn(&format!("aw-session-del-{}", row_data.file), "Удалить", DANGER)
+                                .help("Удалить сессию из истории и аналитики (с подтверждением)")
+                                .on_press(move |s: &mut State| {
+                                    s.panel.confirm = Some(crate::panel::Confirm {
+                                        question: format!(
+                                            "Удалить сессию {date_q} ({loc_q})? Она исчезнет из истории и аналитики."
+                                        ),
+                                        action: crate::panel::ConfirmAction::DeleteSession(file_del.clone()),
+                                    });
+                                }),
+                        ),
+                ),
         );
     }
     panel_card(
@@ -1028,13 +1050,10 @@ fn plural(n: i64, one: &'static str, few: &'static str, many: &'static str) -> S
     format!("{n} {form}")
 }
 
-/// Вид окна «Аналитика и история» (общий `Cx<State>`, shared-окно Rune).
-pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    cx.zoom(s.scale);
-    view_inner(s)
-}
-
-fn view_inner(s: &State) -> El {
+/// Встроенная аналитика внутри единого окна панели (вкладка «Аналитика»):
+/// бывшее содержимое отдельного окна «Аналитика и история» без оконной рамки,
+/// заголовка-перетаскивания и кнопки закрытия.
+pub fn embedded_view(s: &State) -> El {
     let w = &s.analytics_win;
     let status_color = if !w.error.is_empty() {
         DANGER
@@ -1049,23 +1068,14 @@ fn view_inner(s: &State) -> El {
         w.status.clone()
     };
 
-    let mut root = col()
-        .key("analytics-window")
-        .w_full()
-        .h_full()
-        .padding(14.0)
-        .gap(10.0)
-        .radius(18.0)
-        .fill(AW_BG)
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
-        .on_drag(|_: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::drag_analytics_window(*d));
+    let mut root = col().key("analytics-section").w_full().gap(8.0);
 
     let mut header = row()
         .key("aw-header")
         .w_full()
         .items_center()
         .gap(8.0)
-        .child(text("LOOTTRACK — АНАЛИТИКА И ИСТОРИЯ").font(TITLE).color(GOLD))
+        .child(text("АНАЛИТИКА И ИСТОРИЯ").font(TITLE).color(GOLD))
         .child(el().grow(1.0));
     if !status_text.is_empty() {
         let full = status_text.clone();
@@ -1073,7 +1083,7 @@ fn view_inner(s: &State) -> El {
             text(status_text)
                 .font(SECTION)
                 .color(status_color)
-                .w(300.0)
+                .w(360.0)
                 .truncate()
                 .help(full),
         );
@@ -1082,11 +1092,6 @@ fn view_inner(s: &State) -> El {
         btn("aw-refresh", "Обновить", DIM)
             .help("Перечитать аналитику сохранённых сессий")
             .on_press(|s: &mut State| request_refresh(s)),
-    );
-    header.push_child(
-        btn("aw-close", "×", DIM)
-            .help("Закрыть окно аналитики (LootTrack продолжит работу)")
-            .on_press(|_: &mut State, tx: &mut Tx| tx.close_window()),
     );
     root.push_child(header);
 
@@ -1246,20 +1251,14 @@ fn view_inner(s: &State) -> El {
         root.push_child(picker);
     }
 
-    let mut body = col()
-        .key("aw-body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(8.0)
-        .scroll(ScrollSpec { stick_bottom: false });
     let content = match w.tab {
         AnalyticsTab::Overview => overview_view(w),
-        AnalyticsTab::Sessions => sessions_view(w),
+        AnalyticsTab::Sessions => sessions_view(s),
         AnalyticsTab::Trophies => items_view(w),
         AnalyticsTab::Monsters => monsters_view(w),
         AnalyticsTab::Locations => locations_view(w),
     };
+    let mut body = col().key("aw-body").w_full().gap(8.0);
     body.push_child(content);
     root.push_child(body);
     root
@@ -1513,11 +1512,11 @@ mod tests {
     }
 
     #[test]
-    fn window_view_builds_all_tabs_with_data_and_empty() {
+    fn embedded_view_builds_all_tabs_with_data_and_empty() {
         let mut s = State::default();
         for tab in AnalyticsTab::ALL {
             s.analytics_win.tab = tab;
-            assert_eq!(view_inner(&s).key_ref(), Some("analytics-window"));
+            assert_eq!(embedded_view(&s).key_ref(), Some("analytics-section"));
         }
         s.analytics_win.data = Some(sample());
         s.analytics_win.location_options = s.analytics_win.data.as_ref().unwrap().location_options.clone();
@@ -1527,8 +1526,8 @@ mod tests {
             let (key, asc) = tab.default_sort();
             s.analytics_win.sort_key = key;
             s.analytics_win.sort_asc = asc;
-            let root = view_inner(&s);
-            assert_eq!(root.key_ref(), Some("analytics-window"));
+            let root = embedded_view(&s);
+            assert_eq!(root.key_ref(), Some("analytics-section"));
         }
         // Пикер с большим числом длинных локаций и выбранной длинной подписью строится.
         s.analytics_win.tab = AnalyticsTab::Locations;
@@ -1537,7 +1536,7 @@ mod tests {
             .map(|i| format!("Очень длинное название локации {:02}", i))
             .collect();
         s.analytics_win.location.text = "Очень длинное название локации 01".to_string();
-        assert_eq!(view_inner(&s).key_ref(), Some("analytics-window"));
+        assert_eq!(embedded_view(&s).key_ref(), Some("analytics-section"));
         // Пустые таблицы (данные без строк) тоже рисуются.
         let mut empty = sample();
         empty.sessions.clear();
@@ -1549,7 +1548,7 @@ mod tests {
         s.analytics_win.data = Some(empty);
         for tab in AnalyticsTab::ALL {
             s.analytics_win.tab = tab;
-            assert_eq!(view_inner(&s).key_ref(), Some("analytics-window"));
+            assert_eq!(embedded_view(&s).key_ref(), Some("analytics-section"));
         }
     }
 }

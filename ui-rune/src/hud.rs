@@ -169,8 +169,6 @@ pub struct State {
     pub panel_preview: bool,
     /// Состояние отдельного окна «Аналитика и история».
     pub analytics_win: crate::analytics_window::AnalyticsWindowState,
-    /// Headless-сцены окна аналитики: главное окно рисует `analytics_window::view`.
-    pub analytics_window_preview: bool,
 }
 
 impl Default for State {
@@ -196,7 +194,6 @@ impl Default for State {
             panel: crate::panel::PanelState::default(),
             panel_preview: false,
             analytics_win: crate::analytics_window::AnalyticsWindowState::default(),
-            analytics_window_preview: false,
         }
     }
 }
@@ -343,6 +340,12 @@ impl State {
             Message::Result { id, ok, data, error } => {
                 self.panel.apply_result(id, ok, &data, &error);
                 crate::analytics_window::apply_result(self, id, ok, &data, &error);
+                // Встроенная аналитика перечитывается после удаления сессии,
+                // очистки истории или смены профиля.
+                if self.panel.analytics_stale {
+                    self.panel.analytics_stale = false;
+                    crate::analytics_window::request_refresh(self);
+                }
                 if ok {
                     let mut resized = false;
                     if let Some(scale) = data
@@ -970,8 +973,8 @@ fn menu_row(small: bool, theme: Theme) -> El {
                 small,
                 theme,
             )
-            .on_press(|_: &mut State| {
-                crate::open_analytics_window();
+            .on_press(|s: &mut State| {
+                crate::panel::open_analytics(s);
             }),
         )
 }
@@ -1203,8 +1206,8 @@ fn strip_view_vertical(s: &State) -> El {
                                 .w(26.0)
                                 .h(26.0)
                                 .padding(4.0)
-                                .on_press(|_: &mut State| {
-                                    crate::open_analytics_window();
+                                .on_press(|s: &mut State| {
+                                    crate::panel::open_analytics(s);
                                 }),
                         )
                         .child(
@@ -1740,10 +1743,10 @@ mod tests {
             item_values_map: vec![("Морион".to_string(), 100)],
             ..Stats::default()
         }));
-        // Модалка текущей сессии и сохранённой собираются без паники.
+        // Вкладка «Текущая сессия» (живая и сохранённая) собирается без паники.
         state.panel.session_view = Some(crate::panel::SessionDetail::from_stats(&state.stats));
-        let modal = crate::panel::session_modal_for_test(&state);
-        assert_eq!(modal.key_ref(), Some("session-overlay"));
+        let tab = crate::panel::session_tab_for_test(&state);
+        assert_eq!(tab.key_ref(), Some("session-section"));
         state.panel.session_view = Some(crate::panel::SessionDetail {
             title: "Сохранённая сессия".to_string(),
             current: false,
@@ -1758,8 +1761,8 @@ mod tests {
             exp_per_hour: None,
             kills: None,
         });
-        let modal = crate::panel::session_modal_for_test(&state);
-        assert_eq!(modal.key_ref(), Some("session-overlay"));
+        let tab = crate::panel::session_tab_for_test(&state);
+        assert_eq!(tab.key_ref(), Some("session-section"));
 
         // Все темы и оба режима HUD собирают view с кнопкой «Предметы».
         for theme in [Theme::Glass, Theme::Royal] {

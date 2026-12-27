@@ -434,7 +434,7 @@ impl Engine {
             "set_alias" => self.cmd_set_alias(data),
             "bind_price" => self.cmd_bind_price(data),
             "remove_unknown" => self.cmd_remove_unknown(data),
-            "clear_unknown" => Ok(json!({"cleared": self.stats.clear_unknown()})),
+            "clear_unknown" => self.cmd_clear_unknown(data),
             "get_unknowns" => self.cmd_get_unknowns(data),
             "reset" => {
                 self.stats.reset();
@@ -675,6 +675,21 @@ impl Engine {
         let _ = data_obj(data)?;
         let id = cmd_as_text(data.get("id"), "id")?;
         self.switch_profile_cmd(&id).map_err(CommandError)
+    }
+
+    /// `clear_unknown`: без флага `history` — только текущая сессия (как в
+    /// Python-эталоне, parity); с `history: true` — ещё история и упоминания
+    /// неизвестных в сохранённых сессиях.
+    fn cmd_clear_unknown(&mut self, data: &Value) -> Result<Value, CommandError> {
+        let _ = data_obj(data)?;
+        let cleared = self.stats.clear_unknown();
+        let with_history = data.get("history").and_then(Value::as_bool).unwrap_or(false);
+        if with_history {
+            let history_cleared = self.store.clear_unknown_history();
+            Ok(json!({"cleared": cleared, "history_cleared": history_cleared}))
+        } else {
+            Ok(json!({"cleared": cleared}))
+        }
     }
 
     fn cmd_remove_unknown(&mut self, data: &Value) -> Result<Value, CommandError> {
@@ -1706,6 +1721,86 @@ mod tests {
         let res2 = engine.router_apply("get_unknowns", &json!({})).unwrap();
         assert_eq!(res2["current"], json!([["Шкура", 2]]));
         assert_eq!(res2["history"], res["history"], "история сохранённых сессий не изменилась");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_unknown_with_history_clears_current_history_and_saved_sessions() {
+        let dir = temp_dir("clear_unknown_history");
+        let mut engine = engine_in(&dir);
+        {
+            let db = engine.db.as_ref().unwrap();
+            let mut guard = db.lock().unwrap();
+            guard
+                .save_session(
+                    "session_20261201_100000.json",
+                    &json!({
+                        "saved_at": "2026-12-01T10:00:00", "elapsed_seconds": 60,
+                        "gold_picked": 10, "items_value": 0, "total": 10, "per_hour": 600,
+                        "items_count": 3, "unknown_items": 2, "unknown_count": 3,
+                        "location": "Пещеры", "items": {}, "unknown": {"Шкура": 2, "Кость": 1},
+                        "event_log": [
+                            {"type": "item_unknown", "name": "Шкура", "quantity": 2, "price": null, "total": 0, "location": "Пещеры", "time": "10:00:01"},
+                            {"type": "item_unknown", "name": "Кость", "quantity": 1, "price": null, "total": 0, "location": "Пещеры", "time": "10:00:02"}
+                        ]
+                    }),
+                )
+                .unwrap();
+        }
+        let unknown_event = |name: &str, qty: i64| {
+            Event::Item(ItemEvent {
+                name: name.to_string(),
+                raw_name: name.to_string(),
+                quantity: qty,
+                unit_price: None,
+                total: 0,
+                time: "12:00:00".to_string(),
+                location: "Пещеры".to_string(),
+                ratio: 0.0,
+            })
+        };
+        engine.stats.apply(&unknown_event("Шкура", 2));
+        engine.stats.apply(&unknown_event("Кость", 1));
+        // Без флага history: чистится только текущая сессия, история остаётся (parity).
+        let res = engine.router_apply("clear_unknown", &json!({})).unwrap();
+        assert_eq!(res, json!({"cleared": 3}));
+        let after = engine.router_apply("get_unknowns", &json!({})).unwrap();
+        assert_eq!(after["current"], json!([]));
+        assert_eq!(
+            after["history"],
+            json!([
+                {"name": "Шкура", "qty": 2, "last_date": "2026-12-01 10:00", "sessions": 1},
+                {"name": "Кость", "qty": 1, "last_date": "2026-12-01 10:00", "sessions": 1}
+            ]),
+            "без history история неизвестных не трогается"
+        );
+        // С флагом history: чистится и текущая сессия, и история, и сохранённые сессии.
+        engine.stats.apply(&unknown_event("Шкура", 4));
+        let res = engine.router_apply("clear_unknown", &json!({"history": true})).unwrap();
+        assert_eq!(res["cleared"], json!(4));
+        assert_eq!(res["history_cleared"], json!(2), "2 строки session_unknowns");
+        let after = engine.router_apply("get_unknowns", &json!({})).unwrap();
+        assert_eq!(after["current"], json!([]));
+        assert_eq!(after["history"], json!([]));
+        let stored = engine
+            .db
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .load_session("session_20261201_100000.json")
+            .expect("сессия на месте");
+        assert_eq!(stored["unknown"], json!({}), "payload.unknown очищен");
+        assert_eq!(stored["unknown_items"], json!(0));
+        assert_eq!(stored["unknown_count"], json!(0));
+        let events = stored["event_log"].as_array().cloned().unwrap_or_default();
+        assert!(
+            events.iter().all(|e| e.get("type").and_then(Value::as_str) != Some("item_unknown")),
+            "события item_unknown удалены: {events:?}"
+        );
+        // Повторная очистка безопасна.
+        let res = engine.router_apply("clear_unknown", &json!({"history": true})).unwrap();
+        assert_eq!(res, json!({"cleared": 0, "history_cleared": 0}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

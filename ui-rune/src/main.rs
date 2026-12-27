@@ -48,7 +48,6 @@ static HANDLE: Mutex<Option<AppHandle<State>>> = Mutex::new(None);
 static ENGINE: Mutex<Option<Box<dyn Write + Send>>> = Mutex::new(None);
 static PAUSED: Mutex<bool> = Mutex::new(false);
 static PANEL: Mutex<Option<WindowHandle>> = Mutex::new(None);
-static ANALYTICS_WINDOW: Mutex<Option<WindowHandle>> = Mutex::new(None);
 /// Масштаб панели для ленивого создания окна (обновляется set_panel_scale).
 static PANEL_SCALE: Mutex<f32> = Mutex::new(1.0);
 /// Последняя известная позиция панели (когда окно панели закрыто).
@@ -272,66 +271,17 @@ pub fn toggle_hud() {
     }
 }
 
-/// Спека отдельного немодального окна «Аналитика и история».
-/// Логический размер окна «Аналитика и история» (один источник для создания
-/// окна и для смены масштаба в `set_panel_scale`).
-const ANALYTICS_SIZE: (f32, f32) = (1160.0, 780.0);
-const ANALYTICS_MIN_SIZE: (f32, f32) = (860.0, 560.0);
-
-fn analytics_spec() -> SharedWindowSpec<State> {
-    let (screen_w, screen_h) = primary_screen_size();
-    let scale = PANEL_SCALE
-        .lock()
-        .map(|g| hud::clamp_scale(*g))
-        .unwrap_or(1.0);
-    let (w, h) = (ANALYTICS_SIZE.0 * scale, ANALYTICS_SIZE.1 * scale);
-    SharedWindowSpec::new(
-        "analytics-window",
-        "LootTrack — Аналитика и история",
-        (w, h),
-        analytics_window::view,
-    )
-    .min_size((ANALYTICS_MIN_SIZE.0 * scale, ANALYTICS_MIN_SIZE.1 * scale))
-    .options(
-        WindowOptions::default()
-            .visible(true)
-            .borderless(true)
-            .transparent(true)
-            .resizable(false)
-            .position((
-                ((screen_w as f32 - w) / 2.0).max(0.0) as i32,
-                ((screen_h as f32 - h) / 2.0).max(0.0) as i32,
-            )),
-    )
-}
-
-/// Открывает отдельное окно «Аналитика и история» (немодальное, независимое
-/// от HUD и панели). Повторный вызов показывает и фокусирует уже открытое окно.
-pub fn open_analytics_window() {
-    let Ok(mut guard) = ANALYTICS_WINDOW.lock() else { return };
-    let alive = guard.as_ref().is_some_and(|w| !w.is_closed());
-    if !alive {
-        match open_shared(analytics_spec()) {
-            Some(handle) => *guard = Some(handle),
-            None => return,
-        }
-    }
-    if let Some(window) = guard.as_ref() {
-        if !window_visible("LootTrack — Аналитика и история") {
-            window.open();
-            window.focus();
-            center_window_title("LootTrack — Аналитика и история");
-        } else {
-            window.focus();
-        }
-    }
+/// Открывает панель на вкладке «Аналитика» (пункт трея «Аналитика и история»):
+/// отдельного окна аналитики больше нет, всё встроено в единое окно панели.
+pub fn open_panel_analytics() {
     if let Ok(app) = HANDLE.lock() {
         if let Some(handle) = app.as_ref() {
             handle.update(|s: &mut State, _| {
-                analytics_window::request_refresh(s);
+                crate::panel::open_analytics(s);
             });
         }
     }
+    open_panel();
 }
 
 /// Открывает панель, если она скрыта (кнопки HUD не должны её «закрывать»).
@@ -385,13 +335,6 @@ pub fn drag_hud(drag: rune::Drag) {
 pub fn drag_panel(drag: rune::Drag) {
     if drag.phase == rune::Phase::Down {
         drag_window_by_title("LootTrack — панель");
-    }
-}
-
-/// Перетаскивание окна «Аналитика и история».
-pub fn drag_analytics_window(drag: rune::Drag) {
-    if drag.phase == rune::Phase::Down {
-        drag_window_by_title("LootTrack — Аналитика и история");
     }
 }
 
@@ -603,21 +546,6 @@ pub fn set_panel_scale(scale: f32) {
             }
             if !resized_native {
                 window.resize_instant((panel::WIDTH * scale, panel::HEIGHT * scale));
-            }
-        }
-    }
-    if let Ok(guard) = ANALYTICS_WINDOW.lock() {
-        if let Some(window) = guard.as_ref().filter(|w| !w.is_closed()) {
-            let mut resized_native = false;
-            #[cfg(windows)]
-            {
-                if resize_window_title("LootTrack — Аналитика и история", ANALYTICS_SIZE.0, ANALYTICS_SIZE.1, scale) {
-                    center_window_title("LootTrack — Аналитика и история");
-                    resized_native = true;
-                }
-            }
-            if !resized_native {
-                window.resize_instant((ANALYTICS_SIZE.0 * scale, ANALYTICS_SIZE.1 * scale));
             }
         }
     }
@@ -1367,9 +1295,7 @@ fn on_toggle_panel(_: &mut State, _: &mut Tx) {
 }
 
 fn view(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
-    if s.analytics_window_preview {
-        analytics_window::view(s, cx)
-    } else if s.panel_preview {
+    if s.panel_preview {
         panel::view(s, cx)
     } else {
         hud::view(s, cx)
@@ -1505,6 +1431,8 @@ fn history_scene(s: &mut State) {
 
 fn saved_session_scene(s: &mut State) {
     history_scene(s);
+    // Сохранённая сессия открывается во вкладке «Текущая сессия» (без модалки).
+    s.panel.section = panel::Section::Session;
     s.panel.session_view = panel::session_detail_from_payload(&json!({
         "saved_at": "2026-12-12T01:00:00",
         "location": "Пещеры голбинов",
@@ -1527,44 +1455,23 @@ fn saved_session_scene(s: &mut State) {
 fn current_session_scene(s: &mut State) {
     demo(s);
     s.panel_preview = true;
-    s.panel.section = panel::Section::History;
+    s.panel.section = panel::Section::Session;
     s.panel.session_view = Some(panel::SessionDetail::from_stats(&s.stats));
 }
 
+/// Встроенная аналитика в панели (вкладка «Аналитика», подвкладка «Обзор»).
 fn analytics_scene(s: &mut State) {
-    demo(s);
-    s.panel_preview = true;
-    s.panel.section = panel::Section::Analytics;
-    s.panel.analytics = Some(panel::AnalyticsData {
-        sessions: 3,
-        total: 4_100_000,
-        gold: 1_500_000,
-        items_value: 2_600_000,
-        seconds: 3_600,
-        per_hour: 4_100_000,
-        gold_per_hour: 1_500_000,
-        exp: 12_345,
-        exp_per_hour: 5_100,
-        kills: 17,
-        monsters: vec![("Кабан".to_string(), 12), ("Луговая Жужа".to_string(), 5)],
-        locations: vec![("Пещеры голбинов".to_string(), 2_000, 2_500_000, 900_000, 1_600_000)],
-        items: vec![("Морион".to_string(), 40, 396_000)],
-        buckets: vec![
-            ("2026-10".to_string(), 1_200_000, 400_000, 1_000),
-            ("2026-11".to_string(), 1_800_000, 600_000, 1_200),
-            ("2026-12".to_string(), 1_100_000, 500_000, 1_400),
-        ],
-    });
+    analytics_window_scene_with(s, analytics_window::AnalyticsTab::Overview);
 }
 
 fn items_scene(s: &mut State) {
-    analytics_scene(s);
-    s.panel.analytics_items = true;
+    analytics_window_scene_with(s, analytics_window::AnalyticsTab::Trophies);
 }
 
 fn analytics_window_scene_with(s: &mut State, tab: analytics_window::AnalyticsTab) {
     demo(s);
-    s.analytics_window_preview = true;
+    s.panel_preview = true;
+    s.panel.section = panel::Section::Analytics;
     s.analytics_win.data = analytics_window::parse_full_analytics(&analytics_window::demo_data());
     s.analytics_win.location_options = s
         .analytics_win
@@ -1785,7 +1692,7 @@ fn install_tray(handle: AppHandle<State>) {
         TrayEvent::Menu(id) => match id.as_str() {
             "hud" => toggle_hud(),
             "panel" => toggle_panel(),
-            "analytics" => open_analytics_window(),
+            "analytics" => open_panel_analytics(),
             "pause" => toggle_pause(),
             "data" => open_data_dir(),
             "quit" => {

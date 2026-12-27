@@ -2303,6 +2303,70 @@ impl Database {
         out
     }
 
+    /// Полная очистка неизвестных: история (`session_unknowns`) и упоминания
+    /// неизвестных в сохранённых сессиях (payload.unknown, события item_unknown,
+    /// unknown_items/unknown_count). Возвращает число удалённых фактов истории.
+    pub fn clear_unknown_history(&mut self) -> rusqlite::Result<i64> {
+        let tx = self.conn.transaction()?;
+        let removed: i64 = tx
+            .query_row("SELECT count(*) FROM session_unknowns", [], |r| r.get(0))
+            .unwrap_or(0);
+        tx.execute("DELETE FROM session_unknowns", [])?;
+        let rows: Vec<(i64, Option<String>)> = {
+            let mut stmt = tx.prepare("SELECT id, payload FROM sessions")?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        for (id, raw) in rows {
+            let Some(raw) = raw else { continue };
+            let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else { continue };
+            let Some(obj) = payload.as_object_mut() else { continue };
+            let has_unknown_map = obj
+                .get("unknown")
+                .and_then(Value::as_object)
+                .map(|m| !m.is_empty())
+                .unwrap_or(false);
+            let has_unknown_events = obj
+                .get("event_log")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .any(|e| e.get("type").and_then(Value::as_str) == Some("item_unknown"))
+                })
+                .unwrap_or(false);
+            let nonzero = obj
+                .get("unknown_count")
+                .map(|v| as_int(Some(v)) != 0)
+                .unwrap_or(false)
+                || obj
+                    .get("unknown_items")
+                    .map(|v| as_int(Some(v)) != 0)
+                    .unwrap_or(false);
+            if !(has_unknown_map || has_unknown_events || nonzero) {
+                continue;
+            }
+            obj.insert("unknown".to_string(), json!({}));
+            obj.insert("unknown_items".to_string(), json!(0));
+            obj.insert("unknown_count".to_string(), json!(0));
+            if let Some(events) = obj.get_mut("event_log").and_then(Value::as_array_mut) {
+                events.retain(|e| e.get("type").and_then(Value::as_str) != Some("item_unknown"));
+            }
+            let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+            tx.execute(
+                "UPDATE sessions SET payload = ?1, unknown_items = 0, unknown_count = 0 WHERE id = ?2",
+                params![text, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     pub fn load_session(&self, file_name: &str) -> Option<Value> {
         if Path::new(file_name).file_name().map(|s| s.to_string_lossy().to_string()) != Some(file_name.to_string()) {
             return None;

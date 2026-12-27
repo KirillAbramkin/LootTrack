@@ -358,6 +358,67 @@ impl SessionStore {
         out
     }
 
+    /// Полная очистка неизвестных: история и упоминания в сохранённых сессиях.
+    /// Возвращает число удалённых записей истории (в БД — строк session_unknowns).
+    pub fn clear_unknown_history(&mut self) -> i64 {
+        if let Some(db) = &self.db {
+            return db.lock().unwrap().clear_unknown_history().unwrap_or(0);
+        }
+        let mut removed = 0i64;
+        let mut files: Vec<String> = self
+            .history
+            .iter()
+            .filter_map(|e| e.get("file").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        if let Ok(rd) = fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("session_")
+                    && name.ends_with(".json")
+                    && !name.ends_with("_export.json")
+                    && !files.contains(&name)
+                {
+                    files.push(name);
+                }
+            }
+        }
+        for name in files {
+            let path = self.dir.join(&name);
+            let Some(mut payload) = read_json_opt(&path) else { continue };
+            let Some(obj) = payload.as_object_mut() else { continue };
+            let names: i64 = obj
+                .get("unknown")
+                .and_then(Value::as_object)
+                .map(|m| m.values().filter_map(Value::as_i64).filter(|v| *v > 0).count() as i64)
+                .unwrap_or(0);
+            let had_events = obj
+                .get("event_log")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().any(|e| e.get("type").and_then(Value::as_str) == Some("item_unknown")))
+                .unwrap_or(false);
+            let nonzero = obj.get("unknown_count").and_then(Value::as_i64).unwrap_or(0) != 0
+                || obj.get("unknown_items").and_then(Value::as_i64).unwrap_or(0) != 0;
+            if names == 0 && !had_events && !nonzero {
+                continue;
+            }
+            removed += names;
+            obj.insert("unknown".to_string(), json!({}));
+            obj.insert("unknown_items".to_string(), json!(0));
+            obj.insert("unknown_count".to_string(), json!(0));
+            if let Some(events) = obj.get_mut("event_log").and_then(Value::as_array_mut) {
+                events.retain(|e| e.get("type").and_then(Value::as_str) != Some("item_unknown"));
+            }
+            write_json(&path, &payload);
+        }
+        for entry in self.history.iter_mut() {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("unknown_items".to_string(), json!(0));
+            }
+        }
+        let _ = write_json(&self.dir.join("history.json"), &Value::Array(self.history.clone()));
+        removed
+    }
+
     pub fn known_locations(&self) -> HashSet<String> {
         let mut found = self.read_known_locations();
         if let Some(db) = &self.db {
