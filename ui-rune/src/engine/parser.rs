@@ -1654,12 +1654,12 @@ impl SessionStats {
     pub fn bind_price(&mut self, raw_name: &str, canonical: &str, price: i64) -> i64 {
         let qty = self.unknown.remove(raw_name).unwrap_or(0);
         if qty > 0 {
-            // Суффикс слотов неизвестного («Имя (2 слота)») сохраняется у цели,
-            // даже если пользователь указал базовое имя без суффикса.
-            let (raw_base, raw_slots) = parse_slot_key(raw_name);
-            let _ = raw_base;
+            // Явно выбранные слоты (суффикс цели, например «Цель (1 слот)» после
+            // ручного выбора в UI) имеют приоритет; иначе сохраняется суффикс
+            // неизвестного («Имя (2 слота)»), даже если цель указана без него.
+            let (_, raw_slots) = parse_slot_key(raw_name);
             let (can_base, can_slots) = parse_slot_key(canonical);
-            let slots = if raw_slots > 0 { raw_slots } else { can_slots };
+            let slots = if can_slots > 0 { can_slots } else { raw_slots };
             let canonical = slot_key(&can_base, slots);
             *self.items.entry(canonical.clone()).or_insert(0) += qty;
             self.items_value += price * qty;
@@ -2375,5 +2375,35 @@ mod tests {
         book.add("Видящий истину (1 слот)", 1500);
         stats.reprice(&mut book);
         assert_eq!(stats.items_value, 1000 + 2500 + 1500 + 300 + 5000);
+
+        // Ручной выбор слотов в UI (суффикс у цели) важнее суффикса неизвестного.
+        stats.apply(&Event::Item(ItemEvent {
+            name: "Цель (2 слота)".into(),
+            raw_name: "Цель".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "10:00:20".into(),
+            location: "Пещеры".into(),
+            ratio: 0.0,
+        }));
+        let qty = stats.bind_price("Цель (2 слота)", "Цель (1 слот)", 700);
+        assert_eq!(qty, 1);
+        let snap = stats.snapshot();
+        assert_eq!(snap.items.get("Цель (1 слот)"), Some(&1));
+        assert!(!snap.items.contains_key("Цель (2 слота)"));
+        // Канон без суффикса — сохраняется суффикс неизвестного.
+        stats.apply(&Event::Item(ItemEvent {
+            name: "Щит (2 слота)".into(),
+            raw_name: "Щит".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "10:00:21".into(),
+            location: "Пещеры".into(),
+            ratio: 0.0,
+        }));
+        assert_eq!(stats.bind_price("Щит (2 слота)", "Щит", 300), 1);
+        assert_eq!(stats.snapshot().items.get("Щит (2 слота)"), Some(&1));
     }
 }

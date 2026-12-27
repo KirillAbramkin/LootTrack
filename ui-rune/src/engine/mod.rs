@@ -510,10 +510,19 @@ impl Engine {
             }
             return Ok(out);
         }
+        // Имя профиля в HUD не показываем (решение пользователя): никаких notice
+        // с именем профиля; статус — только в ответе команды для панели.
+        let prev_location = self.stats.location.clone();
         let saved = self.try_save()?;
         self.activate_profile_storage(id)?;
         self.profiles.set_active(id)?;
         self.stats.reset();
+        // Локация не сбрасывается: дропы нового профиля до следующего скана
+        // локации не должны попадать в «Неизвестно».
+        if prev_location != UNKNOWN_LOCATION {
+            self.stats.set_location(&prev_location);
+        }
+        self.last_loc_scan = None;
         self.last_save = Instant::now();
         log_info(
             "data.profiles",
@@ -522,7 +531,6 @@ impl Engine {
                 target.name, target.id, saved
             ),
         );
-        self.notify(&format!("Профиль: {}", target.name), "ok");
         let mut out = self.profiles_json();
         if let Some(obj) = out.as_object_mut() {
             obj.insert("switched".to_string(), json!(true));

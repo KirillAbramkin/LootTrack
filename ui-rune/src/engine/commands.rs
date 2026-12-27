@@ -613,10 +613,18 @@ impl Engine {
         let _ = data_obj(data)?;
         let raw = cmd_as_text(data.get("raw"), "raw")?;
         let target = cmd_as_text(data.get("target"), "target")?;
-        // Слоты неизвестного («Имя (2 слота)») учитываются при выборе цены цели.
+        // Слоты: явный параметр `slots` (ручной выбор в UI) → суффикс неизвестного
+        // («Имя (2 слота)») → суффикс цели.
         let (_, raw_slots) = parse_slot_key(&raw);
         let (target_base, target_slots) = parse_slot_key(&target);
-        let slots = if raw_slots > 0 { raw_slots } else { target_slots };
+        let slots_param = cmd_slots(data)?;
+        let slots = if slots_param > 0 {
+            slots_param
+        } else if raw_slots > 0 {
+            raw_slots
+        } else {
+            target_slots
+        };
         let price = self
             .book
             .price_of(&slot_key(&target_base, slots))
@@ -2328,6 +2336,61 @@ mod tests {
         let snap = engine.stats.snapshot();
         assert_eq!(snap.items.get("Новый клинок (2 слота)"), Some(&1));
         assert!(snap.unknown.is_empty());
+
+        // Ручной выбор слотов (1) перебивает суффикс неизвестного (2 слота).
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Цель (2 слота)".into(),
+            raw_name: "Цель".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "10:01:00".into(),
+            location: "Пещеры".into(),
+            ratio: 0.0,
+        }));
+        let res = engine
+            .router_apply(
+                "bind_price",
+                &json!({"raw": "Цель (2 слота)", "canonical": "Цель", "price": 700, "slots": 1}),
+            )
+            .unwrap();
+        assert_eq!(res["qty"], json!(1));
+        let snap = engine.stats.snapshot();
+        assert_eq!(snap.items.get("Цель (1 слот)"), Some(&1));
+        assert!(!snap.items.contains_key("Цель (2 слота)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_alias_command_uses_manual_slots() {
+        let dir = temp_dir("alias_slots");
+        let mut engine = engine_in(&dir);
+        engine.router_apply("set_price", &json!({"name": "Видящий истину", "price": 1000})).unwrap();
+        engine
+            .router_apply("set_price", &json!({"name": "Видящий истину", "price": 1500, "slots": 1}))
+            .unwrap();
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Видищий истину".into(),
+            raw_name: "Видищий истину".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "10:00:00".into(),
+            location: "Пещеры".into(),
+            ratio: 0.0,
+        }));
+        let res = engine
+            .router_apply(
+                "set_alias",
+                &json!({"raw": "Видищий истину", "target": "Видящий истину", "slots": 1}),
+            )
+            .unwrap();
+        assert_eq!(res["price"], json!(1500));
+        assert_eq!(res["qty"], json!(1));
+        let snap = engine.stats.snapshot();
+        assert_eq!(snap.items.get("Видящий истину (1 слот)"), Some(&1));
+        assert!(snap.unknown.is_empty());
+        assert_eq!(engine.book.resolve_slots("Видищий истину", 1).price, Some(1500));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2359,11 +2422,13 @@ mod tests {
         assert_eq!(engine.profiles.active, "base");
         assert!(engine.router_apply("create_profile", &json!({"name": "gelius"})).is_err());
         // Переключение: автосохранение под базовым, новая сессия под Gelius.
+        engine.stats.set_location("Пещеры");
         let sw = engine.router_apply("switch_profile", &json!({"id": gel_id})).unwrap();
         assert_eq!(sw["switched"], json!(true));
         assert_eq!(sw["saved"], json!(true));
         assert_eq!(engine.profiles.active, gel_id);
         assert_eq!(engine.stats.snapshot().total, 0);
+        assert_eq!(engine.stats.location, "Пещеры", "локация не теряется при переключении профиля");
         {
             let base_db = crate::engine::store::Database::open(&dir.join("loottrack.db")).unwrap();
             let hist = base_db.history(10);

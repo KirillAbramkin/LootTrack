@@ -177,7 +177,8 @@ pub fn parse_hocr_lines(hocr: &str) -> Vec<OcrLineBox> {
             out.push(OcrLineBox { x0: nums[0], y0: nums[1], x1: nums[2], y1: nums[3] });
         }
     }
-    out.sort_by(|a, b| a.y0.cmp(&b.y0).then(a.x0.cmp(&b.x0)));
+    // Порядок документа hOCR совпадает с порядком строк UTF8-текста Tesseract —
+    // не пересортировываем bbox, чтобы строки и координаты не разъехались.
     out
 }
 
@@ -1196,6 +1197,14 @@ mod tests {
         );
         assert!(parse_hocr_lines("").is_empty());
         assert!(parse_hocr_lines("<span class='ocr_line' title='bbox 1 2'>").is_empty());
+        // Порядок документа сохраняется (не пересортировывается по y): bbox идут
+        // параллельно строкам UTF8-текста Tesseract.
+        let reversed = r#"<span class='ocr_line' title="bbox 0 50 100 64"></span>
+<span class='ocr_line' title="bbox 0 10 100 24"></span>"#;
+        let order = parse_hocr_lines(reversed);
+        assert_eq!(order.len(), 2);
+        assert_eq!(order[0].y0, 50);
+        assert_eq!(order[1].y0, 10);
         // Координаты предобработки (scale=2, полоса с y=100) → исходный кадр.
         assert_eq!(
             OcrLineBox { x0: 10, y0: 20, x1: 400, y1: 60 }.to_source(2, 100),

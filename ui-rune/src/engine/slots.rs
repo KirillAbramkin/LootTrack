@@ -172,6 +172,12 @@ pub fn detect_slot_icons(image: &RgbImage, rect: (i32, i32, i32, i32)) -> SlotMa
         // Слабые совпадения: иконка, возможно, есть, но уверенности нет.
         return SlotMatch { count: 0, uncertain: !accepted.is_empty() };
     }
+    // Слабый хит, не покрытый сильной иконкой (после NMS он не ближе 4 px к
+    // strong), — рядом есть ещё что-то похожее на слот: счёт неполный, отправляем
+    // предмет в «Неизвестные» для ручного выбора слотов.
+    if accepted.iter().any(|(s, _, _)| *s < SLOT_NCC_STRONG) {
+        return SlotMatch { count: 0, uncertain: true };
+    }
     // Группируем сильные совпадения по строкам (|dy| ≤ 3) и берём самую
     // многочисленную группу — это слоты одной строки.
     let mut best = 0usize;
@@ -233,5 +239,48 @@ mod tests {
     fn fixture_sizes_are_sane() {
         assert_eq!(fixture("slots_chat_4eac5cfc.png").dimensions(), (413, 72));
         assert_eq!(fixture("slots_chat_096dc818.png").dimensions(), (725, 349));
+    }
+
+    #[test]
+    fn weak_match_marks_uncertain_even_beside_strong_icon() {
+        let noisy_patch = |seed: u32| -> Vec<[u8; 3]> {
+            let mut state = seed;
+            SLOT_ICON_RGB
+                .iter()
+                .map(|px| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let n = ((state >> 16) % 19) as i32 - 9; // ±9 → NCC ~0.8
+                    let ch = |v: u8| (v as i32 + n).clamp(0, 255) as u8;
+                    [ch(px[0]), ch(px[1]), ch(px[2])]
+                })
+                .collect()
+        };
+        let draw = |img: &mut RgbImage, x: u32, y: u32, patch: &[[u8; 3]]| {
+            for j in 0..SLOT_ICON_H {
+                for i in 0..SLOT_ICON_W {
+                    let px = patch[(j * SLOT_ICON_W + i) as usize];
+                    img.put_pixel(x + i, y + j, image::Rgb(px));
+                }
+            }
+        };
+        let mut img = RgbImage::from_pixel(120, 40, image::Rgb([8, 8, 8]));
+        draw(&mut img, 10, 12, &SLOT_ICON_RGB);
+        draw(&mut img, 40, 12, &noisy_patch(7));
+        // Шумная иконка: слабый матч → uncertain (в «Неизвестные»).
+        assert_eq!(
+            detect_slot_icons(&img, (35, 12, 100, 26)),
+            SlotMatch { count: 0, uncertain: true },
+            "слабый матч → uncertain"
+        );
+        // Сильная иконка + шумная рядом в одной полосе: счёт неполный → uncertain.
+        assert_eq!(
+            detect_slot_icons(&img, (5, 12, 100, 26)),
+            SlotMatch { count: 0, uncertain: true },
+            "weak рядом с strong → uncertain"
+        );
+        // Только сильная иконка — 1 слот, без uncertain.
+        let mut clean = RgbImage::from_pixel(80, 40, image::Rgb([8, 8, 8]));
+        draw(&mut clean, 20, 12, &SLOT_ICON_RGB);
+        assert_eq!(detect_slot_icons(&clean, (10, 12, 70, 26)), SlotMatch { count: 1, uncertain: false });
     }
 }

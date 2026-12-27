@@ -873,6 +873,9 @@ pub fn select(s: &mut crate::hud::State, section: Section) {
     s.panel.status.clear();
     s.panel.confirm = None;
     s.panel.session_view = None;
+    // Модалка профилей и форма переименования не должны висеть поверх другого раздела.
+    s.panel.profiles_open = false;
+    s.panel.profile_rename = None;
     if section == Section::Settings {
         s.panel.settings_tab = SettingsTab::Basic;
     }
@@ -1360,6 +1363,7 @@ impl PanelState {
                 self.price_rows.clear();
                 self.price_total = 0;
                 self.price_shown = 0;
+                self.alias_rows.clear();
                 self.unknown_history.clear();
                 self.unknown_suggestions.clear();
                 self.sel_unknown = None;
@@ -1368,6 +1372,7 @@ impl PanelState {
                 self.unknown_slots = 0;
                 self.session_rows.clear();
                 self.analytics = None;
+                self.analytics_locations.clear();
             }
             "get_unknowns" => self.unknown_history = parse_unknown_history(data),
             "get_price_suggestions" => self.unknown_suggestions = parse_price_suggestions(data),
@@ -1905,7 +1910,11 @@ fn unknown_view(s: &State) -> El {
                                     request(
                                         s,
                                         "set_alias",
-                                        Some(json!({ "raw": sel, "target": s.panel.unknown_target.text.trim() })),
+                                        Some(json!({
+                                            "raw": sel,
+                                            "target": s.panel.unknown_target.text.trim(),
+                                            "slots": s.panel.unknown_slots,
+                                        })),
                                     )
                                 }
                             }),
@@ -3442,8 +3451,6 @@ fn profiles_modal(s: &State) -> El {
         list.push_child(empty_state("Профили не загружены"));
     }
     for pr in &p.profiles {
-        let id = pr.id.clone();
-        let name = pr.name.clone();
         let id_switch = pr.id.clone();
         let id_rename = pr.id.clone();
         let name_rename = pr.name.clone();
@@ -5456,6 +5463,10 @@ mod tests {
         assert!(!s.panel.profiles[1].active && !s.panel.profiles[1].base);
 
         // Переключение: статус с автосохранением, старые списки очищены.
+        s.panel.profiles_open = true;
+        s.panel.profile_rename = Some(("p1".to_string(), TextEdit::default()));
+        s.panel.alias_rows = vec![("марион".to_string(), "Морион".to_string())];
+        s.panel.analytics_locations = vec!["Пещеры".to_string()];
         s.panel.price_rows = vec![("Морион".to_string(), 9900)];
         s.panel.price_total = 1;
         s.panel.session_rows = vec![SessionRow {
@@ -5491,6 +5502,14 @@ mod tests {
         assert!(s.panel.price_rows.is_empty());
         assert_eq!(s.panel.price_total, 0);
         assert!(s.panel.session_rows.is_empty());
+        assert!(s.panel.alias_rows.is_empty(), "синонимы прошлого профиля очищены");
+        assert!(s.panel.analytics_locations.is_empty());
+        // Переход в другой раздел закрывает меню профилей и форму переименования.
+        assert!(s.panel.profiles_open);
+        select(&mut s, Section::Prices);
+        assert!(!s.panel.profiles_open);
+        assert!(s.panel.profile_rename.is_none());
+        select(&mut s, Section::Settings);
 
         // Создание: поле имени очищено, статус с числом скопированных цен.
         s.panel.profile_new_name.text = "Lumia".to_string();
