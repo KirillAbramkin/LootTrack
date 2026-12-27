@@ -13,6 +13,7 @@
 mod hud;
 mod fx;
 mod assets;
+mod info;
 mod panel;
 mod analytics_window;
 mod protocol;
@@ -48,6 +49,8 @@ static HANDLE: Mutex<Option<AppHandle<State>>> = Mutex::new(None);
 static ENGINE: Mutex<Option<Box<dyn Write + Send>>> = Mutex::new(None);
 static PAUSED: Mutex<bool> = Mutex::new(false);
 static PANEL: Mutex<Option<WindowHandle>> = Mutex::new(None);
+/// Окно «О программе» (открывается кнопкой «i» на HUD; создаётся лениво).
+static INFO_WINDOW: Mutex<Option<WindowHandle>> = Mutex::new(None);
 /// Масштаб панели для ленивого создания окна (обновляется set_panel_scale).
 static PANEL_SCALE: Mutex<f32> = Mutex::new(1.0);
 /// Последняя известная позиция панели (когда окно панели закрыто).
@@ -304,6 +307,28 @@ pub fn open_panel() {
     }
 }
 
+/// Открывает окно «О программе» (кнопка «i» на HUD). Повторное нажатие
+/// показывает и фокусирует уже открытое окно, закрытое — пересоздаёт.
+pub fn open_info_window() {
+    let Ok(mut guard) = INFO_WINDOW.lock() else { return };
+    let alive = guard.as_ref().is_some_and(|w| !w.is_closed());
+    if !alive {
+        match open_shared(info_spec()) {
+            Some(handle) => *guard = Some(handle),
+            None => return,
+        }
+    }
+    if let Some(window) = guard.as_ref() {
+        if !window_visible(info::WINDOW_TITLE) {
+            window.open();
+            window.focus();
+            center_window_title(info::WINDOW_TITLE);
+        } else {
+            window.focus();
+        }
+    }
+}
+
 /// Системный move-loop Windows: окно едет нативно, без «шлейфа» кадров.
 #[allow(unsafe_code)]
 fn drag_window_by_title(title: &str) {
@@ -335,6 +360,13 @@ pub fn drag_hud(drag: rune::Drag) {
 pub fn drag_panel(drag: rune::Drag) {
     if drag.phase == rune::Phase::Down {
         drag_window_by_title("LootTrack — панель");
+    }
+}
+
+/// Перетаскивание окна «О программе».
+pub fn drag_info(drag: rune::Drag) {
+    if drag.phase == rune::Phase::Down {
+        drag_window_by_title(info::WINDOW_TITLE);
     }
 }
 
@@ -549,6 +581,22 @@ pub fn set_panel_scale(scale: f32) {
             }
         }
     }
+    // Окно «О программе» масштабируется вместе с интерфейсом (если открыто).
+    if let Ok(guard) = INFO_WINDOW.lock() {
+        if let Some(window) = guard.as_ref().filter(|w| !w.is_closed()) {
+            let mut resized_native = false;
+            #[cfg(windows)]
+            {
+                if resize_window_title(info::WINDOW_TITLE, info::WIDTH, info::HEIGHT, scale) {
+                    center_window_title(info::WINDOW_TITLE);
+                    resized_native = true;
+                }
+            }
+            if !resized_native {
+                window.resize_instant((info::WIDTH * scale, info::HEIGHT * scale));
+            }
+        }
+    }
 }
 
 /// Флаги HUD из settings.json: (закреплён, свёрнут).
@@ -618,6 +666,30 @@ fn panel_spec() -> SharedWindowSpec<State> {
             .position((
                 ((screen_w as f32 - panel::WIDTH * scale) / 2.0).max(0.0) as i32,
                 ((screen_h as f32 - panel::HEIGHT * scale) / 2.0).max(0.0) as i32,
+            )),
+    )
+}
+
+/// Спека окна «О программе»: создаётся лениво при первом нажатии кнопки «i»,
+/// закрывается кнопкой «×» (без keep_running, как и панель).
+fn info_spec() -> SharedWindowSpec<State> {
+    let scale = PANEL_SCALE
+        .lock()
+        .map(|g| hud::clamp_scale(*g))
+        .unwrap_or(1.0);
+    let (screen_w, screen_h) = primary_screen_size();
+    let (w, h) = (info::WIDTH * scale, info::HEIGHT * scale);
+    SharedWindowSpec::new("info", info::WINDOW_TITLE, (w, h), info::view).options(
+        WindowOptions::default()
+            .visible(true)
+            .borderless(true)
+            .transparent(true)
+            .resizable(false)
+            .always_on_top(true)
+            .min_size((320.0 * scale, 320.0 * scale))
+            .position((
+                ((screen_w as f32 - w) / 2.0).max(0.0) as i32,
+                ((screen_h as f32 - h) / 2.0).max(0.0) as i32,
             )),
     )
 }
@@ -1295,7 +1367,9 @@ fn on_toggle_panel(_: &mut State, _: &mut Tx) {
 }
 
 fn view(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
-    if s.panel_preview {
+    if s.info_preview {
+        info::view(s, cx)
+    } else if s.panel_preview {
         panel::view(s, cx)
     } else {
         hud::view(s, cx)
@@ -1615,6 +1689,12 @@ fn long_status_scene(s: &mut State) {
     s.status_level = hud::Level::Warn;
 }
 
+/// Сцена «О программе»: рендерит окно info (560×640) без HUD/панели.
+fn info_scene(s: &mut State) {
+    demo(s);
+    s.info_preview = true;
+}
+
 fn spec(size: (f32, f32)) -> AppSpec<State> {
     AppSpec {
         min_size: Some((0.0, 0.0)),
@@ -1622,6 +1702,7 @@ fn spec(size: (f32, f32)) -> AppSpec<State> {
             ("demo", demo),
             ("reset", reset_scene),
             ("status-long", long_status_scene),
+            ("info", info_scene),
             ("unknown", unknown_scene),
             ("prices", prices_scene),
             ("history", history_scene),
@@ -2648,6 +2729,18 @@ mod tests {
         ] {
             assert!(scenes.iter().any(|(scene, _)| *scene == name), "нет сцены {name}");
         }
+    }
+
+    #[test]
+    fn info_scene_is_registered_and_shows_info_window() {
+        let mut s = State::default();
+        info_scene(&mut s);
+        assert!(s.info_preview);
+        assert!(!s.panel_preview);
+        assert_eq!((info::WIDTH, info::HEIGHT), (560.0, 640.0));
+        assert_eq!(info::WINDOW_TITLE, "LootTrack — о программе");
+        let scenes = spec((info::WIDTH, info::HEIGHT)).scenes;
+        assert!(scenes.iter().any(|(scene, _)| *scene == "info"), "нет сцены info");
     }
 
     #[test]

@@ -167,6 +167,9 @@ pub struct State {
     /// Headless-сцены панели: главное окно рисует `panel::view` вместо HUD.
     /// В живом приложении всегда false.
     pub panel_preview: bool,
+    /// Headless-сцена «О программе»: главное окно рисует `info::view`.
+    /// В живом приложении всегда false.
+    pub info_preview: bool,
     /// Состояние вкладки «Аналитика» (встроенной в единое окно панели).
     pub analytics_win: crate::analytics_window::AnalyticsWindowState,
 }
@@ -193,6 +196,7 @@ impl Default for State {
             exp_hud: false,
             panel: crate::panel::PanelState::default(),
             panel_preview: false,
+            info_preview: false,
             analytics_win: crate::analytics_window::AnalyticsWindowState::default(),
         }
     }
@@ -458,6 +462,7 @@ pub fn duration_compact(seconds: i64) -> String {
 /// Иконки — SVG в стиле Lucide (лицензия ISC), по одному разу на процесс.
 struct Icons {
     help: IconSource,
+    info: IconSource,
     prices: IconSource,
     settings: IconSource,
     pause: IconSource,
@@ -484,6 +489,10 @@ static ICONS: LazyLock<Icons> = LazyLock::new(|| Icons {
     help: svg(
         "help",
         r#"<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>"#,
+    ),
+    info: svg(
+        "info",
+        r#"<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>"#,
     ),
     prices: svg(
         "prices",
@@ -526,6 +535,11 @@ pub(crate) fn play_glyph(size: f32, color: Color) -> El {
 
 pub(crate) fn pause_glyph(size: f32, color: Color) -> El {
     glyph(&ICONS.pause, size, color)
+}
+
+/// Иконка «i» для кнопок «О программе» в теме Royal (SVG в цвет текста).
+pub(crate) fn info_glyph(size: f32, color: Color) -> El {
+    glyph(&ICONS.info, size, color)
 }
 
 fn coin(size: f32) -> El {
@@ -900,6 +914,10 @@ fn header_row(s: &State, status_text: &str, status_color: Color) -> El {
                 .help(status_line),
         )
         .child(
+            icon_btn("hud-info", "О программе", &ICONS.info, c_dim(theme), 14.0, theme)
+                .on_press(|_: &mut State| crate::open_info_window()),
+        )
+        .child(
             icon_btn("hud-collapse", "Свернуть", &ICONS.chevron_up, c_dim(theme), 13.0, theme)
                 .on_press(|s: &mut State| toggle_collapse(s)),
         )
@@ -1270,7 +1288,23 @@ fn strip_view_vertical(s: &State) -> El {
                 }),
                         ),
                 )
-                .child(pause_button_small(s.stats.paused, theme)),
+                // Нижний ряд: пауза 38 px + «О программе» 24 px (38 + 6 + 24 = 68 ≤ 76 px),
+                // высота компактного HUD не меняется.
+                .child(
+                    row()
+                        .key("vstrip-bottom-row")
+                        .items_center()
+                        .justify_center()
+                        .gap(6.0)
+                        .child(pause_button_small(s.stats.paused, theme))
+                        .child(
+                            icon_btn("hud-info", "О программе", &ICONS.info, c_dim(theme), 14.0, theme)
+                                .w(24.0)
+                                .h(24.0)
+                                .padding(4.0)
+                                .on_press(|_: &mut State| crate::open_info_window()),
+                        ),
+                ),
         );
     if s.confirm_reset {
         root.push_child(reset_dialog(theme, true));
@@ -1712,6 +1746,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn info_button_builds_and_compact_sizes_unchanged() {
+        use crate::theme::Theme;
+        let btn = icon_btn(
+            "hud-info",
+            "О программе",
+            &ICONS.info,
+            c_dim(Theme::Glass),
+            14.0,
+            Theme::Glass,
+        );
+        assert_eq!(btn.key_ref(), Some("hud-info"));
+        assert_eq!(compact_size(Theme::Glass, false), (88.0, 402.0));
+        assert_eq!(compact_size(Theme::Glass, true), (88.0, 466.0));
+        assert_eq!(compact_size(Theme::Royal, false), (88.0, 446.0));
+        assert_eq!(compact_size(Theme::Royal, true), (88.0, 510.0));
     }
 
     #[test]

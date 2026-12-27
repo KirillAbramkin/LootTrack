@@ -2419,6 +2419,11 @@ fn settings_card(key: &str, title: &str, rows: Vec<El>) -> El {
     panel_card(key, title, rows)
 }
 
+/// Карточка «О ПРОГРАММЕ» внизу вкладки «Основные»: тот же текст, что в окне info.
+fn about_card() -> El {
+    panel_card("card-about", "О ПРОГРАММЕ", vec![crate::info::message_content()])
+}
+
 fn setting_line(label: &str, key: &str, edit: &TextEdit, width: f32, hint: &str) -> El {
     let key_name = key.to_string();
     col()
@@ -3776,6 +3781,7 @@ fn settings_view(s: &State) -> El {
             root.push_child(cards_card);
             root.push_child(settings_card("card-tiers", "СРАБАТЫВАНИЯ (ПОРОГ · ЗВУК)", tier_card_rows));
             root.push_child(sound_card);
+            root.push_child(about_card());
         }
         SettingsTab::Advanced => {
             root.push_child(ocr_card);
@@ -5001,6 +5007,15 @@ mod tests {
         s.panel.excluded_open = false;
         s.panel.excluded_filter.text.clear();
         assert_eq!(excluded_card(&s).key_ref(), Some("card-excluded"));
+    }
+
+    #[test]
+    fn about_card_builds_in_settings_basic() {
+        assert_eq!(about_card().key_ref(), Some("card-about"));
+        let mut s = state();
+        s.panel.section = Section::Settings;
+        s.panel.settings_tab = SettingsTab::Basic;
+        assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
     }
 
     #[test]

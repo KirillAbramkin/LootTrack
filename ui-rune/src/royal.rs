@@ -92,6 +92,39 @@ fn close_btn(sz: f32, isz: f32) -> El {
     )
 }
 
+/// Кнопка «О программе» в стиле квадратной плитки slotN.png (развёрнутый Royal).
+fn info_btn(sz: f32, isz: f32) -> El {
+    let base = row()
+        .key("hud-info")
+        .label("О программе")
+        .role("button")
+        .focusable(true)
+        .w(sz)
+        .h(sz)
+        .items_center()
+        .justify_center()
+        .pixels(slot_bg(sz))
+        .child(hud::info_glyph(isz, R_CREAM));
+    hud::with_tip(base, "О программе").on_press(|_: &mut State| crate::open_info_window())
+}
+
+/// Маленькая «i» в полосе royal_header_mini компактного Royal (14×14).
+fn info_mini_btn() -> El {
+    let base = row()
+        .key("hud-info")
+        .label("О программе")
+        .role("button")
+        .focusable(true)
+        .w(14.0)
+        .h(14.0)
+        .radius(7.0)
+        .items_center()
+        .justify_center()
+        .hover(Color { r: 1.0, g: 1.0, b: 1.0, a: 0.14 })
+        .child(hud::info_glyph(11.0, R_CREAM));
+    hud::with_tip(base, "О программе").on_press(|_: &mut State| crate::open_info_window())
+}
+
 /// Глянцевая кнопка «Пауза» (красная) / «Продолжить»-«Играть» (зелёная).
 /// variant: 0 = lg 172×34, 1 = sm 76×28 (компакт вертикальный).
 fn pause_btn(s: &State, variant: u8) -> El {
@@ -441,6 +474,7 @@ fn toolbar_normal(s: &State) -> El {
         .justify_end()
         .pr(8.0)
         .gap(3.0)
+        .child(info_btn(22.0, 14.0))
         .child(collapse_btn(s, 22.0, 15.0))
         .child(pin_btn(s, 22.0, 15.0))
 }
@@ -535,8 +569,17 @@ fn v_compact(s: &State) -> El {
                 .h(18.0)
                 .pixels(assets::royal_header_mini())
                 .items_center()
-                .justify_center()
-                .child(t("LOOTTRACK", theme::royal_tiny_center(), R_CREAM)),
+                // Слева такой же спейсер, как кнопка «i» справа, чтобы надпись
+                // LOOTTRACK осталась по центру полосы.
+                .child(el().w(14.0).h(14.0))
+                .child(
+                    row()
+                        .grow(1.0)
+                        .items_center()
+                        .justify_center()
+                        .child(t("LOOTTRACK", theme::royal_tiny_center(), R_CREAM)),
+                )
+                .child(info_mini_btn()),
         )
         .child(el().h(4.0));
     let sums = summary_rows(s);
@@ -674,5 +717,11 @@ mod tests {
         let off = State { exp_hud: false, ..State::default() };
         let keys: Vec<&str> = summary_rows(&off).iter().map(|r| r.key).collect();
         assert_eq!(keys, vec!["total", "rate", "time"]);
+    }
+
+    #[test]
+    fn info_buttons_build_with_expected_keys() {
+        assert_eq!(info_btn(22.0, 14.0).key_ref(), Some("hud-info"));
+        assert_eq!(info_mini_btn().key_ref(), Some("hud-info"));
     }
 }
