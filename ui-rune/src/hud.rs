@@ -219,10 +219,17 @@ impl State {
         self.fx_until.is_some_and(|until| Instant::now() < until)
     }
 
-    /// Кладёт анимацию дропа в очередь (FIFO). Если анимация сейчас не идёт —
-    /// запускает сразу; при переполнении очереди (20) новый дроп перебивает текущую.
+    /// Кладёт анимацию дропа в очередь (FIFO). Если анимация сейчас не идёт и
+    /// очередь пуста — запускает сразу; при переполнении очереди (20) новый дроп
+    /// перебивает текущую. Дропы ниже «Порога эффекта» в очередь не попадают.
     fn enqueue_drop_fx(&mut self, name: &str, total: i64, kind: &str) {
-        if self.fx_active_now() {
+        if total < self.fx.threshold {
+            return;
+        }
+        // Если идёт анимация или в очереди уже есть ожидающие (граница кадров
+        // fx_loop) — новый дроп встаёт в конец очереди, а не обгоняет её.
+        let busy = self.fx_active_now() || !self.fx_queue.is_empty();
+        if busy {
             if self.fx_queue.len() >= FX_QUEUE_LIMIT {
                 self.fx_queue.clear();
                 self.start_drop_fx(name, total, kind, true);
@@ -1553,37 +1560,44 @@ mod tests {
     #[test]
     fn drop_animations_are_queued_fifo_with_limit_20() {
         let mut st = State::default();
-        let mut drop_item = |st: &mut State, name: &str, anim: &str| {
+        let drop_item = |st: &mut State, name: &str, anim: &str, total: i64| {
             st.apply(Message::Drop {
                 name: name.to_string(),
-                total: 1000,
+                total,
                 threshold: 0,
                 animation: anim.to_string(),
             });
         };
         // Первый дроп при простое запускается сразу.
-        drop_item(&mut st, "first", "cards");
+        drop_item(&mut st, "first", "cards", 1000);
         assert!(st.fx_queue.is_empty());
         assert!(st.fx_until.is_some());
         // Следующие — в очередь FIFO, одинаковые подряд не схлопываются.
-        drop_item(&mut st, "second", "coins");
-        drop_item(&mut st, "second", "coins");
-        drop_item(&mut st, "third", "rings");
-        drop_item(&mut st, "noanim", "none");
+        drop_item(&mut st, "second", "coins", 1000);
+        drop_item(&mut st, "second", "coins", 1000);
+        drop_item(&mut st, "third", "rings", 1000);
+        drop_item(&mut st, "noanim", "none", 1000);
         let names: Vec<&str> = st.fx_queue.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, vec!["second", "second", "third"]);
+        // Дропы ниже «Порога эффекта» не занимают очередь и не сбрасывают её.
+        st.fx.configure(500, 2.2, 1.0);
+        for _ in 0..25 {
+            drop_item(&mut st, "low", "coins", 499);
+        }
+        assert_eq!(st.fx_queue.len(), 3, "подпороговые дропы игнорируются");
+        st.fx.configure(0, 2.2, 1.0);
         // Добираем очередь до лимита 20.
         for i in st.fx_queue.len()..FX_QUEUE_LIMIT {
-            drop_item(&mut st, &format!("q{i}"), "coins");
+            drop_item(&mut st, &format!("q{i}"), "coins", 1000);
         }
         assert_eq!(st.fx_queue.len(), FX_QUEUE_LIMIT);
         // Переполнение: 21-й дроп перебивает — очередь очищается, анимация стартует сразу.
-        drop_item(&mut st, "overflow", "cards");
+        drop_item(&mut st, "overflow", "cards", 1000);
         assert!(st.fx_queue.is_empty());
         assert!(st.fx_until.is_some());
         // По окончании текущей запускается следующая по порядку.
-        drop_item(&mut st, "after1", "coins");
-        drop_item(&mut st, "after2", "rings");
+        drop_item(&mut st, "after1", "coins", 1000);
+        drop_item(&mut st, "after2", "rings", 1000);
         assert_eq!(st.fx_queue.len(), 2);
         assert!(st.start_next_queued_fx().is_some());
         assert_eq!(st.fx_queue.len(), 1);

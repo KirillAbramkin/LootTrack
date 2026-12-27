@@ -145,20 +145,33 @@ impl Drop for MciAudio {
     }
 }
 
+/// Результат запуска файла: не запустился (битый/неподдерживаемый) или играет.
+enum SoundStart {
+    Failed,
+    Playing(Option<u64>),
+}
+
 fn worker(rx: mpsc::Receiver<AudioCmd>, volume: Arc<Mutex<f64>>) {
     let mut queue = SoundQueue::default();
     // Текущий звук: (дедлайн по известной длительности, момент старта).
     let mut current: Option<(Option<Instant>, Instant)> = None;
     loop {
+        // Если ничего не играет — берём следующий из очереди; битые файлы
+        // (не запустились) пропускаем сразу, не занимая очередь ожиданием.
+        while current.is_none() {
+            let Some(next) = queue.pop() else { break };
+            let vol = *volume.lock().unwrap();
+            current = start_sound(&next, vol);
+        }
         let timeout = if current.is_some() { Duration::from_millis(40) } else { Duration::from_secs(60) };
         match rx.recv_timeout(timeout) {
             Ok(AudioCmd::Play(path)) => {
                 let vol = *volume.lock().unwrap();
                 if current.is_none() {
-                    current = Some(start_sound(&path, vol));
+                    current = start_sound(&path, vol);
                 } else if queue.push(path.clone()) {
                     // Переполнение очереди: новый звук перебивает текущий.
-                    current = Some(start_sound(&path, vol));
+                    current = start_sound(&path, vol);
                 }
             }
             Ok(AudioCmd::Stop) => {
@@ -180,22 +193,23 @@ fn worker(rx: mpsc::Receiver<AudioCmd>, volume: Arc<Mutex<f64>>) {
         if let Some((deadline, started)) = current {
             if sound_finished(deadline, started) {
                 current = None;
-                if let Some(next) = queue.pop() {
-                    let vol = *volume.lock().unwrap();
-                    current = Some(start_sound(&next, vol));
-                }
             }
         }
     }
     mci_close();
 }
 
-/// Запускает звук и возвращает (дедлайн, старт) для ожидания окончания.
-fn start_sound(path: &Path, volume: f64) -> (Option<Instant>, Instant) {
+/// Запускает звук и возвращает (дедлайн, старт) для ожидания окончания;
+/// `None` — файл не запустился (сразу берём следующий из очереди).
+fn start_sound(path: &Path, volume: f64) -> Option<(Option<Instant>, Instant)> {
     let started = Instant::now();
-    let len_ms = play_file(path, volume);
-    let deadline = len_ms.map(|ms| started + Duration::from_millis(ms.max(1)));
-    (deadline, started)
+    match play_file(path, volume) {
+        SoundStart::Failed => None,
+        SoundStart::Playing(len_ms) => {
+            let deadline = len_ms.map(|ms| started + Duration::from_millis(ms.max(1)));
+            Some((deadline, started))
+        }
+    }
 }
 
 /// Звук доиграл? Если длительность известна — по таймеру; иначе опрашиваем MCI.
@@ -265,7 +279,7 @@ fn mci_close() {
 fn mci_close() {}
 
 #[cfg(windows)]
-fn play_file(path: &Path, volume: f64) -> Option<u64> {
+fn play_file(path: &Path, volume: f64) -> SoundStart {
     mci_close();
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let kind = if ext == "wav" { "waveaudio" } else { "mpegvideo" };
@@ -276,7 +290,7 @@ fn play_file(path: &Path, volume: f64) -> Option<u64> {
         let open_auto = format!("open \"{}\" alias lt_sound", path_text);
         if mci_send(&open_auto) != 0 {
             super::log_warn("alerts.audio", &format!("MCI: не удалось открыть {}", path_text));
-            return None;
+            return SoundStart::Failed;
         }
     }
     let vol = (volume.clamp(0.0, 1.0) * 1000.0).round() as i64;
@@ -284,15 +298,15 @@ fn play_file(path: &Path, volume: f64) -> Option<u64> {
     if mci_send("play lt_sound") != 0 {
         super::log_warn("alerts.audio", &format!("MCI: не удалось воспроизвести {}", path_text));
         mci_close();
-        return None;
+        return SoundStart::Failed;
     }
-    mci_length_ms()
+    SoundStart::Playing(mci_length_ms())
 }
 
 #[cfg(not(windows))]
-fn play_file(path: &Path, _volume: f64) -> Option<u64> {
+fn play_file(path: &Path, _volume: f64) -> SoundStart {
     super::log_warn("alerts.audio", &format!("Воспроизведение недоступно: {}", path.display()));
-    None
+    SoundStart::Playing(None)
 }
 
 #[cfg(test)]

@@ -1290,24 +1290,32 @@ fn fx_loop(handle: AppHandle<State>) {
             handle.update(move |s: &mut State, _| {
                 // Если новый дроп уже запустил эффект сам (show_fx выставил свежий
                 // дедлайн), очередь не трогаем.
-                let started = if fx_deadline_set() { None } else { s.start_next_queued_fx() };
-                let _ = tx.send(started);
+                let next_ms = if fx_deadline_set() { None } else { s.start_next_queued_fx() };
+                if let Some(ms) = next_ms {
+                    // Дедлайн ставим прямо в UI-потоке (не полагаемся на таймаут
+                    // цикла): следующая анимация не потеряется при задержке кадра.
+                    let mut guard = FX_DEADLINE.lock().unwrap_or_else(|err| err.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+                    }
+                    FX_ACTIVE.store(true, Ordering::Relaxed);
+                    FX_WAKE.notify_all();
+                }
+                let _ = tx.send(next_ms.is_some());
             });
-            let next_ms = rx.recv_timeout(std::time::Duration::from_secs(1)).ok().flatten();
-            let mut guard = FX_DEADLINE.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.is_some() {
-                // Уже запущен новый дроп — оставляем его дедлайн.
-            } else if let Some(ms) = next_ms {
-                *guard = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
-                FX_ACTIVE.store(true, Ordering::Relaxed);
-                FX_WAKE.notify_all();
-            } else {
-                FX_ACTIVE.store(false, Ordering::Relaxed);
-                // Закрываем окно: следующий дроп создаст его заново, а в простое
-                // поверхность не держит GPU-память.
-                if let Ok(mut fx) = FX.lock() {
-                    if let Some(window) = fx.take() {
-                        window.close();
+            // Ждём выполнения замыкания в UI-потоке (без таймаута, чтобы не
+            // закрыть окно и не потерять следующую анимацию при задержке).
+            let started = rx.recv().unwrap_or(false);
+            if !started {
+                let guard = FX_DEADLINE.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.is_none() {
+                    FX_ACTIVE.store(false, Ordering::Relaxed);
+                    // Закрываем окно: следующий дроп создаст его заново, а в простое
+                    // поверхность не держит GPU-память.
+                    if let Ok(mut fx) = FX.lock() {
+                        if let Some(window) = fx.take() {
+                            window.close();
+                        }
                     }
                 }
             }
