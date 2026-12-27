@@ -46,16 +46,17 @@ pub fn is_mutation(name: &str) -> bool {
     MUTATIONS.contains(&name)
 }
 
-/// Необязательный параметр `slots` (0..3); по умолчанию 0 — без слотов.
-fn cmd_slots(data: &Value) -> Result<i64, CommandError> {
+/// Необязательный параметр `slots` (0..3): `None` — ключа нет (не задан),
+/// `Some(0)` — явный выбор «без слотов» (важно для неизвестного с суффиксом).
+fn cmd_slots(data: &Value) -> Result<Option<i64>, CommandError> {
     match data.get("slots") {
-        None | Some(Value::Null) => Ok(0),
+        None | Some(Value::Null) => Ok(None),
         Some(v) => {
             let slots = cmd_as_int(Some(v), "slots")?;
             if !(0..=MAX_SLOTS).contains(&slots) {
                 return err(format!("slots: ожидается число от 0 до {}", MAX_SLOTS));
             }
-            Ok(slots)
+            Ok(Some(slots))
         }
     }
 }
@@ -546,10 +547,10 @@ impl Engine {
         let name = cmd_as_text(data.get("name"), "name")?;
         let limit_val = data.get("limit").cloned().unwrap_or(json!(5));
         let limit = cmd_as_int(Some(&limit_val), "limit")?.clamp(1, 10) as usize;
-        // Слоты: из параметра `slots` или из суффикса имени («Имя (2 слота)»).
+        // Слоты: явный параметр `slots` (в т.ч. 0) или суффикс имени («Имя (2 слота)»).
         let (base, name_slots) = parse_slot_key(&name);
         let slots_param = cmd_slots(data)?;
-        let slots = if slots_param > 0 { slots_param } else { name_slots };
+        let slots = slots_param.unwrap_or(name_slots);
         // Подсказки — базовые имена; цена — цена слота или fallback на цену без слотов.
         let items = self.book.suggest_slots(&base, slots, limit);
         let arr: Vec<Value> = items.iter().map(|(name, price)| json!([name, price])).collect();
@@ -565,7 +566,7 @@ impl Engine {
         }
         let (base, name_slots) = parse_slot_key(&name);
         let slots_param = cmd_slots(data)?;
-        let slots = if slots_param > 0 { slots_param } else { name_slots };
+        let slots = slots_param.unwrap_or(name_slots);
         let display = slot_key(&base, slots);
         let m = self.book.add(&display, price);
         self.stats.reprice(&mut self.book);
@@ -587,7 +588,7 @@ impl Engine {
         // Имя может быть с суффиксом слотов («Имя (2 слота)»).
         let (base, name_slots) = parse_slot_key(&name);
         let slots_param = cmd_slots(data)?;
-        let slots = if slots_param > 0 { slots_param } else { name_slots };
+        let slots = slots_param.unwrap_or(name_slots);
         let display = slot_key(&base, slots);
         if !self.book.delete(&display) {
             return err(format!("«{}» нет в базе цен", display));
@@ -613,27 +614,20 @@ impl Engine {
         let _ = data_obj(data)?;
         let raw = cmd_as_text(data.get("raw"), "raw")?;
         let target = cmd_as_text(data.get("target"), "target")?;
-        // Слоты: явный параметр `slots` (ручной выбор в UI) → суффикс неизвестного
-        // («Имя (2 слота)») → суффикс цели.
+        // Слоты: явный параметр `slots` (ручной выбор в UI, в т.ч. 0 — «без
+        // слотов») → суффикс цели → суффикс неизвестного («Имя (2 слота)»).
         let (_, raw_slots) = parse_slot_key(&raw);
         let (target_base, target_slots) = parse_slot_key(&target);
         let slots_param = cmd_slots(data)?;
-        let slots = if slots_param > 0 {
-            slots_param
-        } else if raw_slots > 0 {
-            raw_slots
-        } else {
-            target_slots
-        };
+        let slots = slots_param.unwrap_or(if target_slots > 0 { target_slots } else { raw_slots });
         let price = self
             .book
             .price_of(&slot_key(&target_base, slots))
             .or_else(|| self.book.price_of(&target_base))
             .unwrap_or(0);
         self.book.add_alias(&raw, &target_base);
-        let display = slot_key(&target_base, slots);
         let qty = if price != 0 {
-            self.stats.bind_price(&raw, &display, price)
+            self.stats.bind_price_explicit(&raw, &target_base, slots, price)
         } else {
             self.stats.remove_unknown(&raw)
         };
@@ -648,20 +642,13 @@ impl Engine {
         if price <= 0 {
             return err("price: цена должна быть больше нуля");
         }
-        // Слоты: из параметра, из имени неизвестного или цели; неизвестный
-        // предмет со слотами («Имя (2 слота)») сохраняет свой вариант.
+        // Слоты: явный параметр `slots` (ручной выбор в UI, в т.ч. 0 — «без
+        // слотов») → суффикс цели → суффикс неизвестного («Имя (2 слота)»).
         let (_, raw_slots) = parse_slot_key(&raw);
         let (can_base, can_slots) = parse_slot_key(&canonical);
         let slots_param = cmd_slots(data)?;
-        let slots = if slots_param > 0 {
-            slots_param
-        } else if raw_slots > 0 {
-            raw_slots
-        } else {
-            can_slots
-        };
-        let target = slot_key(&can_base, slots);
-        let qty = self.stats.bind_price(&raw, &target, price);
+        let slots = slots_param.unwrap_or(if can_slots > 0 { can_slots } else { raw_slots });
+        let qty = self.stats.bind_price_explicit(&raw, &can_base, slots, price);
         Ok(json!({"qty": qty}))
     }
 
@@ -2358,6 +2345,58 @@ mod tests {
         let snap = engine.stats.snapshot();
         assert_eq!(snap.items.get("Цель (1 слот)"), Some(&1));
         assert!(!snap.items.contains_key("Цель (2 слота)"));
+
+        // Явный выбор «Без слотов» (slots: 0) перебивает суффикс неизвестного.
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Щит (2 слота)".into(),
+            raw_name: "Щит".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "10:01:10".into(),
+            location: "Пещеры".into(),
+            ratio: 0.0,
+        }));
+        let res = engine
+            .router_apply("bind_price", &json!({"raw": "Щит (2 слота)", "canonical": "Щит", "price": 300, "slots": 0}))
+            .unwrap();
+        assert_eq!(res["qty"], json!(1));
+        let snap = engine.stats.snapshot();
+        assert_eq!(snap.items.get("Щит"), Some(&1));
+        assert!(!snap.items.contains_key("Щит (2 слота)"));
+
+        // Без параметра slots сохраняется суффикс неизвестного.
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Клинок (2 слота)".into(),
+            raw_name: "Клинок".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "10:01:20".into(),
+            location: "Пещеры".into(),
+            ratio: 0.0,
+        }));
+        let res = engine
+            .router_apply("bind_price", &json!({"raw": "Клинок (2 слота)", "canonical": "Клинок", "price": 400}))
+            .unwrap();
+        assert_eq!(res["qty"], json!(1));
+        assert_eq!(engine.stats.snapshot().items.get("Клинок (2 слота)"), Some(&1));
+
+        // Без slots суффикс цели важнее суффикса неизвестного.
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Меч (2 слота)".into(),
+            raw_name: "Меч".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "10:01:30".into(),
+            location: "Пещеры".into(),
+            ratio: 0.0,
+        }));
+        engine
+            .router_apply("bind_price", &json!({"raw": "Меч (2 слота)", "canonical": "Меч (3 слота)", "price": 500}))
+            .unwrap();
+        assert_eq!(engine.stats.snapshot().items.get("Меч (3 слота)"), Some(&1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2391,6 +2430,49 @@ mod tests {
         assert_eq!(snap.items.get("Видящий истину (1 слот)"), Some(&1));
         assert!(snap.unknown.is_empty());
         assert_eq!(engine.book.resolve_slots("Видищий истину", 1).price, Some(1500));
+
+        // Явный выбор «Без слотов» (slots: 0) для неизвестного с суффиксом.
+        engine.router_apply("set_price", &json!({"name": "Силовая пластина", "price": 300})).unwrap();
+        engine
+            .router_apply("set_price", &json!({"name": "Силовая пластина", "price": 450, "slots": 2}))
+            .unwrap();
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Силовая пластина (2 слота)".into(),
+            raw_name: "Силовая пластина".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "10:00:05".into(),
+            location: "Пещеры".into(),
+            ratio: 0.0,
+        }));
+        let res = engine
+            .router_apply(
+                "set_alias",
+                &json!({"raw": "Силовая пластина (2 слота)", "target": "Силовая пластина", "slots": 0}),
+            )
+            .unwrap();
+        assert_eq!(res["price"], json!(300));
+        assert_eq!(res["qty"], json!(1));
+        let snap = engine.stats.snapshot();
+        assert_eq!(snap.items.get("Силовая пластина"), Some(&1));
+        assert!(!snap.items.contains_key("Силовая пластина (2 слота)"));
+        // Без slots — сохраняется суффикс неизвестного (цена 2 слотов = 450).
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Силовая пластина (2 слота)".into(),
+            raw_name: "Силовая пластина".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "10:00:06".into(),
+            location: "Пещеры".into(),
+            ratio: 0.0,
+        }));
+        let res = engine
+            .router_apply("set_alias", &json!({"raw": "Силовая пластина (2 слота)", "target": "Силовая пластина"}))
+            .unwrap();
+        assert_eq!(res["price"], json!(450));
+        assert_eq!(engine.stats.snapshot().items.get("Силовая пластина (2 слота)"), Some(&1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

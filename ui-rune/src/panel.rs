@@ -1343,8 +1343,9 @@ impl PanelState {
             }
             "delete_profile" => {
                 self.apply_profiles_response(data);
-                // Возвращаемся в меню профилей с обновлённым списком.
-                self.profiles_open = true;
+                // Возвращаемся в меню профилей с обновлённым списком, только если
+                // пользователь всё ещё в «Настройках» (не ушёл в другой раздел).
+                self.profiles_open = self.section == Section::Settings;
             }
             "switch_profile" => {
                 self.apply_profiles_response(data);
@@ -5572,6 +5573,21 @@ mod tests {
         assert!(s.panel.profiles_open);
         assert_eq!(s.panel.profiles.len(), 2);
         assert_eq!(s.panel.status, "профиль удалён");
+        // Если пользователь ушёл в другой раздел, ответ delete_profile не
+        // открывает меню профилей поверх чужого раздела.
+        select(&mut s, Section::Prices);
+        s.panel.pending.push((7, "delete_profile".to_string()));
+        s.panel.apply_result(
+            7,
+            true,
+            &json!({
+                "deleted": "p1",
+                "active": "base", "active_name": "Феникс",
+                "profiles": [{"id": "base", "name": "Феникс", "active": true, "base": true}]
+            }),
+            "",
+        );
+        assert!(!s.panel.profiles_open, "меню профилей не всплывает поверх другого раздела");
 
         // Ошибка команды профиля — в error, статус не затирается.
         s.panel.pending.push((6, "create_profile".to_string()));

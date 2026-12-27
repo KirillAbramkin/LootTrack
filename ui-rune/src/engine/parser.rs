@@ -1652,22 +1652,32 @@ impl SessionStats {
     }
 
     pub fn bind_price(&mut self, raw_name: &str, canonical: &str, price: i64) -> i64 {
+        // Без явного выбора слотов: суффикс цели (например, «Цель (1 слот)»)
+        // важнее суффикса неизвестного, иначе сохраняется суффикс неизвестного.
+        let (_, raw_slots) = parse_slot_key(raw_name);
+        let (can_base, can_slots) = parse_slot_key(canonical);
+        let slots = if can_slots > 0 { can_slots } else { raw_slots };
+        let display = slot_key(&can_base, slots);
+        self.bind_unknown_to(raw_name, &display, price)
+    }
+
+    /// Привязка с явным числом слотов (ручной выбор пользователя, включая 0 —
+    /// «без слотов»): суффикс неизвестного игнорируется.
+    pub fn bind_price_explicit(&mut self, raw_name: &str, canonical_base: &str, slots: i64, price: i64) -> i64 {
+        let display = slot_key(canonical_base, slots.clamp(0, crate::engine::store::MAX_SLOTS));
+        self.bind_unknown_to(raw_name, &display, price)
+    }
+
+    fn bind_unknown_to(&mut self, raw_name: &str, canonical: &str, price: i64) -> i64 {
         let qty = self.unknown.remove(raw_name).unwrap_or(0);
         if qty > 0 {
-            // Явно выбранные слоты (суффикс цели, например «Цель (1 слот)» после
-            // ручного выбора в UI) имеют приоритет; иначе сохраняется суффикс
-            // неизвестного («Имя (2 слота)»), даже если цель указана без него.
-            let (_, raw_slots) = parse_slot_key(raw_name);
-            let (can_base, can_slots) = parse_slot_key(canonical);
-            let slots = if can_slots > 0 { can_slots } else { raw_slots };
-            let canonical = slot_key(&can_base, slots);
-            *self.items.entry(canonical.clone()).or_insert(0) += qty;
+            *self.items.entry(canonical.to_string()).or_insert(0) += qty;
             self.items_value += price * qty;
             self.last_event_text = format!(
                 "{} x{} ({})",
                 canonical, qty, fmt_thousands(price * qty)
             );
-            self.relabel_event_log(raw_name, &canonical, price);
+            self.relabel_event_log(raw_name, canonical, price);
         }
         qty
     }
@@ -2405,5 +2415,19 @@ mod tests {
         }));
         assert_eq!(stats.bind_price("Щит (2 слота)", "Щит", 300), 1);
         assert_eq!(stats.snapshot().items.get("Щит (2 слота)"), Some(&1));
+        // Явный выбор «без слотов» (slots = 0) снимает суффикс неизвестного.
+        stats.apply(&Event::Item(ItemEvent {
+            name: "Кираса (2 слота)".into(),
+            raw_name: "Кираса".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "10:00:22".into(),
+            location: "Пещеры".into(),
+            ratio: 0.0,
+        }));
+        assert_eq!(stats.bind_price_explicit("Кираса (2 слота)", "Кираса", 0, 900), 1);
+        assert_eq!(stats.snapshot().items.get("Кираса"), Some(&1));
+        assert!(!stats.snapshot().items.contains_key("Кираса (2 слота)"));
     }
 }
