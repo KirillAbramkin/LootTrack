@@ -420,7 +420,9 @@ impl SessionStore {
             if let Some(events) = obj.get_mut("event_log").and_then(Value::as_array_mut) {
                 events.retain(|e| e.get("type").and_then(Value::as_str) != Some("item_unknown"));
             }
-            write_json(&path, &payload);
+            if !write_json(&path, &payload) {
+                super::log_warn("data.sessions", &format!("Не удалось записать {}", path.display()));
+            }
             cleaned.insert(name, known_qty);
         }
         for entry in self.history.iter_mut() {
@@ -434,7 +436,10 @@ impl SessionStore {
                 }
             }
         }
-        let _ = write_json(&self.dir.join("history.json"), &Value::Array(self.history.clone()));
+        let history_path = self.dir.join("history.json");
+        if !write_json(&history_path, &Value::Array(self.history.clone())) {
+            super::log_warn("data.sessions", &format!("Не удалось записать {}", history_path.display()));
+        }
         Ok(removed)
     }
 

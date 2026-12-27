@@ -106,9 +106,32 @@ fn data_obj(data: &Value) -> Result<&Map<String, Value>, CommandError> {
     data.as_object().ok_or_else(|| CommandError("данные команды должны быть словарём".to_string()))
 }
 
-/// Общие параметры аналитики (`days`, `group`, `location`) с той же валидацией,
-/// что у `get_analytics`.
-fn parse_analytics_params(data: &Value) -> Result<(i64, String, String), CommandError> {
+/// Необязательный флаг `today`: период «Сегодня» — календарный день с 00:00.
+fn analytics_today(data: &Value) -> Result<bool, CommandError> {
+    match data.get("today") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        _ => err("today: ожидается true или false"),
+    }
+}
+
+/// Отсечка периода аналитики: `today` — с 00:00 сегодняшнего локального дня;
+/// иначе `days > 0` — последние `days` суток от текущего момента; 0 — всё.
+fn analytics_cutoff(days: i64, today: bool) -> Option<NaiveDateTime> {
+    if today {
+        let now = Local::now().naive_local();
+        return Some(now.date().and_hms_opt(0, 0, 0).unwrap_or(now));
+    }
+    if days > 0 {
+        Some(Local::now().naive_local() - Duration::days(days))
+    } else {
+        None
+    }
+}
+
+/// Общие параметры аналитики (`days`, `group`, `location`, `today`) с той же
+/// валидацией, что у `get_analytics`.
+fn parse_analytics_params(data: &Value) -> Result<(i64, String, String, bool), CommandError> {
     let _ = data_obj(data)?;
     let days_val = data.get("days").cloned().unwrap_or(json!(0));
     let days = cmd_as_int(Some(&days_val), "days")?.clamp(0, 3650);
@@ -117,7 +140,8 @@ fn parse_analytics_params(data: &Value) -> Result<(i64, String, String), Command
         return err("group: ожидается day, week, month или year");
     }
     let only_location = py_str(data.get("location")).trim().to_string();
-    Ok((days, group, only_location))
+    let today = analytics_today(data)?;
+    Ok((days, group, only_location, today))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -871,12 +895,9 @@ impl Engine {
             return err("group: ожидается day, week, month или year");
         }
         let only_location = py_str(data.get("location")).trim().to_string();
+        let today = analytics_today(data)?;
         let excluded: HashSet<String> = self.settings.excluded_locations();
-        let cutoff: Option<NaiveDateTime> = if days > 0 {
-            Some(Local::now().naive_local() - Duration::days(days))
-        } else {
-            None
-        };
+        let cutoff: Option<NaiveDateTime> = analytics_cutoff(days, today);
 
         let mut sessions: i64 = 0;
         let mut total: i64 = 0;
@@ -1081,14 +1102,11 @@ impl Engine {
         days: i64,
         group: &str,
         only_location: &str,
+        today: bool,
         cap: Option<usize>,
     ) -> FullReport {
         let excluded: HashSet<String> = self.settings.excluded_locations();
-        let cutoff: Option<NaiveDateTime> = if days > 0 {
-            Some(Local::now().naive_local() - Duration::days(days))
-        } else {
-            None
-        };
+        let cutoff: Option<NaiveDateTime> = analytics_cutoff(days, today);
         let mut report = FullReport {
             days,
             group: group.to_string(),
@@ -1330,13 +1348,13 @@ impl Engine {
     }
 
     fn cmd_get_analytics_full(&mut self, data: &Value) -> Result<Value, CommandError> {
-        let (days, group, only_location) = parse_analytics_params(data)?;
-        let report = self.compute_full_report(days, &group, &only_location, Some(2000));
+        let (days, group, only_location, today) = parse_analytics_params(data)?;
+        let report = self.compute_full_report(days, &group, &only_location, today, Some(2000));
         Ok(full_report_json(&report))
     }
 
     fn cmd_export_analytics(&mut self, data: &Value) -> Result<Value, CommandError> {
-        let (days, group, only_location) = parse_analytics_params(data)?;
+        let (days, group, only_location, today) = parse_analytics_params(data)?;
         let table = py_str(data.get("table")).trim().to_lowercase();
         if !matches!(table.as_str(), "sessions" | "items" | "monsters" | "locations" | "overview") {
             return err("table: ожидается sessions, items, monsters, locations или overview");
@@ -1345,7 +1363,7 @@ impl Engine {
         if !matches!(format.as_str(), "csv" | "json") {
             return err("format: ожидается csv или json");
         }
-        let report = self.compute_full_report(days, &group, &only_location, None);
+        let report = self.compute_full_report(days, &group, &only_location, today, None);
         let td = table_data(&report, &table)?;
         let text = if format == "csv" {
             csv_text(&td)
@@ -2220,7 +2238,7 @@ mod tests {
         let day = engine.router_apply("get_analytics_full", &json!({"days": 1})).unwrap();
         assert_eq!(day["overview"]["sessions"], 0);
         // Лимит (cap) применяется к таблицам, итоги остаются полными; sessions — самые свежие.
-        let capped = engine.compute_full_report(0, "", "", Some(1));
+        let capped = engine.compute_full_report(0, "", "", false, Some(1));
         assert_eq!(capped.sessions.len(), 1);
         assert_eq!(capped.sessions[0].location, "Пещеры");
         assert_eq!(capped.sessions_count, 2);
@@ -2251,6 +2269,66 @@ mod tests {
             .collect();
         assert!(!opts.contains(&"Пещеры"), "{opts:?}");
         assert!(opts.contains(&"Старая"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analytics_today_period_filters_calendar_day() {
+        let dir = temp_dir("analytics_today");
+        let mut engine = engine_in(&dir);
+        let now = Local::now().naive_local();
+        let today_moment = now.date().and_hms_opt(0, 0, 10).unwrap();
+        let yesterday_moment = (now.date() - Duration::days(1)).and_hms_opt(23, 59, 50).unwrap();
+        let mk = |saved: NaiveDateTime, gold: i64, loc: &str| {
+            json!({
+                "saved_at": saved.format("%Y-%m-%dT%H:%M:%S").to_string(),
+                "elapsed_seconds": 60, "gold_picked": gold, "items_value": 0, "total": gold,
+                "per_hour": gold * 60, "items_count": 0, "unknown_items": 0, "unknown_count": 0,
+                "location": loc, "items": {}, "unknown": {}, "event_log": [],
+                "location_stats": [{"location": loc, "seconds": 60, "gold": gold, "items_value": 0, "total": gold}]
+            })
+        };
+        {
+            let db = engine.db.as_ref().unwrap();
+            let mut guard = db.lock().unwrap();
+            guard.save_session("session_20261227_235950.json", &mk(yesterday_moment, 200, "Старая")).unwrap();
+            guard.save_session("session_20261228_000010.json", &mk(today_moment, 100, "Сегодня")).unwrap();
+        }
+        // «Сегодня» (today: true) — только календарный день с 00:00 (вчерашние 23:59:50 не входят).
+        let today = engine
+            .router_apply("get_analytics_full", &json!({"days": 0, "today": true}))
+            .unwrap();
+        assert_eq!(today["overview"]["sessions"], 1);
+        assert_eq!(today["overview"]["total"], 100);
+        assert_eq!(today["sessions"][0]["location"], json!("Сегодня"));
+        // Без флага today — все сессии (как раньше).
+        let all = engine.router_apply("get_analytics_full", &json!({"days": 0})).unwrap();
+        assert_eq!(all["overview"]["sessions"], 2);
+        assert_eq!(all["overview"]["total"], 300);
+        // «24 часа» (days: 1) включает сегодняшнюю сессию.
+        let day = engine.router_apply("get_analytics_full", &json!({"days": 1})).unwrap();
+        let day_locs: Vec<&str> = day["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["location"].as_str())
+            .collect();
+        assert!(day_locs.contains(&"Сегодня"), "{day_locs:?}");
+        // Старая get_analytics тоже понимает today.
+        let legacy = engine.router_apply("get_analytics", &json!({"days": 0, "today": true})).unwrap();
+        assert_eq!(legacy["sessions"], 1);
+        assert_eq!(legacy["gold"], 100);
+        // Экспорт с today: true — только сегодняшняя сессия.
+        let res = engine
+            .router_apply("export_analytics", &json!({"table": "sessions", "format": "json", "today": true}))
+            .unwrap();
+        let path = std::path::PathBuf::from(res["path"].as_str().unwrap());
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["rows"][0]["location"], json!("Сегодня"));
+        // Неверный тип today — ошибка с понятным текстом.
+        let bad = engine.router_apply("get_analytics_full", &json!({"today": "yes"})).unwrap_err();
+        assert!(bad.0.contains("today"), "{bad}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

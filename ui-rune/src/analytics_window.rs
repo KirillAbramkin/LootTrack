@@ -197,6 +197,9 @@ pub fn default_asc(key: SortKey) -> bool {
 /// Состояние окна (хранится в общем `hud::State`).
 pub struct AnalyticsWindowState {
     pub tab: AnalyticsTab,
+    /// Период «Сегодня» — календарный день с 00:00 (флаг `today` в запросах).
+    pub today: bool,
+    /// Период в сутках (1 = «24 часа», 7/30/90/365; пусто/0 = «Всё»).
     pub days: TextEdit,
     pub location: TextEdit,
     pub group: String,
@@ -215,6 +218,7 @@ impl Default for AnalyticsWindowState {
     fn default() -> Self {
         Self {
             tab: AnalyticsTab::Overview,
+            today: false,
             days: TextEdit::default(),
             location: TextEdit::default(),
             group: "month".to_string(),
@@ -466,6 +470,7 @@ fn query_params(w: &AnalyticsWindowState) -> Value {
         "days": num(&w.days.text),
         "group": group,
         "location": w.location.text.trim(),
+        "today": w.today,
     })
 }
 
@@ -1117,24 +1122,35 @@ pub fn embedded_view(s: &State) -> El {
     let days_text = num(&w.days.text);
     let mut filters = row().key("aw-filters").w_full().gap(6.0).items_center();
     filters.push_child(section_title("ПЕРИОД:"));
+    // «Сегодня» — календарный день с 00:00 (отдельный флаг today).
+    filters.push_child(
+        small_btn("aw-period-today", "Сегодня", if w.today { GOLD } else { DIM })
+            .help("Период: Сегодня (календарный день с 00:00)")
+            .on_press(|s: &mut State| {
+                s.analytics_win.today = true;
+                request_refresh(s);
+            }),
+    );
     for (label, days, key) in [
-        ("Сутки", 1i64, "aw-period-1"),
+        ("24 часа", 1i64, "aw-period-1"),
         ("7 дн", 7i64, "aw-period-7"),
         ("30 дн", 30, "aw-period-30"),
         ("90 дн", 90, "aw-period-90"),
         ("Год", 365, "aw-period-365"),
         ("Всё", 0, "aw-period-all"),
     ] {
-        let active = if days == 0 {
-            w.days.text.trim().is_empty() || days_text == 0
-        } else {
-            days_text == days
-        };
+        let active = !w.today
+            && if days == 0 {
+                w.days.text.trim().is_empty() || days_text == 0
+            } else {
+                days_text == days
+            };
         let label_owned = label.to_string();
         filters.push_child(
             small_btn(key, label, if active { GOLD } else { DIM })
                 .help(format!("Период: {label_owned}"))
                 .on_press(move |s: &mut State| {
+                    s.analytics_win.today = false;
                     s.analytics_win.days.text = if days == 0 { String::new() } else { days.to_string() };
                     request_refresh(s);
                 }),
@@ -1513,17 +1529,28 @@ mod tests {
     }
 
     #[test]
-    fn day_period_queries_last_24_hours() {
-        // Кнопка «Сутки» ставит days = 1 (последние 24 часа), как остальные периоды.
+    fn periods_today_and_last_24_hours_query_params() {
+        // «24 часа» ставит days = 1 и today = false (последние 24 часа).
         let mut w = AnalyticsWindowState::default();
         w.days.text = "1".to_string();
         let params = query_params(&w);
         assert_eq!(params["days"], json!(1));
+        assert_eq!(params["today"], json!(false));
         assert_eq!(params["group"], json!("month"));
+        // «Сегодня» — календарный день с 00:00 (флаг today = true).
+        let mut w2 = AnalyticsWindowState::default();
+        w2.today = true;
+        w2.days.text = "1".to_string();
+        let params2 = query_params(&w2);
+        assert_eq!(params2["today"], json!(true));
+        // Экспорт использует те же параметры (today уходит в export_analytics).
         let mut s = State::default();
-        s.analytics_win.days.text = "1".to_string();
+        s.analytics_win.today = true;
         s.analytics_win.data = Some(sample());
         s.analytics_win.tab = AnalyticsTab::Overview;
+        assert_eq!(embedded_view(&s).key_ref(), Some("analytics-section"));
+        s.analytics_win.today = false;
+        s.analytics_win.days.text = "1".to_string();
         assert_eq!(embedded_view(&s).key_ref(), Some("analytics-section"));
     }
 
