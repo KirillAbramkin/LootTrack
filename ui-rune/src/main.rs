@@ -13,6 +13,7 @@
 mod hud;
 mod fx;
 mod assets;
+mod hotkeys;
 mod info;
 mod panel;
 mod analytics_window;
@@ -31,8 +32,8 @@ use std::thread;
 use loottrack_ui::engine;
 
 use rune::{
-    App, AppHandle, AppSpec, SharedWindowSpec, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
-    WindowHandle, WindowOptions,
+    App, AppHandle, AppSpec, SharedWindowSpec, Shortcut, ShortcutError, ShortcutId, Tray,
+    TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions,
 };
 
 use hud::State;
@@ -46,6 +47,15 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../assets/app_icon.png");
 static MAIN_WINDOW: Mutex<Option<WindowHandle>> = Mutex::new(None);
 
 static HANDLE: Mutex<Option<AppHandle<State>>> = Mutex::new(None);
+/// Текущие зарегистрированные горячие клавиши и их Rune-идентификаторы.
+#[derive(Clone)]
+struct HotkeyRuntime {
+    keys: hotkeys::Hotkeys,
+    ids: [Option<ShortcutId>; 3],
+}
+static HOTKEYS: Mutex<Option<HotkeyRuntime>> = Mutex::new(None);
+/// Явные CLI-флаги `--pause-key`/`--toggle-key`/`--panel-key`: приоритет на время запуска.
+static CLI_HOTKEY_OVERRIDES: Mutex<[Option<String>; 3]> = Mutex::new([None, None, None]);
 static ENGINE: Mutex<Option<Box<dyn Write + Send>>> = Mutex::new(None);
 static PAUSED: Mutex<bool> = Mutex::new(false);
 static PANEL: Mutex<Option<WindowHandle>> = Mutex::new(None);
@@ -104,8 +114,11 @@ struct Args {
     project: String,
     position: (i32, i32),
     pause_key: String,
+    pause_key_explicit: bool,
     toggle_key: String,
+    toggle_key_explicit: bool,
     panel_key: String,
+    panel_key_explicit: bool,
     data_dir: Option<String>,
     fx_test: bool,
 }
@@ -125,8 +138,11 @@ fn parse_argv<I: Iterator<Item = String>>(mut it: I) -> ParsedArgs {
         project: ".".to_string(),
         position: (34, 484),
         pause_key: "F9".to_string(),
+        pause_key_explicit: false,
         toggle_key: "F10".to_string(),
+        toggle_key_explicit: false,
         panel_key: "F11".to_string(),
+        panel_key_explicit: false,
         data_dir: None,
         fx_test: false,
     };
@@ -149,9 +165,18 @@ fn parse_argv<I: Iterator<Item = String>>(mut it: I) -> ParsedArgs {
                 args.project = it.next().unwrap_or(args.project);
                 explicit_project = true;
             }
-            "--pause-key" => args.pause_key = it.next().unwrap_or(args.pause_key),
-            "--toggle-key" => args.toggle_key = it.next().unwrap_or(args.toggle_key),
-            "--panel-key" => args.panel_key = it.next().unwrap_or(args.panel_key),
+            "--pause-key" => {
+                args.pause_key = it.next().unwrap_or(args.pause_key);
+                args.pause_key_explicit = true;
+            }
+            "--toggle-key" => {
+                args.toggle_key = it.next().unwrap_or(args.toggle_key);
+                args.toggle_key_explicit = true;
+            }
+            "--panel-key" => {
+                args.panel_key = it.next().unwrap_or(args.panel_key);
+                args.panel_key_explicit = true;
+            }
             "--data-dir" => {
                 args.data_dir = it.next();
                 explicit_data = true;
@@ -407,6 +432,185 @@ pub fn save_hud_scale(scale: f32) {
         "set_settings",
         Some(json!({ "values": { "hud": { "scale": scale } } })),
     );
+}
+
+/// Горячие клавиши из settings.json (`hotkeys.pause/toggle/panel`), по умолчанию F9/F10/F11.
+fn load_hotkeys(project: &str, data_dir: Option<&str>) -> hotkeys::Hotkeys {
+    let dir = data_dir.unwrap_or(project);
+    let path = std::path::Path::new(dir).join("settings.json");
+    let Ok(bytes) = std::fs::read(path) else { return hotkeys::Hotkeys::default() };
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return hotkeys::Hotkeys::default();
+    };
+    hotkeys::Hotkeys::from_settings(&value)
+}
+
+/// Явные CLI-флаги горячих клавиш; невалидные игнорируются (берётся значение из настроек).
+fn cli_hotkey_overrides(args: &Args) -> [Option<String>; 3] {
+    let mut out: [Option<String>; 3] = [None, None, None];
+    let mut set = |slot: usize, explicit: bool, value: &str| {
+        if !explicit {
+            return;
+        }
+        match hotkeys::parse_hotkey(value) {
+            Ok(key) => out[slot] = Some(key),
+            Err(err) => eprintln!(
+                "LootTrack: флаг горячей клавиши {} проигнорирован: {err}",
+                hotkeys::action_label(slot)
+            ),
+        }
+    };
+    set(0, args.pause_key_explicit, &args.pause_key);
+    set(1, args.toggle_key_explicit, &args.toggle_key);
+    set(2, args.panel_key_explicit, &args.panel_key);
+    out
+}
+
+/// Накладывает явные CLI-флаги на клавиши из настроек.
+fn with_overrides(
+    mut keys: hotkeys::Hotkeys,
+    overrides: &[Option<String>; 3],
+) -> hotkeys::Hotkeys {
+    if let Some(key) = &overrides[0] {
+        keys.pause = key.clone();
+    }
+    if let Some(key) = &overrides[1] {
+        keys.toggle = key.clone();
+    }
+    if let Some(key) = &overrides[2] {
+        keys.panel = key.clone();
+    }
+    keys
+}
+
+fn merge_cli_overrides(keys: hotkeys::Hotkeys) -> hotkeys::Hotkeys {
+    let overrides = CLI_HOTKEY_OVERRIDES
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or([None, None, None]);
+    with_overrides(keys, &overrides)
+}
+
+fn set_hotkey_runtime(keys: hotkeys::Hotkeys, ids: [Option<ShortcutId>; 3]) {
+    if let Ok(mut guard) = HOTKEYS.lock() {
+        *guard = Some(HotkeyRuntime { keys, ids });
+    }
+}
+
+fn unregister_hotkey_ids(handle: &AppHandle<State>, ids: &[Option<ShortcutId>; 3]) {
+    for id in ids.iter().flatten() {
+        let _ = handle.unregister_shortcut(*id);
+    }
+}
+
+/// Регистрирует три комбинации; при ошибке снимает уже поставленные и возвращает
+/// (индекс действия, сообщение).
+fn register_hotkeys(
+    handle: &AppHandle<State>,
+    keys: &hotkeys::Hotkeys,
+) -> Result<[Option<ShortcutId>; 3], (usize, String)> {
+    let values = [&keys.pause, &keys.toggle, &keys.panel];
+    let mut ids: [Option<ShortcutId>; 3] = [None, None, None];
+    for (index, key) in values.iter().enumerate() {
+        let shortcut: Shortcut = match key.parse() {
+            Ok(shortcut) => shortcut,
+            Err(err) => {
+                unregister_hotkey_ids(handle, &ids);
+                return Err((index, format!("неизвестная комбинация «{key}»: {err}")));
+            }
+        };
+        let result = match index {
+            0 => handle.register_shortcut(shortcut, on_pause),
+            1 => handle.register_shortcut(shortcut, on_toggle_visible),
+            _ => handle.register_shortcut(shortcut, on_toggle_panel),
+        };
+        match result {
+            Ok(id) => ids[index] = Some(id),
+            Err(err) => {
+                unregister_hotkey_ids(handle, &ids);
+                let reason = match err {
+                    ShortcutError::Conflict => {
+                        "комбинация уже занята другой программой".to_string()
+                    }
+                    other => other.to_string(),
+                };
+                return Err((index, reason));
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Снимает старые регистрации и ставит новые; при ошибке возвращает прежние клавиши.
+fn apply_hotkeys_with_handle(
+    handle: &AppHandle<State>,
+    desired: hotkeys::Hotkeys,
+) -> Result<(), String> {
+    let (old_keys, old_ids) = HOTKEYS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .map(|runtime| (runtime.keys, runtime.ids))
+        .unwrap_or((hotkeys::Hotkeys::default(), [None, None, None]));
+    if old_ids.iter().all(|id| id.is_some()) && old_keys == desired {
+        return Ok(());
+    }
+    unregister_hotkey_ids(handle, &old_ids);
+    match register_hotkeys(handle, &desired) {
+        Ok(ids) => {
+            set_hotkey_runtime(desired, ids);
+            Ok(())
+        }
+        Err((index, err)) => {
+            let had_old = old_ids.iter().any(|id| id.is_some());
+            let restored = if had_old {
+                match register_hotkeys(handle, &old_keys) {
+                    Ok(ids) => {
+                        set_hotkey_runtime(old_keys, ids);
+                        true
+                    }
+                    Err(_) => {
+                        set_hotkey_runtime(old_keys, [None, None, None]);
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            let suffix = if !had_old {
+                ""
+            } else if restored {
+                "; оставлены прежние клавиши"
+            } else {
+                "; прежние клавиши вернуть не удалось"
+            };
+            Err(format!("{}: {err}{suffix}", hotkeys::action_label(index)))
+        }
+    }
+}
+
+/// Регистрирует горячие клавиши при старте; при ошибке — дефолты F9/F10/F11.
+fn init_hotkeys(handle: &AppHandle<State>, desired: hotkeys::Hotkeys) {
+    if let Err(err) = apply_hotkeys_with_handle(handle, desired) {
+        eprintln!("LootTrack: горячие клавиши: {err}; используются F9/F10/F11");
+        if let Err(err) = apply_hotkeys_with_handle(handle, hotkeys::Hotkeys::default()) {
+            eprintln!("LootTrack: горячие клавиши по умолчанию: {err}");
+        }
+    }
+}
+
+/// Применяет `settings.hotkeys` после сохранения/сброса настроек (без перезапуска).
+pub fn apply_hotkeys_settings(settings: &serde_json::Value) -> Result<(), String> {
+    let desired = merge_cli_overrides(hotkeys::Hotkeys::from_settings(settings));
+    let handle = match HANDLE.lock() {
+        Ok(guard) => match guard.as_ref() {
+            Some(handle) => handle.clone(),
+            None => return Ok(()),
+        },
+        Err(_) => return Ok(()),
+    };
+    apply_hotkeys_with_handle(&handle, desired)
 }
 
 /// Масштаб интерфейса из settings.json (по умолчанию 1.0).
@@ -1610,6 +1814,9 @@ fn settings_scene(s: &mut State) {
     s.panel.cfg_fuzzy.text = "0.82".to_string();
     s.panel.cfg_fuzzy_distance.text = "2".to_string();
     s.panel.cfg_card_sign_price.text = "50 000".to_string();
+    s.panel.cfg_pause_key.text = "F9".to_string();
+    s.panel.cfg_toggle_key.text = "F10".to_string();
+    s.panel.cfg_panel_key.text = "F11".to_string();
     s.panel.cfg_ocr_lang.text = "rus+eng".to_string();
     s.panel.cfg_ocr_workers.text = "auto".to_string();
     s.panel.cfg_exp_enabled = true;
@@ -2021,6 +2228,11 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
     let hud_scale = load_hud_scale(&args.project, args.data_dir.as_deref());
     let (pinned, collapsed) = load_hud_flags(&args.project, args.data_dir.as_deref());
     let exp_hud = load_exp_hud(&args.project, args.data_dir.as_deref());
+    let overrides = cli_hotkey_overrides(args);
+    if let Ok(mut guard) = CLI_HOTKEY_OVERRIDES.lock() {
+        *guard = overrides;
+    }
+    let startup_hotkeys = merge_cli_overrides(load_hotkeys(&args.project, args.data_dir.as_deref()));
     let hud_width = hud::WIDTH * hud_scale;
     let stored = load_positions(&args.project, args.data_dir.as_deref());
     if let Ok(mut saved) = PANEL_SCALE.lock() {
@@ -2058,12 +2270,11 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
         // меньше резерв под пул при том же наборе ресурсов.
         .gpu_memory_policy(rune::GpuMemoryPolicy::Manual {
             block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
-        })
-        // Закрытие HUD завершает приложение (keep_running не ставим): скрытие
-        // по F10/трею работает через hide(), а закрытие окна гасит процесс.
-        .global_shortcut(&args.pause_key, on_pause)
-        .global_shortcut(&args.toggle_key, on_toggle_visible)
-        .global_shortcut(&args.panel_key, on_toggle_panel);
+        });
+    // Закрытие HUD завершает приложение (keep_running не ставим): скрытие
+    // по горячей клавише/трею работает через hide(), а закрытие окна гасит процесс.
+    // Горячие клавиши регистрируются в on_ready (register_shortcut) — их можно
+    // менять в настройках без перезапуска.
 
     // Окна панели, FX, подсказки и логотипа создаются лениво (см. open_shared).
     logo_loop();
@@ -2105,6 +2316,7 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
             });
             if with_tray {
                 install_tray(handle.clone());
+                init_hotkeys(&handle, startup_hotkeys.clone());
             }
             if let Some(hwnd) = restore_focus {
                 restore_foreground(hwnd);
@@ -2495,8 +2707,11 @@ mod tests {
             project: ".".to_string(),
             position: (34, 484),
             pause_key: "F9".to_string(),
+            pause_key_explicit: false,
             toggle_key: "F10".to_string(),
+            toggle_key_explicit: false,
             panel_key: "F11".to_string(),
+            panel_key_explicit: false,
             data_dir: None,
             fx_test: false,
         }
@@ -2526,6 +2741,59 @@ mod tests {
         assert_eq!(a.data_dir.as_deref(), Some(r"C:\LootTrack"));
         assert!(a.engine_exe.is_none());
         assert!(use_rust_engine(&a));
+    }
+
+    #[test]
+    fn hotkey_flags_cli_overrides_and_settings_load() {
+        let parsed = parse_argv(
+            [
+                "--pause-key".to_string(),
+                "ctrl+alt+p".to_string(),
+                "--toggle-key".to_string(),
+                "F8".to_string(),
+            ]
+            .into_iter(),
+        );
+        assert!(parsed.args.pause_key_explicit);
+        assert_eq!(parsed.args.pause_key, "ctrl+alt+p");
+        assert!(parsed.args.toggle_key_explicit);
+        assert!(!parsed.args.panel_key_explicit);
+        let overrides = cli_hotkey_overrides(&parsed.args);
+        assert_eq!(overrides[0].as_deref(), Some("ctrl+alt+p"));
+        assert_eq!(overrides[1].as_deref(), Some("f8"));
+        assert_eq!(overrides[2], None);
+        let merged = with_overrides(hotkeys::Hotkeys::default(), &overrides);
+        assert_eq!(merged.pause, "ctrl+alt+p");
+        assert_eq!(merged.toggle, "f8");
+        assert_eq!(merged.panel, "f11");
+        // Невалидный CLI-флаг игнорируется (остаётся значение из настроек).
+        let bad = parse_argv(["--panel-key".to_string(), "a".to_string()].into_iter());
+        assert_eq!(cli_hotkey_overrides(&bad.args)[2], None);
+
+        let nan = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "loottrack_hotkeys_test_{}_{}",
+            std::process::id(),
+            nan
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_s = dir.to_string_lossy().to_string();
+        assert_eq!(load_hotkeys(&dir_s, None), hotkeys::Hotkeys::default());
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"hotkeys":{"pause":"ctrl+alt+p","toggle":"f8","panel":"ctrl+shift+h"}}"#,
+        )
+        .unwrap();
+        let loaded = load_hotkeys(&dir_s, None);
+        assert_eq!(loaded.pause, "ctrl+alt+p");
+        assert_eq!(loaded.toggle, "f8");
+        assert_eq!(loaded.panel, "ctrl+shift+h");
+        std::fs::write(dir.join("settings.json"), "не json").unwrap();
+        assert_eq!(load_hotkeys(&dir_s, None), hotkeys::Hotkeys::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

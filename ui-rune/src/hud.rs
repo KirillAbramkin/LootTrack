@@ -342,6 +342,15 @@ impl State {
                 self.status_level = Level::Info;
             }
             Message::Result { id, ok, data, error } => {
+                // Имя pending-команды нужно до apply_result (он удаляет запись из pending):
+                // горячие клавиши применяем только после set_settings/reset_settings.
+                let pending_cmd = self
+                    .panel
+                    .pending
+                    .iter()
+                    .find(|(pid, _)| *pid == id)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_default();
                 self.panel.apply_result(id, ok, &data, &error);
                 crate::analytics_window::apply_result(self, id, ok, &data, &error);
                 // Встроенная аналитика перечитывается после удаления сессии,
@@ -378,6 +387,16 @@ impl State {
                     }
                     if resized {
                         crate::set_hud_size(self.theme, self.collapsed, self.scale, self.exp_hud);
+                    }
+                    // Новые горячие клавиши применяются сразу после сохранения/сброса
+                    // настроек (без перезапуска). В тестах/без окна — no-op.
+                    if matches!(pending_cmd.as_str(), "set_settings" | "reset_settings") {
+                        if let Some(settings) = data.get("settings") {
+                            if let Err(err) = crate::apply_hotkeys_settings(settings) {
+                                self.panel.error = format!("горячие клавиши: {err}");
+                                self.panel.status.clear();
+                            }
+                        }
                     }
                 }
             }
@@ -1834,6 +1853,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn set_settings_result_updates_hotkey_fields_without_window() {
+        let mut state = State::default();
+        state.panel.wizard_done = true;
+        state.panel.pending.push((7, "set_settings".to_string()));
+        state.apply(Message::Result {
+            id: 7,
+            ok: true,
+            data: serde_json::json!({
+                "settings": {
+                    "wizard": {"done": true},
+                    "hotkeys": {"pause": "ctrl+alt+p", "toggle": "f8", "panel": "f12"}
+                }
+            }),
+            error: String::new(),
+        });
+        assert_eq!(state.panel.cfg_pause_key.text, "ctrl+alt+p");
+        assert_eq!(state.panel.cfg_toggle_key.text, "F8");
+        assert_eq!(state.panel.cfg_panel_key.text, "F12");
+        // Без HANDLE (unit-тесты) применение — no-op, ошибки нет.
+        assert!(state.panel.error.is_empty(), "{}", state.panel.error);
     }
 
     #[test]

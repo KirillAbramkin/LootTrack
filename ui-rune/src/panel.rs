@@ -469,6 +469,10 @@ pub struct PanelState {
     pub excluded_open: bool,
     pub cfg_card_sign_price: TextEdit,
     pub cfg_volume: TextEdit,
+    /// Горячие клавиши (settings.hotkeys.pause/toggle/panel; по умолчанию F9/F10/F11).
+    pub cfg_pause_key: TextEdit,
+    pub cfg_toggle_key: TextEdit,
+    pub cfg_panel_key: TextEdit,
     pub cfg_fx_threshold: TextEdit,
     pub cfg_fx_duration: TextEdit,
     pub cfg_fx_intensity: TextEdit,
@@ -1113,6 +1117,10 @@ fn apply_settings_fields(p: &mut PanelState, settings: &Value) {
         .and_then(Value::as_f64)
         .unwrap_or(0.8);
     p.cfg_volume.text = format!("{:.0}", volume * 100.0);
+    let hk = crate::hotkeys::Hotkeys::from_settings(settings);
+    p.cfg_pause_key.text = crate::hotkeys::display_hotkey(&hk.pause);
+    p.cfg_toggle_key.text = crate::hotkeys::display_hotkey(&hk.toggle);
+    p.cfg_panel_key.text = crate::hotkeys::display_hotkey(&hk.panel);
     let fx = settings.get("fx");
     let fx_num = |key: &str, default: f64| {
         fx.and_then(|value| value.get(key))
@@ -2424,6 +2432,49 @@ fn about_card() -> El {
     panel_card("card-about", "О ПРОГРАММЕ", vec![crate::info::message_content()])
 }
 
+/// Карточка «ГОРЯЧИЕ КЛАВИШИ» в «Основных»: три поля и сброс на F9/F10/F11.
+fn hotkeys_card(p: &PanelState) -> El {
+    settings_card(
+        "card-hotkeys",
+        "ГОРЯЧИЕ КЛАВИШИ",
+        vec![
+            setting_line(
+                "Пауза",
+                "cfg-pause-key",
+                &p.cfg_pause_key,
+                150.0,
+                "например F9 или ctrl+alt+p",
+            ),
+            setting_line(
+                "Показать/скрыть HUD",
+                "cfg-toggle-key",
+                &p.cfg_toggle_key,
+                150.0,
+                "например F10 или ctrl+shift+h",
+            ),
+            setting_line(
+                "Панель",
+                "cfg-panel-key",
+                &p.cfg_panel_key,
+                150.0,
+                "например F11 или ctrl+alt+p",
+            ),
+            row().gap(8.0).items_center().child(
+                btn("hotkeys-reset", "Сбросить на F9/F10/F11", DIM)
+                    .help("Вернуть горячие клавиши по умолчанию (F9/F10/F11)")
+                    .on_press(|s: &mut State| {
+                        s.panel.cfg_pause_key.text = crate::hotkeys::DEFAULT_PAUSE.to_string();
+                        s.panel.cfg_toggle_key.text = crate::hotkeys::DEFAULT_TOGGLE.to_string();
+                        s.panel.cfg_panel_key.text = crate::hotkeys::DEFAULT_PANEL.to_string();
+                    }),
+            ),
+            text("F1–F24 можно без модификаторов; для букв и цифр нужен Ctrl, Alt или Shift. Комбинации не должны повторяться. Изменения применяются после «Сохранить настройки» — без перезапуска.")
+                .font(SECTION)
+                .color(DIM),
+        ],
+    )
+}
+
 fn setting_line(label: &str, key: &str, edit: &TextEdit, width: f32, hint: &str) -> El {
     let key_name = key.to_string();
     col()
@@ -2451,6 +2502,9 @@ fn setting_line(label: &str, key: &str, edit: &TextEdit, width: f32, hint: &str)
                             "cfg-fuzzy" => &mut s.panel.cfg_fuzzy,
                             "cfg-fuzzy-distance" => &mut s.panel.cfg_fuzzy_distance,
                             "cfg-volume" => &mut s.panel.cfg_volume,
+                            "cfg-pause-key" => &mut s.panel.cfg_pause_key,
+                            "cfg-toggle-key" => &mut s.panel.cfg_toggle_key,
+                            "cfg-panel-key" => &mut s.panel.cfg_panel_key,
                             other => unreachable!("unknown setting field: {other}"),
                         }
                     }),
@@ -2975,8 +3029,21 @@ fn settings_save_values(p: &PanelState) -> Value {
     let threshold = num(&p.cfg_fx_threshold.text);
     let duration = float_num(&p.cfg_fx_duration.text).clamp(0.5, 10.0);
     let intensity = (float_num(&p.cfg_fx_intensity.text) / 100.0).clamp(0.5, 2.0);
+    // Кнопка «Сохранить настройки» валидирует поля заранее; сюда попадают
+    // нормализованные значения (при прямом вызове с пустыми полями — дефолты).
+    let hk = crate::hotkeys::validate(
+        &p.cfg_pause_key.text,
+        &p.cfg_toggle_key.text,
+        &p.cfg_panel_key.text,
+    )
+    .unwrap_or_default();
     json!({
         "values": {
+            "hotkeys": {
+                "pause": hk.pause,
+                "toggle": hk.toggle,
+                "panel": hk.panel,
+            },
             "engine": {
                 "interval": float_num(&p.cfg_interval.text),
                 "autosave_seconds": num(&p.cfg_autosave.text),
@@ -3756,6 +3823,21 @@ fn settings_view(s: &State) -> El {
                     .fill(GOLD)
                     .border_gradient(1.0, GOLD, GOLD)
                     .on_press(|s: &mut State| {
+                        let hk = match crate::hotkeys::validate(
+                            &s.panel.cfg_pause_key.text,
+                            &s.panel.cfg_toggle_key.text,
+                            &s.panel.cfg_panel_key.text,
+                        ) {
+                            Ok(hk) => hk,
+                            Err(err) => {
+                                s.panel.error = format!("горячие клавиши: {err}");
+                                s.panel.status.clear();
+                                return;
+                            }
+                        };
+                        s.panel.cfg_pause_key.text = crate::hotkeys::display_hotkey(&hk.pause);
+                        s.panel.cfg_toggle_key.text = crate::hotkeys::display_hotkey(&hk.toggle);
+                        s.panel.cfg_panel_key.text = crate::hotkeys::display_hotkey(&hk.panel);
                         let threshold = num(&s.panel.cfg_fx_threshold.text);
                         let duration = float_num(&s.panel.cfg_fx_duration.text).clamp(0.5, 10.0);
                         let intensity = (float_num(&s.panel.cfg_fx_intensity.text) / 100.0).clamp(0.5, 2.0);
@@ -3781,6 +3863,7 @@ fn settings_view(s: &State) -> El {
             root.push_child(cards_card);
             root.push_child(settings_card("card-tiers", "СРАБАТЫВАНИЯ (ПОРОГ · ЗВУК)", tier_card_rows));
             root.push_child(sound_card);
+            root.push_child(hotkeys_card(p));
             root.push_child(about_card());
         }
         SettingsTab::Advanced => {
@@ -5016,6 +5099,59 @@ mod tests {
         s.panel.section = Section::Settings;
         s.panel.settings_tab = SettingsTab::Basic;
         assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
+    }
+
+    #[test]
+    fn hotkeys_card_settings_read_save_and_defaults() {
+        assert_eq!(hotkeys_card(&state().panel).key_ref(), Some("card-hotkeys"));
+        let mut s = state();
+        s.panel.pending.push((1, "get_settings".to_string()));
+        s.panel.apply_result(1, true, &json!({"settings": {}}), "");
+        assert_eq!(s.panel.cfg_pause_key.text, "F9");
+        assert_eq!(s.panel.cfg_toggle_key.text, "F10");
+        assert_eq!(s.panel.cfg_panel_key.text, "F11");
+        let payload = settings_save_values(&s.panel);
+        assert_eq!(
+            payload["values"]["hotkeys"],
+            json!({ "pause": "f9", "toggle": "f10", "panel": "f11" })
+        );
+
+        s.panel.cfg_pause_key.text = "Ctrl+Alt+P".into();
+        s.panel.cfg_toggle_key.text = "ctrl+shift+h".into();
+        s.panel.cfg_panel_key.text = "F12".into();
+        let payload = settings_save_values(&s.panel);
+        assert_eq!(
+            payload["values"]["hotkeys"],
+            json!({ "pause": "ctrl+alt+p", "toggle": "ctrl+shift+h", "panel": "f12" })
+        );
+
+        // get_settings с settings.hotkeys: значения показываются в полях.
+        s.panel.pending.push((2, "get_settings".to_string()));
+        s.panel.apply_result(
+            2,
+            true,
+            &json!({"settings": {"hotkeys": {"pause": "ctrl+alt+p", "toggle": "F8", "panel": "ctrl+shift+h"}}}),
+            "",
+        );
+        assert_eq!(s.panel.cfg_pause_key.text, "ctrl+alt+p");
+        assert_eq!(s.panel.cfg_toggle_key.text, "F8");
+        assert_eq!(s.panel.cfg_panel_key.text, "ctrl+shift+h");
+        // Битые/частичные значения → дефолты по действиям.
+        s.panel.pending.push((3, "get_settings".to_string()));
+        s.panel.apply_result(
+            3,
+            true,
+            &json!({"settings": {"hotkeys": {"pause": "a", "toggle": "F25"}}}),
+            "",
+        );
+        assert_eq!(s.panel.cfg_pause_key.text, "F9");
+        assert_eq!(s.panel.cfg_toggle_key.text, "F10");
+        assert_eq!(s.panel.cfg_panel_key.text, "F11");
+
+        let mut st = state();
+        st.panel.section = Section::Settings;
+        st.panel.settings_tab = SettingsTab::Basic;
+        assert_eq!(settings_view(&st).key_ref(), Some("settings-section"));
     }
 
     #[test]
