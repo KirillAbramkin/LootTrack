@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Скачать последний релиз
+    url: https://github.com/KirillAbramkin/LootTrack/releases/latest
+    about: Portable-архив LootTrack-portable.zip и список изменений
+  - name: История изменений
+    url: https://github.com/KirillAbramkin/LootTrack/blob/main/CHANGELOG.md
+    about: Что нового и что исправлено по версиям

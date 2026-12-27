@@ -1,0 +1,2113 @@
+{
+  "data_files": {
+    "settings": {
+      "hud": {
+        "theme": "royal",
+        "collapsed": true
+      },
+      "alerts": {
+        "volume": 0.8
+      }
+    },
+    "config": {
+      "game": {
+        "window_title": "NoSuchGameWindowZZZ",
+        "client_size": [
+          1920,
+          1080
+        ]
+      },
+      "regions": {
+        "chat": {
+          "rect": [
+            10,
+            20,
+            400,
+            300
+          ],
+          "client_size": [
+            1920,
+            1080
+          ]
+        },
+        "location": {
+          "rect": [
+            500,
+            40,
+            800,
+            70
+          ],
+          "client_size": [
+            1920,
+            1080
+          ]
+        }
+      }
+    },
+    "prices": {
+      "Клык орка": 202,
+      "Северный мох": 101,
+      "Зеленый мох": 60,
+      "Морион": 9900,
+      "Ключ Каменный": 1500,
+      "Сердце Террана": 320,
+      "Корешок Эльтана": 45,
+      "Осколок хрустальной реки": 900
+    },
+    "aliases": {},
+    "cards": [
+      [
+        "Карта: Огненный шар",
+        2
+      ],
+      [
+        "Карта: Лёд",
+        3
+      ],
+      [
+        "Карта: Пустая",
+        0
+      ]
+    ],
+    "sounds": [
+      "game.mp3",
+      "win.wav",
+      "note.ogg",
+      "readme.txt"
+    ],
+    "initial_events": [
+      {
+        "kind": "gold",
+        "amount": 500,
+        "time": "12:00:00",
+        "location": "Пещеры"
+      },
+      {
+        "kind": "item",
+        "name": "Морион",
+        "quantity": 2,
+        "price": 9900,
+        "total": 19800,
+        "time": "12:00:01",
+        "location": "Пещеры"
+      },
+      {
+        "kind": "item",
+        "name": "Клык орка",
+        "quantity": 1,
+        "price": 202,
+        "total": 202,
+        "time": "12:00:02",
+        "location": "Пещеры"
+      },
+      {
+        "kind": "item_unknown",
+        "name": "Странный камень",
+        "quantity": 3,
+        "price": null,
+        "total": 0,
+        "time": "12:00:03",
+        "location": "Пещеры"
+      },
+      {
+        "kind": "item_unknown",
+        "name": "Тёмный кристалл",
+        "quantity": 2,
+        "price": null,
+        "total": 0,
+        "time": "12:00:04",
+        "location": "Пещеры"
+      }
+    ],
+    "seed_sessions": [
+      {
+        "file": "session_20260101_100000.json",
+        "payload": {
+          "saved_at": "2026-01-01T10:00:00",
+          "elapsed_seconds": 3600,
+          "gold_picked": 100000,
+          "items_value": 50000,
+          "total": 150000,
+          "per_hour": 150000,
+          "items_count": 10,
+          "unique_items": 2,
+          "unknown_items": 0,
+          "unknown_count": 0,
+          "location": "Пещеры",
+          "items": {
+            "Морион": 5,
+            "Клык орка": 5
+          },
+          "unknown": {},
+          "categories": {
+            "Трофей": 50000
+          },
+          "location_stats": [
+            {
+              "location": "Пещеры",
+              "gold": 100000,
+              "items_value": 50000,
+              "total": 150000,
+              "seconds": 3000,
+              "per_hour": 180000,
+              "is_current": false
+            },
+            {
+              "location": "Аранта",
+              "gold": 0,
+              "items_value": 0,
+              "total": 0,
+              "seconds": 600,
+              "per_hour": 0,
+              "is_current": false
+            }
+          ],
+          "event_log": [
+            {
+              "type": "item",
+              "name": "Морион",
+              "quantity": 5,
+              "price": 10000,
+              "total": 50000,
+              "time": "10:00:00",
+              "location": "Пещеры"
+            }
+          ]
+        }
+      },
+      {
+        "file": "session_20260102_110000.json",
+        "payload": {
+          "saved_at": "2026-01-02T11:00:00",
+          "elapsed_seconds": 1800,
+          "gold_picked": 20000,
+          "items_value": 30000,
+          "total": 50000,
+          "per_hour": 100000,
+          "items_count": 4,
+          "unique_items": 1,
+          "unknown_items": 1,
+          "unknown_count": 1,
+          "location": "Шахты",
+          "items": {
+            "Ключ Каменный": 4
+          },
+          "unknown": {
+            "Странный камень": 1
+          },
+          "categories": {
+            "Трофей": 30000
+          },
+          "location_stats": [
+            {
+              "location": "Шахты",
+              "gold": 20000,
+              "items_value": 30000,
+              "total": 50000,
+              "seconds": 1800,
+              "per_hour": 100000,
+              "is_current": false
+            }
+          ],
+          "event_log": [
+            {
+              "type": "item",
+              "name": "Ключ Каменный",
+              "quantity": 4,
+              "price": 7500,
+              "total": 30000,
+              "time": "11:00:00",
+              "location": "Шахты"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "command",
+      "name": "get_settings",
+      "data": null,
+      "ok": true,
+      "expected": {
+        "settings": {
+          "hud": {
+            "x": 100,
+            "y": 100,
+            "opacity": 0.92,
+            "compact": false,
+            "font_size": 11,
+            "scale": 1.0,
+            "theme": "royal",
+            "collapsed": true
+          },
+          "engine": {
+            "interval": 0.25,
+            "ocr_lang": "rus+eng",
+            "ocr_workers": "auto",
+            "autosave_seconds": 300,
+            "location_scan_seconds": 15,
+            "location_scan_fast": 3.0,
+            "force_ocr_seconds": 6.0,
+            "ocr_min_gap": 1.0,
+            "force_silence": 4,
+            "fuzzy_threshold": 0.82,
+            "fuzzy_max_distance": 2,
+            "ocr_scale": 2,
+            "excluded_locations": [
+              "Столица Варлон",
+              "Аранта",
+              "Башня Ксеноса"
+            ],
+            "exp_enabled": true,
+            "exp_hud": true
+          },
+          "trace": {
+            "ocr": true
+          },
+          "alerts": {
+            "enabled": true,
+            "volume": 0.8,
+            "tiers": [
+              {
+                "threshold": 5000,
+                "sound": "game.mp3",
+                "animation": "none"
+              },
+              {
+                "threshold": 10000,
+                "sound": "game.mp3",
+                "animation": "none"
+              },
+              {
+                "threshold": 30000,
+                "sound": "game.mp3",
+                "animation": "coins"
+              },
+              {
+                "threshold": 100000,
+                "sound": "game.mp3",
+                "animation": "fireworks"
+              },
+              {
+                "threshold": 1000000,
+                "sound": "game.mp3",
+                "animation": "cards"
+              }
+            ]
+          },
+          "fx": {
+            "threshold": 0,
+            "duration_seconds": 2.2,
+            "intensity": 1.0,
+            "monitor": 0
+          },
+          "wizard": {
+            "done": false
+          },
+          "cards": {
+            "sign_price": 50000
+          }
+        },
+        "sounds": [
+          "game.mp3",
+          "note.ogg",
+          "win.wav"
+        ],
+        "animations": [
+          "none",
+          "sparks",
+          "coins",
+          "fireworks",
+          "meteors",
+          "lightning",
+          "cards"
+        ],
+        "no_sound": "Без звука"
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_prices",
+      "data": {},
+      "ok": true,
+      "expected": {
+        "items": [
+          [
+            "Карта: Лёд",
+            150000
+          ],
+          [
+            "Карта: Огненный шар",
+            100000
+          ],
+          [
+            "Морион",
+            9900
+          ],
+          [
+            "Ключ Каменный",
+            1500
+          ],
+          [
+            "Осколок хрустальной реки",
+            900
+          ],
+          [
+            "Сердце Террана",
+            320
+          ],
+          [
+            "Клык орка",
+            202
+          ],
+          [
+            "Северный мох",
+            101
+          ],
+          [
+            "Зеленый мох",
+            60
+          ],
+          [
+            "Корешок Эльтана",
+            45
+          ]
+        ],
+        "total": 10,
+        "shown": 10
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_prices",
+      "data": {
+        "query": "мох",
+        "limit": 10
+      },
+      "ok": true,
+      "expected": {
+        "items": [
+          [
+            "Северный мох",
+            101
+          ],
+          [
+            "Зеленый мох",
+            60
+          ]
+        ],
+        "total": 10,
+        "shown": 2
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_prices",
+      "data": {
+        "limit": 1
+      },
+      "ok": true,
+      "expected": {
+        "items": [
+          [
+            "Карта: Лёд",
+            150000
+          ]
+        ],
+        "total": 10,
+        "shown": 1
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "set_price",
+      "data": {
+        "name": "Морион",
+        "price": 12000
+      },
+      "ok": true,
+      "expected": {
+        "name": "Морион",
+        "price": 12000
+      },
+      "error": ""
+    },
+    {
+      "op": "stats",
+      "expected": {
+        "gold_picked": 500,
+        "items_value": 24202,
+        "total": 24702,
+        "items_count": 8,
+        "unique_items": 4,
+        "unknown_items": 2,
+        "unknown_count": 5,
+        "items": {
+          "Морион": 2,
+          "Клык орка": 1
+        },
+        "unknown": {
+          "Странный камень": 3,
+          "Тёмный кристалл": 2
+        },
+        "categories": {
+          "Трофей": 24202
+        },
+        "location": "Неизвестно"
+      }
+    },
+    {
+      "op": "command",
+      "name": "get_prices",
+      "data": {
+        "query": "морион"
+      },
+      "ok": true,
+      "expected": {
+        "items": [
+          [
+            "Морион",
+            12000
+          ]
+        ],
+        "total": 10,
+        "shown": 1
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "set_price",
+      "data": {
+        "name": "Сундук",
+        "price": 500
+      },
+      "ok": true,
+      "expected": {
+        "name": "Сундук",
+        "price": 500
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_prices",
+      "data": {
+        "query": "сундук"
+      },
+      "ok": true,
+      "expected": {
+        "items": [
+          [
+            "Сундук",
+            500
+          ]
+        ],
+        "total": 11,
+        "shown": 1
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "delete_price",
+      "data": {
+        "name": "Сундук"
+      },
+      "ok": true,
+      "expected": {
+        "deleted": "Сундук"
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "delete_price",
+      "data": {
+        "name": "Сундук"
+      },
+      "ok": false,
+      "expected": null,
+      "error": "«Сундук» нет в базе цен"
+    },
+    {
+      "op": "command",
+      "name": "set_price",
+      "data": {
+        "name": "Плохая",
+        "price": -5
+      },
+      "ok": false,
+      "expected": null,
+      "error": "price: цена не может быть отрицательной"
+    },
+    {
+      "op": "command",
+      "name": "set_price",
+      "data": {
+        "name": "",
+        "price": 10
+      },
+      "ok": false,
+      "expected": null,
+      "error": "name: нужна непустая строка"
+    },
+    {
+      "op": "command",
+      "name": "set_price",
+      "data": {
+        "name": "Х",
+        "price": "abc"
+      },
+      "ok": false,
+      "expected": null,
+      "error": "price: нужно целое число"
+    },
+    {
+      "op": "command",
+      "name": "set_alias",
+      "data": {
+        "raw": "Мориоон",
+        "target": "Морион"
+      },
+      "ok": true,
+      "expected": {
+        "target": "Морион",
+        "price": 12000,
+        "qty": 0
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_aliases",
+      "data": null,
+      "ok": true,
+      "expected": {
+        "aliases": {
+          "мориоон": "Морион"
+        }
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "set_alias",
+      "data": {
+        "raw": "Странный камень",
+        "target": "Морион"
+      },
+      "ok": true,
+      "expected": {
+        "target": "Морион",
+        "price": 12000,
+        "qty": 3
+      },
+      "error": ""
+    },
+    {
+      "op": "stats",
+      "expected": {
+        "gold_picked": 500,
+        "items_value": 60202,
+        "total": 60702,
+        "items_count": 8,
+        "unique_items": 3,
+        "unknown_items": 1,
+        "unknown_count": 2,
+        "items": {
+          "Морион": 5,
+          "Клык орка": 1
+        },
+        "unknown": {
+          "Тёмный кристалл": 2
+        },
+        "categories": {
+          "Трофей": 60202
+        },
+        "location": "Неизвестно"
+      }
+    },
+    {
+      "op": "command",
+      "name": "set_alias",
+      "data": {
+        "raw": "Нет такого",
+        "target": "Нет такого"
+      },
+      "ok": true,
+      "expected": {
+        "target": "Нет такого",
+        "price": 0,
+        "qty": 0
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "set_alias",
+      "data": {
+        "raw": "Тёмный кристалл",
+        "target": "Морион"
+      },
+      "ok": true,
+      "expected": {
+        "target": "Морион",
+        "price": 12000,
+        "qty": 2
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "bind_price",
+      "data": {
+        "raw": "Неизвестный X",
+        "canonical": "Клык орка",
+        "price": 300
+      },
+      "ok": true,
+      "expected": {
+        "qty": 0
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "bind_price",
+      "data": {
+        "raw": "Неизвестный X",
+        "canonical": "Клык орка",
+        "price": 0
+      },
+      "ok": false,
+      "expected": null,
+      "error": "price: цена должна быть больше нуля"
+    },
+    {
+      "op": "command",
+      "name": "remove_unknown",
+      "data": {
+        "name": "Нет такого"
+      },
+      "ok": true,
+      "expected": {
+        "removed": 0
+      },
+      "error": ""
+    },
+    {
+      "op": "stats",
+      "expected": {
+        "gold_picked": 500,
+        "items_value": 84202,
+        "total": 84702,
+        "items_count": 8,
+        "unique_items": 2,
+        "unknown_items": 0,
+        "unknown_count": 0,
+        "items": {
+          "Морион": 7,
+          "Клык орка": 1
+        },
+        "unknown": {},
+        "categories": {
+          "Трофей": 84202
+        },
+        "location": "Неизвестно"
+      }
+    },
+    {
+      "op": "command",
+      "name": "clear_unknown",
+      "data": {},
+      "ok": true,
+      "expected": {
+        "cleared": 0
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "clear_aliases",
+      "data": {},
+      "ok": true,
+      "expected": {
+        "cleared": 3
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_aliases",
+      "data": {},
+      "ok": true,
+      "expected": {
+        "aliases": {}
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "set_settings",
+      "data": {
+        "values": {
+          "engine": {
+            "fuzzy_threshold": 0.9
+          },
+          "cards": {
+            "sign_price": 1000
+          },
+          "x_new": 7
+        }
+      },
+      "ok": true,
+      "expected": {
+        "settings": {
+          "hud": {
+            "x": 100,
+            "y": 100,
+            "opacity": 0.92,
+            "compact": false,
+            "font_size": 11,
+            "scale": 1.0,
+            "theme": "royal",
+            "collapsed": true
+          },
+          "engine": {
+            "interval": 0.25,
+            "ocr_lang": "rus+eng",
+            "ocr_workers": "auto",
+            "autosave_seconds": 300,
+            "location_scan_seconds": 15,
+            "location_scan_fast": 3.0,
+            "force_ocr_seconds": 6.0,
+            "ocr_min_gap": 1.0,
+            "force_silence": 4,
+            "fuzzy_threshold": 0.9,
+            "fuzzy_max_distance": 2,
+            "ocr_scale": 2,
+            "excluded_locations": [
+              "Столица Варлон",
+              "Аранта",
+              "Башня Ксеноса"
+            ],
+            "exp_enabled": true,
+            "exp_hud": true
+          },
+          "trace": {
+            "ocr": true
+          },
+          "alerts": {
+            "enabled": true,
+            "volume": 0.8,
+            "tiers": [
+              {
+                "threshold": 5000,
+                "sound": "game.mp3",
+                "animation": "none"
+              },
+              {
+                "threshold": 10000,
+                "sound": "game.mp3",
+                "animation": "none"
+              },
+              {
+                "threshold": 30000,
+                "sound": "game.mp3",
+                "animation": "coins"
+              },
+              {
+                "threshold": 100000,
+                "sound": "game.mp3",
+                "animation": "fireworks"
+              },
+              {
+                "threshold": 1000000,
+                "sound": "game.mp3",
+                "animation": "cards"
+              }
+            ]
+          },
+          "fx": {
+            "threshold": 0,
+            "duration_seconds": 2.2,
+            "intensity": 1.0,
+            "monitor": 0
+          },
+          "wizard": {
+            "done": false
+          },
+          "cards": {
+            "sign_price": 1000
+          },
+          "x_new": 7
+        }
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_settings",
+      "data": null,
+      "ok": true,
+      "expected": {
+        "settings": {
+          "hud": {
+            "x": 100,
+            "y": 100,
+            "opacity": 0.92,
+            "compact": false,
+            "font_size": 11,
+            "scale": 1.0,
+            "theme": "royal",
+            "collapsed": true
+          },
+          "engine": {
+            "interval": 0.25,
+            "ocr_lang": "rus+eng",
+            "ocr_workers": "auto",
+            "autosave_seconds": 300,
+            "location_scan_seconds": 15,
+            "location_scan_fast": 3.0,
+            "force_ocr_seconds": 6.0,
+            "ocr_min_gap": 1.0,
+            "force_silence": 4,
+            "fuzzy_threshold": 0.9,
+            "fuzzy_max_distance": 2,
+            "ocr_scale": 2,
+            "excluded_locations": [
+              "Столица Варлон",
+              "Аранта",
+              "Башня Ксеноса"
+            ],
+            "exp_enabled": true,
+            "exp_hud": true
+          },
+          "trace": {
+            "ocr": true
+          },
+          "alerts": {
+            "enabled": true,
+            "volume": 0.8,
+            "tiers": [
+              {
+                "threshold": 5000,
+                "sound": "game.mp3",
+                "animation": "none"
+              },
+              {
+                "threshold": 10000,
+                "sound": "game.mp3",
+                "animation": "none"
+              },
+              {
+                "threshold": 30000,
+                "sound": "game.mp3",
+                "animation": "coins"
+              },
+              {
+                "threshold": 100000,
+                "sound": "game.mp3",
+                "animation": "fireworks"
+              },
+              {
+                "threshold": 1000000,
+                "sound": "game.mp3",
+                "animation": "cards"
+              }
+            ]
+          },
+          "fx": {
+            "threshold": 0,
+            "duration_seconds": 2.2,
+            "intensity": 1.0,
+            "monitor": 0
+          },
+          "wizard": {
+            "done": false
+          },
+          "cards": {
+            "sign_price": 1000
+          },
+          "x_new": 7
+        },
+        "sounds": [
+          "game.mp3",
+          "note.ogg",
+          "win.wav"
+        ],
+        "animations": [
+          "none",
+          "sparks",
+          "coins",
+          "fireworks",
+          "meteors",
+          "lightning",
+          "cards"
+        ],
+        "no_sound": "Без звука"
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_prices",
+      "data": {
+        "query": "карта"
+      },
+      "ok": true,
+      "expected": {
+        "items": [
+          [
+            "Карта: Лёд",
+            3000
+          ],
+          [
+            "Карта: Огненный шар",
+            2000
+          ]
+        ],
+        "total": 10,
+        "shown": 2
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "set_settings",
+      "data": {
+        "values": {}
+      },
+      "ok": false,
+      "expected": null,
+      "error": "values: нужен непустой словарь настроек"
+    },
+    {
+      "op": "command",
+      "name": "set_settings",
+      "data": {
+        "values": "bad"
+      },
+      "ok": false,
+      "expected": null,
+      "error": "values: нужен непустой словарь настроек"
+    },
+    {
+      "op": "command",
+      "name": "preview_sound",
+      "data": {
+        "name": "game.mp3"
+      },
+      "ok": true,
+      "expected": {},
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "preview_sound",
+      "data": {
+        "name": "Без звука"
+      },
+      "ok": true,
+      "expected": {},
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "preview_sound",
+      "data": {
+        "name": "missing"
+      },
+      "ok": false,
+      "expected": null,
+      "error": "звук «missing» не найден"
+    },
+    {
+      "op": "command",
+      "name": "get_regions",
+      "data": null,
+      "ok": true,
+      "expected": {
+        "window_title": "NoSuchGameWindowZZZ",
+        "client_size": [
+          1920,
+          1080
+        ],
+        "chat": [
+          10,
+          20,
+          400,
+          300
+        ],
+        "location": [
+          500,
+          40,
+          800,
+          70
+        ],
+        "exp": null
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "reload_regions",
+      "data": null,
+      "ok": true,
+      "expected": {},
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "check_regions",
+      "data": null,
+      "ok": false,
+      "expected": null,
+      "error": "окно игры не найдено"
+    },
+    {
+      "op": "command",
+      "name": "get_sessions",
+      "data": {
+        "limit": 10
+      },
+      "ok": true,
+      "expected": {
+        "history": [
+          {
+            "file": "session_20260102_110000.json",
+            "date": "2026-01-02 11:00",
+            "duration_seconds": 1800,
+            "gold_picked": 20000,
+            "items_value": 30000,
+            "total": 50000,
+            "per_hour": 100000,
+            "items_count": 4,
+            "unknown_items": 1,
+            "location": "Шахты",
+            "locations": [
+              "Шахты"
+            ]
+          },
+          {
+            "file": "session_20260101_100000.json",
+            "date": "2026-01-01 10:00",
+            "duration_seconds": 3600,
+            "gold_picked": 100000,
+            "items_value": 50000,
+            "total": 150000,
+            "per_hour": 150000,
+            "items_count": 10,
+            "unknown_items": 0,
+            "location": "Пещеры",
+            "locations": [
+              "Аранта",
+              "Пещеры"
+            ]
+          }
+        ],
+        "best": {
+          "file": "session_20260101_100000.json",
+          "date": "2026-01-01 10:00",
+          "duration_seconds": 3600,
+          "gold_picked": 100000,
+          "items_value": 50000,
+          "total": 150000,
+          "per_hour": 150000,
+          "items_count": 10,
+          "unknown_items": 0,
+          "location": "Пещеры",
+          "locations": [
+            "Аранта",
+            "Пещеры"
+          ]
+        }
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_sessions",
+      "data": {
+        "limit": 1
+      },
+      "ok": true,
+      "expected": {
+        "history": [
+          {
+            "file": "session_20260102_110000.json",
+            "date": "2026-01-02 11:00",
+            "duration_seconds": 1800,
+            "gold_picked": 20000,
+            "items_value": 30000,
+            "total": 50000,
+            "per_hour": 100000,
+            "items_count": 4,
+            "unknown_items": 1,
+            "location": "Шахты",
+            "locations": [
+              "Шахты"
+            ]
+          }
+        ],
+        "best": {
+          "file": "session_20260101_100000.json",
+          "date": "2026-01-01 10:00",
+          "duration_seconds": 3600,
+          "gold_picked": 100000,
+          "items_value": 50000,
+          "total": 150000,
+          "per_hour": 150000,
+          "items_count": 10,
+          "unknown_items": 0,
+          "location": "Пещеры",
+          "locations": [
+            "Аранта",
+            "Пещеры"
+          ]
+        }
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_session",
+      "data": {
+        "file": "session_20260101_100000.json"
+      },
+      "ok": true,
+      "expected": {
+        "session": {
+          "saved_at": "2026-01-01T10:00:00",
+          "elapsed_seconds": 3600,
+          "gold_picked": 100000,
+          "items_value": 50000,
+          "total": 150000,
+          "per_hour": 150000,
+          "items_count": 10,
+          "unique_items": 2,
+          "unknown_items": 0,
+          "unknown_count": 0,
+          "location": "Пещеры",
+          "items": {
+            "Морион": 5,
+            "Клык орка": 5
+          },
+          "unknown": {},
+          "categories": {
+            "Трофей": 50000
+          },
+          "location_stats": [
+            {
+              "location": "Пещеры",
+              "gold": 100000,
+              "items_value": 50000,
+              "total": 150000,
+              "seconds": 3000,
+              "per_hour": 180000,
+              "is_current": false
+            },
+            {
+              "location": "Аранта",
+              "gold": 0,
+              "items_value": 0,
+              "total": 0,
+              "seconds": 600,
+              "per_hour": 0,
+              "is_current": false
+            }
+          ],
+          "event_log": [
+            {
+              "type": "item",
+              "name": "Морион",
+              "quantity": 5,
+              "price": 10000,
+              "total": 50000,
+              "time": "10:00:00",
+              "location": "Пещеры"
+            }
+          ]
+        }
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_session",
+      "data": {
+        "file": "session_00000000_000000.json"
+      },
+      "ok": false,
+      "expected": null,
+      "error": "сессия «session_00000000_000000.json» не найдена"
+    },
+    {
+      "op": "command",
+      "name": "get_analytics",
+      "data": {
+        "days": 0,
+        "group": "",
+        "location": ""
+      },
+      "ok": true,
+      "expected": {
+        "days": 0,
+        "group": "",
+        "location": "",
+        "sessions": 2,
+        "total": 200000,
+        "gold": 120000,
+        "items_value": 80000,
+        "seconds": 5400,
+        "per_hour": 133333,
+        "gold_per_hour": 80000,
+        "locations": [
+          {
+            "location": "Пещеры",
+            "seconds": 3000,
+            "total": 150000,
+            "gold": 100000,
+            "items_value": 50000,
+            "per_hour": 180000
+          },
+          {
+            "location": "Шахты",
+            "seconds": 1800,
+            "total": 50000,
+            "gold": 20000,
+            "items_value": 30000,
+            "per_hour": 100000
+          }
+        ],
+        "items": [
+          [
+            "Морион",
+            5,
+            50000
+          ],
+          [
+            "Ключ Каменный",
+            4,
+            30000
+          ]
+        ],
+        "buckets": [
+          {
+            "label": "2026-01",
+            "sessions": 2,
+            "total": 200000,
+            "gold": 120000,
+            "items_value": 80000,
+            "seconds": 5400,
+            "per_hour": 133333
+          }
+        ],
+        "exp": 0,
+        "exp_per_hour": 0,
+        "kills": 0,
+        "monsters": []
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_analytics",
+      "data": {
+        "days": 0,
+        "group": "day"
+      },
+      "ok": true,
+      "expected": {
+        "days": 0,
+        "group": "day",
+        "location": "",
+        "sessions": 2,
+        "total": 200000,
+        "gold": 120000,
+        "items_value": 80000,
+        "seconds": 5400,
+        "per_hour": 133333,
+        "gold_per_hour": 80000,
+        "locations": [
+          {
+            "location": "Пещеры",
+            "seconds": 3000,
+            "total": 150000,
+            "gold": 100000,
+            "items_value": 50000,
+            "per_hour": 180000
+          },
+          {
+            "location": "Шахты",
+            "seconds": 1800,
+            "total": 50000,
+            "gold": 20000,
+            "items_value": 30000,
+            "per_hour": 100000
+          }
+        ],
+        "items": [
+          [
+            "Морион",
+            5,
+            50000
+          ],
+          [
+            "Ключ Каменный",
+            4,
+            30000
+          ]
+        ],
+        "buckets": [
+          {
+            "label": "2026-01-01",
+            "sessions": 1,
+            "total": 150000,
+            "gold": 100000,
+            "items_value": 50000,
+            "seconds": 3600,
+            "per_hour": 150000
+          },
+          {
+            "label": "2026-01-02",
+            "sessions": 1,
+            "total": 50000,
+            "gold": 20000,
+            "items_value": 30000,
+            "seconds": 1800,
+            "per_hour": 100000
+          }
+        ],
+        "exp": 0,
+        "exp_per_hour": 0,
+        "kills": 0,
+        "monsters": []
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_analytics",
+      "data": {
+        "days": 0,
+        "group": "week"
+      },
+      "ok": true,
+      "expected": {
+        "days": 0,
+        "group": "week",
+        "location": "",
+        "sessions": 2,
+        "total": 200000,
+        "gold": 120000,
+        "items_value": 80000,
+        "seconds": 5400,
+        "per_hour": 133333,
+        "gold_per_hour": 80000,
+        "locations": [
+          {
+            "location": "Пещеры",
+            "seconds": 3000,
+            "total": 150000,
+            "gold": 100000,
+            "items_value": 50000,
+            "per_hour": 180000
+          },
+          {
+            "location": "Шахты",
+            "seconds": 1800,
+            "total": 50000,
+            "gold": 20000,
+            "items_value": 30000,
+            "per_hour": 100000
+          }
+        ],
+        "items": [
+          [
+            "Морион",
+            5,
+            50000
+          ],
+          [
+            "Ключ Каменный",
+            4,
+            30000
+          ]
+        ],
+        "buckets": [
+          {
+            "label": "2026-W01",
+            "sessions": 2,
+            "total": 200000,
+            "gold": 120000,
+            "items_value": 80000,
+            "seconds": 5400,
+            "per_hour": 133333
+          }
+        ],
+        "exp": 0,
+        "exp_per_hour": 0,
+        "kills": 0,
+        "monsters": []
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_analytics",
+      "data": {
+        "days": 0,
+        "group": "month"
+      },
+      "ok": true,
+      "expected": {
+        "days": 0,
+        "group": "month",
+        "location": "",
+        "sessions": 2,
+        "total": 200000,
+        "gold": 120000,
+        "items_value": 80000,
+        "seconds": 5400,
+        "per_hour": 133333,
+        "gold_per_hour": 80000,
+        "locations": [
+          {
+            "location": "Пещеры",
+            "seconds": 3000,
+            "total": 150000,
+            "gold": 100000,
+            "items_value": 50000,
+            "per_hour": 180000
+          },
+          {
+            "location": "Шахты",
+            "seconds": 1800,
+            "total": 50000,
+            "gold": 20000,
+            "items_value": 30000,
+            "per_hour": 100000
+          }
+        ],
+        "items": [
+          [
+            "Морион",
+            5,
+            50000
+          ],
+          [
+            "Ключ Каменный",
+            4,
+            30000
+          ]
+        ],
+        "buckets": [
+          {
+            "label": "2026-01",
+            "sessions": 2,
+            "total": 200000,
+            "gold": 120000,
+            "items_value": 80000,
+            "seconds": 5400,
+            "per_hour": 133333
+          }
+        ],
+        "exp": 0,
+        "exp_per_hour": 0,
+        "kills": 0,
+        "monsters": []
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_analytics",
+      "data": {
+        "days": 0,
+        "group": "year"
+      },
+      "ok": true,
+      "expected": {
+        "days": 0,
+        "group": "year",
+        "location": "",
+        "sessions": 2,
+        "total": 200000,
+        "gold": 120000,
+        "items_value": 80000,
+        "seconds": 5400,
+        "per_hour": 133333,
+        "gold_per_hour": 80000,
+        "locations": [
+          {
+            "location": "Пещеры",
+            "seconds": 3000,
+            "total": 150000,
+            "gold": 100000,
+            "items_value": 50000,
+            "per_hour": 180000
+          },
+          {
+            "location": "Шахты",
+            "seconds": 1800,
+            "total": 50000,
+            "gold": 20000,
+            "items_value": 30000,
+            "per_hour": 100000
+          }
+        ],
+        "items": [
+          [
+            "Морион",
+            5,
+            50000
+          ],
+          [
+            "Ключ Каменный",
+            4,
+            30000
+          ]
+        ],
+        "buckets": [
+          {
+            "label": "2026",
+            "sessions": 2,
+            "total": 200000,
+            "gold": 120000,
+            "items_value": 80000,
+            "seconds": 5400,
+            "per_hour": 133333
+          }
+        ],
+        "exp": 0,
+        "exp_per_hour": 0,
+        "kills": 0,
+        "monsters": []
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_analytics",
+      "data": {
+        "days": 365
+      },
+      "ok": true,
+      "expected": {
+        "days": 365,
+        "group": "",
+        "location": "",
+        "sessions": 2,
+        "total": 200000,
+        "gold": 120000,
+        "items_value": 80000,
+        "seconds": 5400,
+        "per_hour": 133333,
+        "gold_per_hour": 80000,
+        "locations": [
+          {
+            "location": "Пещеры",
+            "seconds": 3000,
+            "total": 150000,
+            "gold": 100000,
+            "items_value": 50000,
+            "per_hour": 180000
+          },
+          {
+            "location": "Шахты",
+            "seconds": 1800,
+            "total": 50000,
+            "gold": 20000,
+            "items_value": 30000,
+            "per_hour": 100000
+          }
+        ],
+        "items": [
+          [
+            "Морион",
+            5,
+            50000
+          ],
+          [
+            "Ключ Каменный",
+            4,
+            30000
+          ]
+        ],
+        "buckets": [
+          {
+            "label": "2026-01",
+            "sessions": 2,
+            "total": 200000,
+            "gold": 120000,
+            "items_value": 80000,
+            "seconds": 5400,
+            "per_hour": 133333
+          }
+        ],
+        "exp": 0,
+        "exp_per_hour": 0,
+        "kills": 0,
+        "monsters": []
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_analytics",
+      "data": {
+        "days": 0,
+        "location": "Пещеры"
+      },
+      "ok": true,
+      "expected": {
+        "days": 0,
+        "group": "",
+        "location": "Пещеры",
+        "sessions": 1,
+        "total": 150000,
+        "gold": 100000,
+        "items_value": 50000,
+        "seconds": 3000,
+        "per_hour": 180000,
+        "gold_per_hour": 120000,
+        "locations": [
+          {
+            "location": "Пещеры",
+            "seconds": 3000,
+            "total": 150000,
+            "gold": 100000,
+            "items_value": 50000,
+            "per_hour": 180000
+          }
+        ],
+        "items": [
+          [
+            "Морион",
+            5,
+            50000
+          ]
+        ],
+        "buckets": [
+          {
+            "label": "2026-01",
+            "sessions": 1,
+            "total": 150000,
+            "gold": 100000,
+            "items_value": 50000,
+            "seconds": 3000,
+            "per_hour": 180000
+          }
+        ],
+        "exp": 0,
+        "exp_per_hour": 0,
+        "kills": 0,
+        "monsters": []
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_analytics",
+      "data": {
+        "days": 0,
+        "location": "Другая"
+      },
+      "ok": true,
+      "expected": {
+        "days": 0,
+        "group": "",
+        "location": "Другая",
+        "sessions": 0,
+        "total": 0,
+        "gold": 0,
+        "items_value": 0,
+        "seconds": 0,
+        "per_hour": 0,
+        "gold_per_hour": 0,
+        "locations": [],
+        "items": [],
+        "buckets": [],
+        "exp": 0,
+        "exp_per_hour": 0,
+        "kills": 0,
+        "monsters": []
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_analytics",
+      "data": {
+        "group": "hour"
+      },
+      "ok": false,
+      "expected": null,
+      "error": "group: ожидается day, week, month или year"
+    },
+    {
+      "op": "command",
+      "name": "export_session",
+      "data": {
+        "file": "session_20260101_100000.json"
+      },
+      "ok": true,
+      "expected": {
+        "path": "<TMP>\\sessions\\session_20260101_100000.json"
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "export_session",
+      "data": {
+        "file": "session_00000000_000000.json"
+      },
+      "ok": false,
+      "expected": null,
+      "error": "сессия «session_00000000_000000.json» не найдена"
+    },
+    {
+      "op": "command",
+      "name": "export_backup",
+      "data": null,
+      "ok": true,
+      "expected": {
+        "path": "<TMP>\\loottrack-backup-<STAMP>.zip"
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "delete_session",
+      "data": {
+        "file": "session_20260101_100000.json"
+      },
+      "ok": true,
+      "expected": {
+        "deleted": true,
+        "file": "session_20260101_100000.json",
+        "reset": false
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_sessions",
+      "data": {},
+      "ok": true,
+      "expected": {
+        "history": [
+          {
+            "file": "session_20260102_110000.json",
+            "date": "2026-01-02 11:00",
+            "duration_seconds": 1800,
+            "gold_picked": 20000,
+            "items_value": 30000,
+            "total": 50000,
+            "per_hour": 100000,
+            "items_count": 4,
+            "unknown_items": 1,
+            "location": "Шахты",
+            "locations": [
+              "Шахты"
+            ]
+          }
+        ],
+        "best": {
+          "file": "session_20260102_110000.json",
+          "date": "2026-01-02 11:00",
+          "duration_seconds": 1800,
+          "gold_picked": 20000,
+          "items_value": 30000,
+          "total": 50000,
+          "per_hour": 100000,
+          "items_count": 4,
+          "unknown_items": 1,
+          "location": "Шахты",
+          "locations": [
+            "Шахты"
+          ]
+        }
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "delete_session",
+      "data": {
+        "file": "session_00000000_000000.json"
+      },
+      "ok": true,
+      "expected": {
+        "deleted": false,
+        "file": "session_00000000_000000.json",
+        "reset": false
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "clear_history",
+      "data": null,
+      "ok": true,
+      "expected": {
+        "removed": 1
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_sessions",
+      "data": {},
+      "ok": true,
+      "expected": {
+        "history": [],
+        "best": null
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "reset",
+      "data": null,
+      "ok": true,
+      "expected": {},
+      "error": ""
+    },
+    {
+      "op": "stats",
+      "expected": {
+        "gold_picked": 0,
+        "items_value": 0,
+        "total": 0,
+        "items_count": 0,
+        "unique_items": 0,
+        "unknown_items": 0,
+        "unknown_count": 0,
+        "items": {},
+        "unknown": {},
+        "categories": {},
+        "location": "Неизвестно"
+      }
+    },
+    {
+      "op": "command",
+      "name": "reset_settings",
+      "data": null,
+      "ok": true,
+      "expected": {
+        "settings": {
+          "hud": {
+            "x": 100,
+            "y": 100,
+            "opacity": 0.92,
+            "compact": false,
+            "font_size": 11,
+            "scale": 1.0,
+            "theme": "glass"
+          },
+          "engine": {
+            "interval": 0.25,
+            "ocr_lang": "rus+eng",
+            "ocr_workers": "auto",
+            "autosave_seconds": 300,
+            "location_scan_seconds": 15,
+            "location_scan_fast": 3.0,
+            "force_ocr_seconds": 6.0,
+            "ocr_min_gap": 1.0,
+            "force_silence": 4,
+            "fuzzy_threshold": 0.82,
+            "fuzzy_max_distance": 2,
+            "ocr_scale": 2,
+            "excluded_locations": [
+              "Столица Варлон",
+              "Аранта",
+              "Башня Ксеноса"
+            ],
+            "exp_enabled": true,
+            "exp_hud": true
+          },
+          "trace": {
+            "ocr": true
+          },
+          "alerts": {
+            "enabled": true,
+            "volume": 0.8,
+            "tiers": [
+              {
+                "threshold": 5000,
+                "sound": "game.mp3",
+                "animation": "none"
+              },
+              {
+                "threshold": 10000,
+                "sound": "game.mp3",
+                "animation": "none"
+              },
+              {
+                "threshold": 30000,
+                "sound": "game.mp3",
+                "animation": "coins"
+              },
+              {
+                "threshold": 100000,
+                "sound": "game.mp3",
+                "animation": "fireworks"
+              },
+              {
+                "threshold": 1000000,
+                "sound": "game.mp3",
+                "animation": "cards"
+              }
+            ]
+          },
+          "fx": {
+            "threshold": 0,
+            "duration_seconds": 2.2,
+            "intensity": 1.0,
+            "monitor": 0
+          },
+          "wizard": {
+            "done": false
+          },
+          "cards": {
+            "sign_price": 50000
+          }
+        }
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "get_settings",
+      "data": null,
+      "ok": true,
+      "expected": {
+        "settings": {
+          "hud": {
+            "x": 100,
+            "y": 100,
+            "opacity": 0.92,
+            "compact": false,
+            "font_size": 11,
+            "scale": 1.0,
+            "theme": "glass"
+          },
+          "engine": {
+            "interval": 0.25,
+            "ocr_lang": "rus+eng",
+            "ocr_workers": "auto",
+            "autosave_seconds": 300,
+            "location_scan_seconds": 15,
+            "location_scan_fast": 3.0,
+            "force_ocr_seconds": 6.0,
+            "ocr_min_gap": 1.0,
+            "force_silence": 4,
+            "fuzzy_threshold": 0.82,
+            "fuzzy_max_distance": 2,
+            "ocr_scale": 2,
+            "excluded_locations": [
+              "Столица Варлон",
+              "Аранта",
+              "Башня Ксеноса"
+            ],
+            "exp_enabled": true,
+            "exp_hud": true
+          },
+          "trace": {
+            "ocr": true
+          },
+          "alerts": {
+            "enabled": true,
+            "volume": 0.8,
+            "tiers": [
+              {
+                "threshold": 5000,
+                "sound": "game.mp3",
+                "animation": "none"
+              },
+              {
+                "threshold": 10000,
+                "sound": "game.mp3",
+                "animation": "none"
+              },
+              {
+                "threshold": 30000,
+                "sound": "game.mp3",
+                "animation": "coins"
+              },
+              {
+                "threshold": 100000,
+                "sound": "game.mp3",
+                "animation": "fireworks"
+              },
+              {
+                "threshold": 1000000,
+                "sound": "game.mp3",
+                "animation": "cards"
+              }
+            ]
+          },
+          "fx": {
+            "threshold": 0,
+            "duration_seconds": 2.2,
+            "intensity": 1.0,
+            "monitor": 0
+          },
+          "wizard": {
+            "done": false
+          },
+          "cards": {
+            "sign_price": 50000
+          }
+        },
+        "sounds": [
+          "game.mp3",
+          "note.ogg",
+          "win.wav"
+        ],
+        "animations": [
+          "none",
+          "sparks",
+          "coins",
+          "fireworks",
+          "meteors",
+          "lightning",
+          "cards"
+        ],
+        "no_sound": "Без звука"
+      },
+      "error": ""
+    },
+    {
+      "op": "command",
+      "name": "неизвестная",
+      "data": {},
+      "ok": false,
+      "expected": null,
+      "error": "неизвестная команда: неизвестная"
+    }
+  ],
+  "extra": {
+    "reload_calls": 1,
+    "audio_played": [
+      "game.mp3",
+      null
+    ],
+    "audio_volume": 0.8,
+    "sessions_dir_files": [
+      "history.json"
+    ],
+    "backup_exists": true,
+    "price_after_reset": 12000
+  }
+}

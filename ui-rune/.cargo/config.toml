@@ -1,0 +1,5 @@
+[target.x86_64-pc-windows-msvc]
+# Rune в отладочной сборке рекурсивнее, чем 1 МБ стека по умолчанию:
+# headless-рендер (`--snap`) и раскладка падают с stack overflow.
+# 32 МБ с запасом.
+rustflags = ["-C", "link-arg=/STACK:33554432"]

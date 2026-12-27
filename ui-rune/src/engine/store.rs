@@ -1,0 +1,4320 @@
+//! Хранилище движка: пути, JSON-настройки, SQLite (`loottrack.db`, `cards.db`),
+//! книга цен/алиасов (порт `paths.py`, `jsonio.py`, `config.py`, `data/db.py`,
+//! `data/prices.py`, `data/cards.py`, `data/types.py`).
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write as IoWrite;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use chrono::{Local, NaiveDateTime};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+use super::parser::{normalize, trigrams, Match, SequenceMatcher};
+
+// ---------------------------------------------------------------------------
+// Пути приложения
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub data_dir: PathBuf,
+    pub project_dir: PathBuf,
+    pub exe_dir: PathBuf,
+    pub resource_dirs: Vec<PathBuf>,
+}
+
+impl Paths {
+    pub fn new(project: &str, data_dir: Option<&str>) -> Self {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let project_dir = PathBuf::from(project);
+        let data = data_dir.map(PathBuf::from).unwrap_or_else(|| project_dir.clone());
+        let mut resource_dirs: Vec<PathBuf> = Vec::new();
+        for dir in [&data, &exe_dir, &project_dir] {
+            if !resource_dirs.iter().any(|d| d == dir) {
+                resource_dirs.push(dir.clone());
+            }
+        }
+        Self { data_dir: data, project_dir, exe_dir, resource_dirs }
+    }
+
+    pub fn settings_file(&self) -> PathBuf { self.data_dir.join("settings.json") }
+    pub fn config_file(&self) -> PathBuf { self.data_dir.join("config.json") }
+    pub fn prices_file(&self) -> PathBuf { self.data_dir.join("prices.json") }
+    pub fn aliases_file(&self) -> PathBuf { self.data_dir.join("aliases.json") }
+    pub fn sessions_dir(&self) -> PathBuf { self.data_dir.join("sessions") }
+    pub fn db_file(&self) -> PathBuf { self.data_dir.join("loottrack.db") }
+    pub fn db_marker(&self) -> PathBuf { self.data_dir.join("loottrack.db.migrated") }
+    pub fn cards_db(&self) -> PathBuf {
+        for dir in &self.resource_dirs {
+            let p = dir.join("cards.db");
+            if p.is_file() {
+                return p;
+            }
+        }
+        self.data_dir.join("cards.db")
+    }
+    pub fn monsters_db(&self) -> PathBuf {
+        for dir in &self.resource_dirs {
+            let p = dir.join("monsters.db");
+            if p.is_file() {
+                return p;
+            }
+        }
+        self.data_dir.join("monsters.db")
+    }
+    pub fn locations_db(&self) -> PathBuf {
+        for dir in &self.resource_dirs {
+            let p = dir.join("locations.db");
+            if p.is_file() {
+                return p;
+            }
+        }
+        self.data_dir.join("locations.db")
+    }
+    pub fn log_file(&self) -> PathBuf { self.data_dir.join("loottrack.log") }
+    pub fn trace_file(&self) -> PathBuf { self.data_dir.join("trace.log") }
+    pub fn first_existing_dir(&self, name: &str) -> PathBuf {
+        for dir in &self.resource_dirs {
+            let p = dir.join(name);
+            if p.is_dir() {
+                return p;
+            }
+        }
+        self.data_dir.join(name)
+    }
+    pub fn sounds_dir(&self) -> PathBuf { self.first_existing_dir("sounds") }
+    pub fn tesseract_dir(&self) -> PathBuf { self.first_existing_dir("Tesseract-OCR") }
+    pub fn ensure_dirs(&self) {
+        let _ = fs::create_dir_all(self.sessions_dir());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON (jsonio.py)
+// ---------------------------------------------------------------------------
+
+/// Чтение JSON с терпимостью к BOM; повреждённый файл переименовывается в `.broken`.
+pub fn read_json(path: &Path, default: Value) -> Value {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return default,
+    };
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    match serde_json::from_slice::<Value>(bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            super::log_warn("jsonio", &format!("Не удалось прочитать {}: {}", path.display(), err));
+            let mut os = path.as_os_str().to_os_string();
+            os.push(".broken");
+            let broken = PathBuf::from(os);
+            let _ = fs::rename(path, &broken);
+            default
+        }
+    }
+}
+
+pub fn read_json_opt(path: &Path) -> Option<Value> {
+    let v = read_json(path, Value::Null);
+    if v.is_null() { None } else { Some(v) }
+}
+
+pub fn serialize_pretty(data: &Value) -> String {
+    serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".to_string())
+}
+
+pub fn write_json(path: &Path, data: &Value) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let text = serialize_pretty(data);
+    write_text_atomic(path, &text)
+}
+
+pub fn write_text_atomic(path: &Path, text: &str) -> bool {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "file".to_string());
+    let tmp = parent.join(format!("{}.{}.tmp", name, std::process::id()));
+    let ok = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.flush()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })()
+    .is_ok();
+    if !ok {
+        let _ = fs::remove_file(&tmp);
+        super::log_error("jsonio", &format!("Не удалось записать {}", path.display()));
+    }
+    ok
+}
+
+/// JSON-объект с сохранением порядка ключей (prices.json/aliases.json).
+pub fn write_json_ordered(path: &Path, pairs: &[(String, Value)], indent: bool) -> bool {
+    let mut out = String::from("{");
+    let n = pairs.len();
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if indent {
+            out.push('\n');
+            out.push_str("  ");
+        } else if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
+        out.push_str(if indent { ": " } else { ": " });
+        out.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()));
+        if i + 1 < n {
+            out.push(',');
+        }
+    }
+    if indent && n > 0 {
+        out.push('\n');
+    }
+    out.push('}');
+    write_text_atomic(path, &out)
+}
+
+/// Минимальный ZIP (метод STORED) без внешних зависимостей: достаточно для
+/// резервных копий (Windows Explorer и Python zipfile читают такой архив).
+pub fn write_zip_stored(path: &Path, entries: &[(String, Vec<u8>)]) -> Result<(), String> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    let mut push16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_le_bytes());
+    let mut push32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32(data);
+        let offset = out.len() as u32;
+        // Local file header
+        push32(&mut out, 0x0403_4b50);
+        push16(&mut out, 20);
+        push16(&mut out, 0x0800); // UTF-8 имена
+        push16(&mut out, 0); // stored
+        push16(&mut out, 0); // time
+        push16(&mut out, 0x0021); // date 1980-01-01
+        push32(&mut out, crc);
+        push32(&mut out, data.len() as u32);
+        push32(&mut out, data.len() as u32);
+        push16(&mut out, name_bytes.len() as u16);
+        push16(&mut out, 0);
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+        // Central directory entry
+        push32(&mut central, 0x0201_4b50);
+        push16(&mut central, 20);
+        push16(&mut central, 20);
+        push16(&mut central, 0x0800);
+        push16(&mut central, 0);
+        push16(&mut central, 0);
+        push16(&mut central, 0x0021);
+        push32(&mut central, crc);
+        push32(&mut central, data.len() as u32);
+        push32(&mut central, data.len() as u32);
+        push16(&mut central, name_bytes.len() as u16);
+        push16(&mut central, 0);
+        push16(&mut central, 0);
+        push16(&mut central, 0);
+        push16(&mut central, 0);
+        push32(&mut central, 0);
+        push32(&mut central, offset);
+        central.extend_from_slice(name_bytes);
+    }
+    let central_offset = out.len() as u32;
+    let central_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    // End of central directory
+    push32(&mut out, 0x0605_4b50);
+    push16(&mut out, 0);
+    push16(&mut out, 0);
+    push16(&mut out, entries.len() as u16);
+    push16(&mut out, entries.len() as u16);
+    push32(&mut out, central_size);
+    push32(&mut out, central_offset);
+    push16(&mut out, 0);
+    fs::write(path, out).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Settings (config.py)
+// ---------------------------------------------------------------------------
+
+pub fn default_tiers() -> Vec<Value> {
+    let mk = |threshold: i64, animation: &str| {
+        json!({"threshold": threshold, "sound": "game.mp3", "animation": animation})
+    };
+    vec![
+        mk(5000, "none"),
+        mk(10000, "none"),
+        mk(30000, "coins"),
+        mk(100000, "fireworks"),
+        mk(1000000, "cards"),
+    ]
+}
+
+pub fn default_settings() -> Value {
+    json!({
+        "hud": {
+            "x": 100,
+            "y": 100,
+            "opacity": 0.92,
+            "compact": false,
+            "font_size": 11,
+            "scale": 1.0,
+            "theme": "glass"
+        },
+        "engine": {
+            "interval": 0.25,
+            "ocr_lang": "rus+eng",
+            "ocr_workers": "auto",
+            "autosave_seconds": 300,
+            "location_scan_seconds": 15,
+            "location_scan_fast": 3.0,
+            "force_ocr_seconds": 6.0,
+            "ocr_min_gap": 1.0,
+            "force_silence": 4,
+            "fuzzy_threshold": 0.82,
+            "fuzzy_max_distance": 2,
+            "ocr_scale": 2,
+            "exp_enabled": true,
+            "exp_hud": true,
+            "excluded_locations": ["Столица Варлон", "Аранта", "Башня Ксеноса"]
+        },
+        "trace": { "ocr": true },
+        "alerts": { "enabled": true, "volume": 0.8, "tiers": [] },
+        "fx": { "threshold": 0, "duration_seconds": 2.2, "intensity": 1.0, "monitor": 0 },
+        "wizard": { "done": false },
+        "cards": { "sign_price": 50000 }
+    })
+}
+
+fn deep_merge(base: &mut Value, over: &Value) {
+    match (base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            for (k, v) in o {
+                match b.get_mut(k) {
+                    Some(existing) if existing.is_object() && v.is_object() => deep_merge(existing, v),
+                    _ => { b.insert(k.clone(), v.clone()); }
+                }
+            }
+        }
+        (b, o) => *b = o.clone(),
+    }
+}
+
+pub struct Settings {
+    pub path: PathBuf,
+    data: Value,
+    dirty: bool,
+}
+
+impl Settings {
+    pub fn load(path: PathBuf) -> Self {
+        let mut data = default_settings();
+        let raw = read_json(&path, json!({}));
+        if raw.is_object() {
+            deep_merge(&mut data, &raw);
+        }
+        let mut s = Self { path, data, dirty: false };
+        let tiers_empty = s
+            .get("alerts.tiers")
+            .and_then(|v| v.as_array().map(|a| a.is_empty()))
+            .unwrap_or(true);
+        if tiers_empty {
+            if let Some(alerts) = s.data.get_mut("alerts").and_then(Value::as_object_mut) {
+                alerts.insert("tiers".to_string(), Value::Array(default_tiers()));
+            }
+            s.dirty = true;
+            s.flush();
+        }
+        s
+    }
+
+    pub fn get(&self, dotted: &str) -> Option<Value> {
+        let mut node = &self.data;
+        for part in dotted.split('.') {
+            node = node.as_object()?.get(part)?;
+        }
+        if node.is_null() { None } else { Some(node.clone()) }
+    }
+
+    pub fn get_or(&self, dotted: &str, default: Value) -> Value {
+        self.get(dotted).unwrap_or(default)
+    }
+
+    pub fn get_f64(&self, dotted: &str, default: f64) -> f64 {
+        self.get(dotted).and_then(|v| v.as_f64()).unwrap_or(default)
+    }
+
+    pub fn get_i64(&self, dotted: &str, default: i64) -> i64 {
+        self.get(dotted).and_then(value_as_int).unwrap_or(default)
+    }
+
+    pub fn get_bool(&self, dotted: &str, default: bool) -> bool {
+        self.get(dotted).and_then(|v| v.as_bool()).unwrap_or(default)
+    }
+
+    pub fn get_str(&self, dotted: &str, default: &str) -> String {
+        self.get(dotted).and_then(|v| v.as_str().map(|s| s.to_string())).unwrap_or_else(|| default.to_string())
+    }
+
+    pub fn set(&mut self, dotted: &str, value: Value, save: bool) {
+        let parts: Vec<&str> = dotted.split('.').collect();
+        let mut node = &mut self.data;
+        for (i, part) in parts.iter().enumerate() {
+            if i + 1 == parts.len() {
+                if let Some(obj) = node.as_object_mut() {
+                    obj.insert((*part).to_string(), value);
+                }
+                break;
+            }
+            if !node.get(*part).map(|v| v.is_object()).unwrap_or(false) {
+                if let Some(obj) = node.as_object_mut() {
+                    obj.insert((*part).to_string(), json!({}));
+                }
+            }
+            node = node.get_mut(*part).unwrap();
+        }
+        self.dirty = true;
+        if save { self.flush(); }
+    }
+
+    pub fn patch(&mut self, values: &Value, save: bool) {
+        deep_merge(&mut self.data, values);
+        self.dirty = true;
+        if save { self.flush(); }
+    }
+
+    pub fn flush(&mut self) -> bool {
+        if !self.dirty { return false; }
+        if write_json(&self.path, &self.data) {
+            self.dirty = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn ensure_file(&mut self) -> bool {
+        if self.path.exists() { return false; }
+        self.dirty = true;
+        self.flush();
+        self.path.exists()
+    }
+
+    pub fn reset(&mut self) {
+        self.data = default_settings();
+        if let Some(alerts) = self.data.get_mut("alerts").and_then(Value::as_object_mut) {
+            alerts.insert("tiers".to_string(), Value::Array(default_tiers()));
+        }
+        self.dirty = true;
+        self.flush();
+    }
+
+    pub fn data(&self) -> Value {
+        self.data.clone()
+    }
+
+    pub fn excluded_locations(&self) -> HashSet<String> {
+        self.get("engine.excluded_locations")
+            .and_then(|v| v.as_array().cloned())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+pub fn value_as_int(v: Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        Value::Bool(b) => Some(if b { 1 } else { 0 }),
+        _ => None,
+    }
+}
+
+pub fn as_int(v: Option<&Value>) -> i64 {
+    v.and_then(|x| value_as_int(x.clone())).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// SQLite (data/db.py)
+// ---------------------------------------------------------------------------
+
+/// Версия схемы SQLite (v2 — нормализованные факты сессий).
+pub const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION_V1: &str = "1";
+const MAX_EVENT_LOG: usize = 800;
+const LOCATION_SEP: char = '\u{1f}';
+
+/// Схема v2. `IF NOT EXISTS` позволяет применять её к свежей БД и к уже
+/// мигрированной; v1 → v2 мигрирует `Database::open` с бэкапом.
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS prices (
+    name TEXT PRIMARY KEY,
+    price INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS aliases (
+    raw TEXT PRIMARY KEY,
+    target TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file TEXT UNIQUE NOT NULL,
+    date TEXT,
+    duration INTEGER NOT NULL DEFAULT 0,
+    gold INTEGER NOT NULL DEFAULT 0,
+    items_value INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    per_hour INTEGER NOT NULL DEFAULT 0,
+    items_count INTEGER NOT NULL DEFAULT 0,
+    unknown_items INTEGER NOT NULL DEFAULT 0,
+    location TEXT,
+    saved_at TEXT,
+    payload TEXT,
+    exp INTEGER NOT NULL DEFAULT 0,
+    exp_per_hour INTEGER NOT NULL DEFAULT 0,
+    kills_total INTEGER NOT NULL DEFAULT 0,
+    unknown_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_date ON sessions(date);
+CREATE TABLE IF NOT EXISTS session_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    qty INTEGER NOT NULL DEFAULT 0,
+    price INTEGER,
+    value INTEGER NOT NULL DEFAULT 0,
+    location TEXT,
+    time TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_items_session ON session_items(session_id);
+CREATE INDEX IF NOT EXISTS idx_items_name ON session_items(name);
+CREATE TABLE IF NOT EXISTS session_unknowns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    qty INTEGER NOT NULL DEFAULT 0,
+    location TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_unknowns_session ON session_unknowns(session_id);
+CREATE INDEX IF NOT EXISTS idx_unknowns_name ON session_unknowns(name);
+CREATE TABLE IF NOT EXISTS session_kills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    monster TEXT NOT NULL,
+    qty INTEGER NOT NULL DEFAULT 0,
+    location TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_kills_session ON session_kills(session_id);
+CREATE TABLE IF NOT EXISTS session_locations (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    location TEXT NOT NULL,
+    seconds INTEGER NOT NULL DEFAULT 0,
+    gold INTEGER NOT NULL DEFAULT 0,
+    items_value INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    exp INTEGER NOT NULL DEFAULT 0,
+    kills_total INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, location)
+);
+CREATE INDEX IF NOT EXISTS idx_locations_session ON session_locations(session_id);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+";
+
+pub fn now_iso_seconds() -> String {
+    Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+pub fn now_history_date() -> String {
+    Local::now().format("%Y-%m-%d %H:%M").to_string()
+}
+
+pub fn parse_saved_at_date(saved_at: &str) -> Option<String> {
+    let text = saved_at.trim();
+    for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(text, fmt) {
+            return Some(dt.format("%Y-%m-%d %H:%M").to_string());
+        }
+    }
+    None
+}
+
+fn entry_date(payload: &Value, fallback: &str) -> String {
+    let saved_at = payload.get("saved_at").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if !saved_at.is_empty() {
+        if let Some(date) = parse_saved_at_date(&saved_at) {
+            return date;
+        }
+    }
+    let fallback = fallback.trim();
+    if !fallback.is_empty() {
+        return fallback.to_string();
+    }
+    now_history_date()
+}
+
+fn payload_locations(payload: &Value) -> Vec<(String, i64, i64, i64, i64)> {
+    let mut rows: Vec<(String, i64, i64, i64, i64)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(stats) = payload.get("location_stats").and_then(Value::as_array) {
+        for stat in stats {
+            let name = stat.get("location").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if name.is_empty() || seen.contains(&name) {
+                continue;
+            }
+            seen.insert(name.clone());
+            rows.push((
+                name,
+                as_int(stat.get("seconds")),
+                as_int(stat.get("gold")),
+                as_int(stat.get("items_value")),
+                as_int(stat.get("total")),
+            ));
+        }
+    }
+    if rows.is_empty() {
+        let name = payload
+            .get("location")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Неизвестно".to_string());
+        rows.push((
+            name,
+            as_int(payload.get("elapsed_seconds")),
+            as_int(payload.get("gold_picked")),
+            as_int(payload.get("items_value")),
+            as_int(payload.get("total")),
+        ));
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Нормализованные факты сессии (схема v2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemFact {
+    pub name: String,
+    pub qty: i64,
+    /// Цена за штуку на момент получения; `None` — неизвестна (старая сессия без журнала).
+    pub price: Option<i64>,
+    pub value: i64,
+    pub location: String,
+    pub time: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnknownFact {
+    pub name: String,
+    pub qty: i64,
+    pub location: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KillFact {
+    pub monster: String,
+    pub qty: i64,
+    pub location: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocationFact {
+    pub location: String,
+    pub seconds: i64,
+    pub gold: i64,
+    pub items_value: i64,
+    pub total: i64,
+    pub exp: i64,
+    pub kills_total: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionFacts {
+    pub items: Vec<ItemFact>,
+    pub unknowns: Vec<UnknownFact>,
+    pub kills: Vec<KillFact>,
+    pub locations: Vec<LocationFact>,
+}
+
+/// Сессия с нормализованными фактами для аналитики (без JSON payload).
+#[derive(Debug, Clone, Default)]
+pub struct SessionRecord {
+    pub file: String,
+    pub date: String,
+    pub duration: i64,
+    pub gold: i64,
+    pub items_value: i64,
+    pub total: i64,
+    pub per_hour: i64,
+    pub items_count: i64,
+    pub unknown_items: i64,
+    pub unknown_count: i64,
+    pub exp: i64,
+    pub exp_per_hour: i64,
+    pub kills_total: i64,
+    pub location: String,
+    pub items: Vec<ItemFact>,
+    pub kills: Vec<KillFact>,
+    pub locations: Vec<LocationFact>,
+}
+
+/// Строка истории неизвестных по сохранённым сессиям.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnknownHistoryRow {
+    pub name: String,
+    pub qty: i64,
+    pub last_date: String,
+    pub sessions: i64,
+}
+
+fn payload_primary_location(payload: &Value) -> String {
+    payload
+        .get("location")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Неизвестно")
+        .to_string()
+}
+
+fn value_as_opt_int(v: Option<&Value>) -> Option<i64> {
+    match v {
+        None | Some(Value::Null) => None,
+        Some(x) => value_as_int(x.clone()),
+    }
+}
+
+fn event_location(ev: &Value, primary: &str) -> String {
+    ev.get("location")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(primary)
+        .to_string()
+}
+
+/// Строит нормализованные факты из payload сессии (v1 или новый формат).
+pub fn facts_from_payload(payload: &Value) -> SessionFacts {
+    let mut facts = SessionFacts::default();
+    let primary = payload_primary_location(payload);
+    let events: Vec<&Value> = payload
+        .get("event_log")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().collect())
+        .unwrap_or_default();
+
+    // Предметы: журнал (если он есть) или словарь items старой сессии.
+    if !events.is_empty() {
+        for ev in &events {
+            if ev.get("type").and_then(Value::as_str) != Some("item") {
+                continue;
+            }
+            let name = ev.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            facts.items.push(ItemFact {
+                name,
+                qty: as_int(ev.get("quantity")),
+                price: value_as_opt_int(ev.get("price")),
+                value: as_int(ev.get("total")),
+                location: event_location(ev, &primary),
+                time: ev.get("time").and_then(Value::as_str).unwrap_or("").to_string(),
+            });
+        }
+    } else if let Some(items) = payload.get("items").and_then(Value::as_object) {
+        for (name, qty_v) in items {
+            let name = name.trim().to_string();
+            let qty = value_as_int(qty_v.clone()).unwrap_or(0);
+            if name.is_empty() || qty <= 0 {
+                continue;
+            }
+            facts.items.push(ItemFact {
+                name,
+                qty,
+                price: None,
+                value: 0,
+                location: primary.clone(),
+                time: String::new(),
+            });
+        }
+    }
+
+    // Неизвестные: из итогового словаря unknown; локация — из совпадающего события.
+    if let Some(unknown) = payload.get("unknown").and_then(Value::as_object) {
+        for (name, qty_v) in unknown {
+            let name = name.trim().to_string();
+            let qty = value_as_int(qty_v.clone()).unwrap_or(0);
+            if name.is_empty() || qty <= 0 {
+                continue;
+            }
+            let location = events
+                .iter()
+                .find_map(|ev| {
+                    if ev.get("type").and_then(Value::as_str) == Some("item_unknown")
+                        && ev.get("name").and_then(Value::as_str) == Some(name.as_str())
+                    {
+                        Some(event_location(ev, &primary))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| primary.clone());
+            facts.unknowns.push(UnknownFact { name, qty, location });
+        }
+    }
+
+    // Локации: из location_stats (или fallback-строки payload_locations).
+    let stats: Vec<&Value> = payload
+        .get("location_stats")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().collect())
+        .unwrap_or_default();
+    let has_per_loc_exp = stats.iter().any(|s| s.get("exp").is_some());
+    let has_per_loc_kills = stats.iter().any(|s| s.get("kills").and_then(Value::as_object).is_some());
+    let mut loc_rows: Vec<LocationFact> = Vec::new();
+    for stat in &stats {
+        let name = stat
+            .get("location")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Неизвестно")
+            .to_string();
+        if loc_rows.iter().any(|row| row.location == name) {
+            continue;
+        }
+        let kills_map = stat.get("kills").and_then(Value::as_object);
+        let kills_total = kills_map
+            .map(|m| m.values().map(|v| value_as_int(v.clone()).unwrap_or(0).max(0)).sum::<i64>())
+            .unwrap_or(0);
+        loc_rows.push(LocationFact {
+            location: name,
+            seconds: as_int(stat.get("seconds")),
+            gold: as_int(stat.get("gold")),
+            items_value: as_int(stat.get("items_value")),
+            total: as_int(stat.get("total")),
+            exp: if has_per_loc_exp { as_int(stat.get("exp")) } else { 0 },
+            kills_total: if has_per_loc_kills { kills_total } else { 0 },
+        });
+    }
+    if loc_rows.is_empty() {
+        for (location, seconds, gold, items_value, total) in payload_locations(payload) {
+            loc_rows.push(LocationFact {
+                location,
+                seconds,
+                gold,
+                items_value,
+                total,
+                exp: 0,
+                kills_total: 0,
+            });
+        }
+    }
+
+    // Убийства по локациям (новый формат) + остаток на основную локацию.
+    let mut kill_totals: HashMap<String, i64> = HashMap::new();
+    if let Some(kills_map) = payload.get("kills").and_then(Value::as_object) {
+        for (monster, qty_v) in kills_map {
+            let monster = monster.trim().to_string();
+            let qty = value_as_int(qty_v.clone()).unwrap_or(0);
+            if !monster.is_empty() && qty > 0 {
+                kill_totals.insert(monster, qty);
+            }
+        }
+    }
+    let mut assigned: HashMap<String, i64> = HashMap::new();
+    for stat in &stats {
+        let Some(map) = stat.get("kills").and_then(Value::as_object) else { continue };
+        let loc = stat
+            .get("location")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Неизвестно")
+            .to_string();
+        for (monster, qty_v) in map {
+            let monster = monster.trim().to_string();
+            let qty = value_as_int(qty_v.clone()).unwrap_or(0);
+            if monster.is_empty() || qty <= 0 {
+                continue;
+            }
+            facts.kills.push(KillFact { monster: monster.clone(), qty, location: loc.clone() });
+            *assigned.entry(monster).or_insert(0) += qty;
+        }
+    }
+    let session_kills_total: i64 = kill_totals.values().sum();
+    for (monster, qty) in &kill_totals {
+        let rest = *qty - assigned.get(monster).copied().unwrap_or(0);
+        if rest > 0 {
+            facts.kills.push(KillFact { monster: monster.clone(), qty: rest, location: primary.clone() });
+            *assigned.entry(monster.clone()).or_insert(0) += rest;
+            if has_per_loc_kills {
+                let idx = loc_rows.iter().position(|row| row.location == primary).unwrap_or_else(|| {
+                    loc_rows.push(LocationFact {
+                        location: primary.clone(),
+                        seconds: 0,
+                        gold: 0,
+                        items_value: 0,
+                        total: 0,
+                        exp: 0,
+                        kills_total: 0,
+                    });
+                    loc_rows.len() - 1
+                });
+                loc_rows[idx].kills_total += rest;
+            }
+        }
+    }
+
+    // Опыт: если в location_stats нет полной разбивки (старый формат или часть
+    // убийств до определения локации) — остаток на основную локацию.
+    let session_exp = as_int(payload.get("exp")).max(0);
+    let assigned_exp: i64 = loc_rows.iter().map(|row| row.exp.max(0)).sum();
+    if session_exp > assigned_exp {
+        let extra = session_exp - assigned_exp;
+        let idx = loc_rows.iter().position(|row| row.location == primary).unwrap_or_else(|| {
+            loc_rows.push(LocationFact {
+                location: primary.clone(),
+                seconds: 0,
+                gold: 0,
+                items_value: 0,
+                total: 0,
+                exp: 0,
+                kills_total: 0,
+            });
+            loc_rows.len() - 1
+        });
+        loc_rows[idx].exp += extra;
+    }
+    if !has_per_loc_kills && session_kills_total > 0 {
+        let idx = loc_rows.iter().position(|row| row.location == primary).unwrap_or_else(|| {
+            loc_rows.push(LocationFact {
+                location: primary.clone(),
+                seconds: 0,
+                gold: 0,
+                items_value: 0,
+                total: 0,
+                exp: 0,
+                kills_total: 0,
+            });
+            loc_rows.len() - 1
+        });
+        loc_rows[idx].kills_total += session_kills_total;
+    }
+    facts.locations = loc_rows;
+    facts
+}
+
+/// Пустая сессия: нет золота, стоимости трофеев, предметов, неизвестных,
+/// опыта, убийств и значимых событий журнала.
+pub fn payload_is_empty(payload: &Value) -> bool {
+    let Some(obj) = payload.as_object() else { return true };
+    for key in [
+        "gold_picked",
+        "items_value",
+        "total",
+        "items_count",
+        "unknown_items",
+        "unknown_count",
+        "exp",
+    ] {
+        if as_int(obj.get(key)) > 0 {
+            return false;
+        }
+    }
+    for key in ["items", "unknown", "kills"] {
+        if let Some(map) = obj.get(key).and_then(Value::as_object) {
+            if map.values().any(|v| value_as_int(v.clone()).unwrap_or(0) > 0) {
+                return false;
+            }
+        }
+    }
+    if let Some(events) = obj.get("event_log").and_then(Value::as_array) {
+        for ev in events {
+            let kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
+            let qty = as_int(ev.get("quantity"));
+            let amount = as_int(ev.get("amount"));
+            let total = as_int(ev.get("total"));
+            let positive = match kind {
+                "gold" => amount > 0,
+                "item" | "item_unknown" => qty > 0 || total > 0,
+                "" => qty > 0 || amount > 0 || total > 0,
+                _ => false,
+            };
+            if positive {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Пустая ли запись истории: сводные колонки имеют приоритет (старая запись
+/// с ненулевыми колонками не скрывается из-за payload-заглушки), затем payload.
+pub fn session_entry_is_empty(entry: &Value, payload: Option<&Value>) -> bool {
+    let cols_empty = ["gold_picked", "items_value", "total", "items_count", "unknown_items"]
+        .iter()
+        .all(|key| as_int(entry.get(*key)) <= 0);
+    if !cols_empty {
+        return false;
+    }
+    match payload {
+        Some(value) if value.as_object().is_some_and(|obj| !obj.is_empty()) => payload_is_empty(value),
+        _ => true,
+    }
+}
+
+fn payload_from_raw(raw: Option<String>) -> Option<Value> {
+    let text = raw?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    if v.is_object() { Some(v) } else { None }
+}
+
+fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let file: String = row.get(0)?;
+    let date: Option<String> = row.get(1)?;
+    let duration: i64 = row.get(2)?;
+    let gold: i64 = row.get(3)?;
+    let items_value: i64 = row.get(4)?;
+    let total: i64 = row.get(5)?;
+    let per_hour: i64 = row.get(6)?;
+    let items_count: i64 = row.get(7)?;
+    let unknown_items: i64 = row.get(8)?;
+    let location: Option<String> = row.get(9)?;
+    let loc: Option<String> = row.get(10)?;
+    let location = location.filter(|s| !s.is_empty()).unwrap_or_else(|| "Неизвестно".to_string());
+    let mut locations: Vec<String> = loc
+        .unwrap_or_default()
+        .split(LOCATION_SEP)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    if locations.is_empty() {
+        locations.push(location.clone());
+    }
+    Ok(json!({
+        "file": file,
+        "date": date.unwrap_or_default(),
+        "duration_seconds": duration,
+        "gold_picked": gold,
+        "items_value": items_value,
+        "total": total,
+        "per_hour": per_hour,
+        "items_count": items_count,
+        "unknown_items": unknown_items,
+        "location": location,
+        "locations": locations,
+    }))
+}
+
+const HISTORY_SELECT: &str = "SELECT s.file, s.date, s.duration, s.gold, s.items_value, s.total, \
+    s.per_hour, s.items_count, s.unknown_items, s.location, \
+    (SELECT group_concat(l.location, '\u{1f}') FROM session_locations l WHERE l.session_id = s.id) AS loc, \
+    s.payload \
+    FROM sessions s";
+
+// ---------------------------------------------------------------------------
+// Проверка/миграция схемы, бэкап и запись фактов
+// ---------------------------------------------------------------------------
+
+const V1_REQUIRED: [(&str, &[&str]); 6] = [
+    ("prices", &["name", "price"]),
+    ("aliases", &["raw", "target"]),
+    (
+        "sessions",
+        &[
+            "id", "file", "date", "duration", "gold", "items_value", "total", "per_hour",
+            "items_count", "unknown_items", "location", "saved_at", "payload",
+        ],
+    ),
+    ("session_items", &["session_id", "name", "qty", "value"]),
+    ("session_locations", &["session_id", "location", "seconds", "gold", "items_value", "total"]),
+    ("meta", &["key", "value"]),
+];
+
+const V2_REQUIRED: [(&str, &[&str]); 8] = [
+    ("prices", &["name", "price"]),
+    ("aliases", &["raw", "target"]),
+    (
+        "sessions",
+        &[
+            "id", "file", "date", "duration", "gold", "items_value", "total", "per_hour",
+            "items_count", "unknown_items", "location", "saved_at", "payload", "exp",
+            "exp_per_hour", "kills_total", "unknown_count",
+        ],
+    ),
+    ("session_items", &["id", "session_id", "name", "qty", "price", "value", "location", "time"]),
+    ("session_unknowns", &["id", "session_id", "name", "qty", "location"]),
+    ("session_kills", &["id", "session_id", "monster", "qty", "location"]),
+    (
+        "session_locations",
+        &["session_id", "location", "seconds", "gold", "items_value", "total", "exp", "kills_total"],
+    ),
+    ("meta", &["key", "value"]),
+];
+
+fn existing_tables(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    let mut tables = Vec::new();
+    for row in rows {
+        tables.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(tables)
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({})", table))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?;
+    let mut cols = Vec::new();
+    for row in rows {
+        cols.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(cols)
+}
+
+fn validate_schema(
+    conn: &Connection,
+    tables: &[String],
+    required: &[(&str, &[&str])],
+    label: &str,
+) -> Result<(), String> {
+    for (table, cols) in required {
+        if !tables.iter().any(|t| t == table) {
+            return Err(format!("несовместимая схема loottrack.db ({}): нет таблицы {}", label, table));
+        }
+        let existing = table_columns(conn, table)?;
+        for req in *cols {
+            if !existing.iter().any(|c| c == req) {
+                return Err(format!(
+                    "несовместимая схема loottrack.db ({}): в таблице {} нет колонки {}",
+                    label, table, req
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_v1_schema(conn: &Connection, tables: &[String]) -> Result<(), String> {
+    validate_schema(conn, tables, &V1_REQUIRED, "v1")
+}
+
+fn validate_v2_schema(conn: &Connection, tables: &[String]) -> Result<(), String> {
+    validate_schema(conn, tables, &V2_REQUIRED, "v2")
+}
+
+fn payload_kills_total(payload: &Value) -> i64 {
+    payload
+        .get("kills")
+        .and_then(Value::as_object)
+        .map(|m| m.values().map(|v| value_as_int(v.clone()).unwrap_or(0).max(0)).sum())
+        .unwrap_or(0)
+}
+
+fn payload_unknown_count(payload: &Value) -> i64 {
+    payload
+        .get("unknown")
+        .and_then(Value::as_object)
+        .map(|m| m.values().map(|v| value_as_int(v.clone()).unwrap_or(0).max(0)).sum())
+        .unwrap_or_else(|| as_int(payload.get("unknown_count")).max(0))
+}
+
+/// Дополняет старый payload недостающими полями из сводных колонок строки.
+fn hydrate_payload(mut payload: Value, entry: &Value) -> Value {
+    if !payload.is_object() {
+        payload = json!({});
+    }
+    let obj = payload.as_object_mut().unwrap();
+    for key in ["items", "unknown"] {
+        if !obj.get(key).map(Value::is_object).unwrap_or(false) {
+            obj.insert(key.to_string(), json!({}));
+        }
+    }
+    if !obj.get("event_log").map(Value::is_array).unwrap_or(false) {
+        obj.insert("event_log".to_string(), json!([]));
+    }
+    for (key, column) in [
+        ("elapsed_seconds", "duration_seconds"),
+        ("gold_picked", "gold_picked"),
+        ("items_value", "items_value"),
+        ("total", "total"),
+        ("per_hour", "per_hour"),
+        ("items_count", "items_count"),
+        ("unknown_items", "unknown_items"),
+        ("location", "location"),
+    ] {
+        let missing = match obj.get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.is_empty(),
+            _ => false,
+        };
+        if missing {
+            if let Some(v) = entry.get(column) {
+                if !v.is_null() {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+    }
+    payload
+}
+
+fn backup_db_file(conn: &Connection, path: &Path) -> Result<PathBuf, String> {
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let base_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "loottrack.db".to_string());
+    let parent = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let mut backup = parent.join(format!("{}.v1-backup-{}.bak", base_name, stamp));
+    let mut index = 1;
+    while backup.exists() {
+        backup = parent.join(format!("{}.v1-backup-{}_{}.bak", base_name, stamp, index));
+        index += 1;
+    }
+    let backup_str = backup.to_string_lossy().to_string();
+    if let Err(err) = conn.execute("VACUUM INTO ?1", params![backup_str]) {
+        let _ = fs::remove_file(&backup);
+        return Err(format!("не удалось создать бэкап БД перед миграцией: {}", err));
+    }
+    if !backup.is_file() {
+        return Err("бэкап БД перед миграцией не создан".to_string());
+    }
+    Ok(backup)
+}
+
+fn insert_facts(tx: &rusqlite::Transaction<'_>, session_id: i64, facts: &SessionFacts) -> rusqlite::Result<()> {
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO session_items(session_id, name, qty, price, value, location, time) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for item in &facts.items {
+            stmt.execute(params![
+                session_id,
+                item.name,
+                item.qty,
+                item.price,
+                item.value,
+                item.location,
+                item.time
+            ])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO session_unknowns(session_id, name, qty, location) VALUES(?1, ?2, ?3, ?4)",
+        )?;
+        for unknown in &facts.unknowns {
+            stmt.execute(params![session_id, unknown.name, unknown.qty, unknown.location])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO session_kills(session_id, monster, qty, location) VALUES(?1, ?2, ?3, ?4)",
+        )?;
+        for kill in &facts.kills {
+            stmt.execute(params![session_id, kill.monster, kill.qty, kill.location])?;
+        }
+    }
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO session_locations(session_id, location, seconds, gold, items_value, total, exp, kills_total) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for loc in &facts.locations {
+            stmt.execute(params![
+                session_id,
+                loc.location,
+                loc.seconds,
+                loc.gold,
+                loc.items_value,
+                loc.total,
+                loc.exp,
+                loc.kills_total
+            ])?;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_v1_to_v2(conn: &mut Connection, backup: &Path) -> Result<(), String> {
+    type Row = (i64, String, Option<String>, i64, i64, i64, i64, i64, i64, i64, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<Row> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, file, date, duration, gold, items_value, total, per_hour, items_count, \
+                 unknown_items, location, saved_at, payload FROM sessions ORDER BY id",
+            )
+            .map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in mapped {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        out
+    };
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for stmt in [
+        "ALTER TABLE sessions ADD COLUMN exp INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE sessions ADD COLUMN exp_per_hour INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE sessions ADD COLUMN kills_total INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE sessions ADD COLUMN unknown_count INTEGER NOT NULL DEFAULT 0",
+    ] {
+        tx.execute_batch(stmt).map_err(|e| format!("миграция v1→v2: {}", e))?;
+    }
+    tx.execute_batch(
+        "DROP TABLE session_items; DROP TABLE session_locations; \
+         DROP TABLE IF EXISTS session_unknowns; DROP TABLE IF EXISTS session_kills;",
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    for (id, file, date, duration, gold, items_value, total, per_hour, items_count, unknown_items, location, _saved_at, payload) in rows {
+        let entry = json!({
+            "file": file,
+            "date": date.clone().unwrap_or_default(),
+            "duration_seconds": duration,
+            "gold_picked": gold,
+            "items_value": items_value,
+            "total": total,
+            "per_hour": per_hour,
+            "items_count": items_count,
+            "unknown_items": unknown_items,
+            "location": location.clone().unwrap_or_else(|| "Неизвестно".to_string()),
+        });
+        let raw_payload = payload
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let hydrated = hydrate_payload(raw_payload, &entry);
+        let facts = facts_from_payload(&hydrated);
+        let exp = as_int(hydrated.get("exp")).max(0);
+        let exp_per_hour = as_int(hydrated.get("exp_per_hour"));
+        let kills_total = payload_kills_total(&hydrated);
+        let unknown_count = payload_unknown_count(&hydrated);
+        tx.execute(
+            "UPDATE sessions SET exp=?1, exp_per_hour=?2, kills_total=?3, unknown_count=?4 WHERE id=?5",
+            params![exp, exp_per_hour, kills_total, unknown_count, id],
+        )
+        .map_err(|e| e.to_string())?;
+        insert_facts(&tx, id, &facts).map_err(|e| e.to_string())?;
+    }
+    let backup_name = backup
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('schema_version', '2') \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('v1_backup', ?1) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![backup_name],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+pub struct Database {
+    pub path: PathBuf,
+    conn: Connection,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+        // Проверка совместимости существующей схемы ДО любых изменений файла:
+        // несовместимая БД → ошибка, файл не трогаем.
+        let tables = existing_tables(&conn)?;
+        let mut need_v1_migration = false;
+        if !tables.is_empty() {
+            let has_meta = tables.iter().any(|t| t == "meta");
+            if !has_meta {
+                return Err("несовместимая схема loottrack.db: нет служебной таблицы meta".to_string());
+            }
+            let version: Option<String> = conn
+                .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match version.as_deref() {
+                Some(v) if v == SCHEMA_VERSION => validate_v2_schema(&conn, &tables)?,
+                Some(SCHEMA_VERSION_V1) | None => {
+                    validate_v1_schema(&conn, &tables)?;
+                    need_v1_migration = true;
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "несовместимая версия схемы loottrack.db: {} (ожидается {})",
+                        other, SCHEMA_VERSION
+                    ));
+                }
+            }
+        }
+        if need_v1_migration {
+            let backup = backup_db_file(&conn, path)?;
+            migrate_v1_to_v2(&mut conn, &backup)?;
+            super::log_info(
+                "data.db",
+                &format!("Миграция БД v1 → v2 выполнена; бэкап: {}", backup.display()),
+            );
+        }
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('schema_version', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SCHEMA_VERSION],
+        )
+        .map_err(|e| e.to_string())?;
+        super::log_info("data.db", &format!("База данных: {}", path.display()));
+        Ok(Self { path: path.to_path_buf(), conn })
+    }
+
+    pub fn checkpoint(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+
+    fn meta_get(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Одноразовый перенос цен из `prices.json` в SQLite (главный источник).
+    /// Недостающие цены добавляются всегда; отличающиеся перезаписывают БД,
+    /// только если `prices.json` новее исходного файла БД (не затираем более
+    /// новые правки). Повторно не запускается (`meta.prices_json_imported=1`).
+    /// Возвращает (добавлено, обновлено, пропущено устаревших).
+    pub fn import_prices_json(
+        &mut self,
+        prices_file: &Path,
+        db_mtime: Option<std::time::SystemTime>,
+    ) -> Result<(usize, usize, usize), String> {
+        if self.meta_get("prices_json_imported").as_deref() == Some("1") {
+            return Ok((0, 0, 0));
+        }
+        if !prices_file.is_file() {
+            return Ok((0, 0, 0));
+        }
+        let raw = read_json_strict(prices_file, json!({}))?;
+        let json_mtime = fs::metadata(prices_file).ok().and_then(|m| m.modified().ok());
+        let json_newer = match (json_mtime, db_mtime) {
+            (Some(json), Some(db)) => json > db,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let mut existing: HashMap<String, i64> = self.load_prices().into_iter().collect();
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+        if let Some(obj) = raw.as_object() {
+            for (name, value) in obj {
+                let name = name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                let val = if let Some(inner) = value.as_object() {
+                    inner.get("price").cloned().unwrap_or(json!(0))
+                } else {
+                    value.clone()
+                };
+                let Some(price) = value_as_int(val) else { continue };
+                match existing.get(name).copied() {
+                    None => {
+                        self.set_price(name, price).map_err(|e| e.to_string())?;
+                        existing.insert(name.to_string(), price);
+                        added += 1;
+                    }
+                    Some(current) if current != price => {
+                        if json_newer {
+                            self.set_price(name, price).map_err(|e| e.to_string())?;
+                            existing.insert(name.to_string(), price);
+                            updated += 1;
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.conn
+            .execute(
+                "INSERT INTO meta(key, value) VALUES('prices_json_imported', '1') \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "INSERT INTO meta(key, value) VALUES('prices_json_imported_at', ?1) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![now_iso_seconds()],
+            )
+            .map_err(|e| e.to_string())?;
+        super::log_info(
+            "data.db",
+            &format!(
+                "Импорт prices.json в БД: добавлено {}, обновлено {}, пропущено устаревших {} (json новее БД: {})",
+                added, updated, skipped, json_newer
+            ),
+        );
+        Ok((added, updated, skipped))
+    }
+
+    pub fn load_prices(&self) -> Vec<(String, i64)> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare("SELECT name, price FROM prices") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+                for row in rows.flatten() {
+                    out.push(row);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn replace_prices(&mut self, prices: &[(String, i64)]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM prices", [])?;
+        {
+            let mut stmt = tx.prepare("INSERT INTO prices(name, price) VALUES(?1, ?2)")?;
+            for (name, price) in prices {
+                stmt.execute(params![name, price])?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn set_price(&mut self, name: &str, price: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO prices(name, price) VALUES(?1, ?2) \
+             ON CONFLICT(name) DO UPDATE SET price = excluded.price",
+            params![name, price],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_price(&mut self, name: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM prices WHERE name = ?1", params![name])?;
+        Ok(())
+    }
+
+    pub fn load_aliases(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare("SELECT raw, target FROM aliases") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for row in rows.flatten() {
+                    out.push(row);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_alias(&mut self, raw: &str, target: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO aliases(raw, target) VALUES(?1, ?2) \
+             ON CONFLICT(raw) DO UPDATE SET target = excluded.target",
+            params![raw, target],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_alias(&mut self, raw: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM aliases WHERE raw = ?1", params![raw])?;
+        Ok(())
+    }
+
+    pub fn clear_aliases(&mut self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM aliases", [])?;
+        Ok(())
+    }
+
+    pub fn save_session(&mut self, file_name: &str, payload: &Value) -> Result<(), String> {
+        let facts = facts_from_payload(payload);
+        self.save_session_facts(file_name, payload, &facts)
+    }
+
+    /// Сохраняет сессию и её нормализованные факты (v2) одной транзакцией.
+    pub fn save_session_facts(
+        &mut self,
+        file_name: &str,
+        payload: &Value,
+        facts: &SessionFacts,
+    ) -> Result<(), String> {
+        let valid_name = Path::new(file_name).file_name().map(|s| s.to_string_lossy().to_string()) == Some(file_name.to_string())
+            && file_name.starts_with("session_")
+            && file_name.ends_with(".json");
+        if !valid_name {
+            return Err(format!("недопустимое имя сессии: {}", file_name));
+        }
+        if payload_is_empty(payload) {
+            // Пустую сессию не пишем в БД и не показываем в истории/аналитике.
+            // Если строка с таким file уже есть (сессия была непустой), её не
+            // перезаписываем и не удаляем: пустой снимок её не затирает.
+            return Ok(());
+        }
+        let mut payload = payload.clone();
+        let obj = payload.as_object_mut().ok_or_else(|| "payload не объект".to_string())?;
+        let saved_at = obj
+            .get("saved_at")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(now_iso_seconds);
+        obj.insert("saved_at".to_string(), json!(saved_at));
+        let mut events = obj.get("event_log").and_then(Value::as_array).cloned().unwrap_or_default();
+        if events.len() > MAX_EVENT_LOG {
+            events = events[events.len() - MAX_EVENT_LOG..].to_vec();
+        }
+        obj.insert("event_log".to_string(), Value::Array(events));
+        let date = entry_date(&payload, "");
+        let duration = as_int(payload.get("elapsed_seconds"));
+        let gold = as_int(payload.get("gold_picked"));
+        let items_value = as_int(payload.get("items_value"));
+        let total = as_int(payload.get("total"));
+        let per_hour = as_int(payload.get("per_hour"));
+        let items_count = as_int(payload.get("items_count"));
+        let unknown_items = if payload.get("unknown_items").is_some() {
+            as_int(payload.get("unknown_items"))
+        } else {
+            payload.get("unknown").and_then(Value::as_object).map(|m| m.len() as i64).unwrap_or(0)
+        };
+        let location = payload
+            .get("location")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Неизвестно")
+            .to_string();
+        let exp = as_int(payload.get("exp")).max(0);
+        let exp_per_hour = as_int(payload.get("exp_per_hour"));
+        let kills_total = payload_kills_total(&payload);
+        let unknown_count = payload_unknown_count(&payload);
+        let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let existing: Option<i64> = tx
+            .query_row("SELECT id FROM sessions WHERE file = ?1", params![file_name], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let session_id = if let Some(id) = existing {
+            tx.execute(
+                "UPDATE sessions SET date=?1, duration=?2, gold=?3, items_value=?4, total=?5, per_hour=?6, \
+                 items_count=?7, unknown_items=?8, location=?9, saved_at=?10, payload=?11, \
+                 exp=?12, exp_per_hour=?13, kills_total=?14, unknown_count=?15 WHERE id=?16",
+                params![
+                    date, duration, gold, items_value, total, per_hour, items_count, unknown_items,
+                    location, saved_at, payload_json, exp, exp_per_hour, kills_total, unknown_count, id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM session_items WHERE session_id = ?1", params![id]).map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM session_unknowns WHERE session_id = ?1", params![id]).map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM session_kills WHERE session_id = ?1", params![id]).map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM session_locations WHERE session_id = ?1", params![id]).map_err(|e| e.to_string())?;
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO sessions(file, date, duration, gold, items_value, total, per_hour, items_count, \
+                 unknown_items, location, saved_at, payload, exp, exp_per_hour, kills_total, unknown_count) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    file_name, date, duration, gold, items_value, total, per_hour, items_count,
+                    unknown_items, location, saved_at, payload_json, exp, exp_per_hour, kills_total, unknown_count
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.last_insert_rowid()
+        };
+        insert_facts(&tx, session_id, facts).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn history(&self, limit: i64) -> Vec<Value> {
+        let limit = limit.clamp(1, 10_000) as usize;
+        let sql = format!("{} ORDER BY s.date DESC, s.id DESC", HISTORY_SELECT);
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(&sql) {
+            if let Ok(mut rows) = stmt.query([]) {
+                loop {
+                    let row = match rows.next() {
+                        Ok(Some(row)) => row,
+                        _ => break,
+                    };
+                    let entry = match entry_from_row(row) {
+                        Ok(entry) => entry,
+                        Err(_) => continue,
+                    };
+                    let payload = payload_from_raw(row.get::<_, Option<String>>(11).ok().flatten());
+                    if session_entry_is_empty(&entry, payload.as_ref()) {
+                        continue;
+                    }
+                    out.push(entry);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn best(&self) -> Option<Value> {
+        let sql = format!("{} ORDER BY s.per_hour DESC, s.id DESC", HISTORY_SELECT);
+        let mut stmt = self.conn.prepare(&sql).ok()?;
+        let mut rows = stmt.query([]).ok()?;
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                _ => return None,
+            };
+            let entry = match entry_from_row(row) {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            let payload = payload_from_raw(row.get::<_, Option<String>>(11).ok().flatten());
+            if session_entry_is_empty(&entry, payload.as_ref()) {
+                continue;
+            }
+            return Some(entry);
+        }
+    }
+
+    pub fn analytics_rows(&self, limit: i64) -> Vec<(Value, Option<Value>)> {
+        let limit = limit.clamp(1, 10_000) as usize;
+        let sql = format!("{} ORDER BY s.date DESC, s.id DESC", HISTORY_SELECT);
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(&sql) {
+            if let Ok(mut rows) = stmt.query([]) {
+                loop {
+                    let row = match rows.next() {
+                        Ok(Some(row)) => row,
+                        _ => break,
+                    };
+                    let entry = match entry_from_row(row) {
+                        Ok(entry) => entry,
+                        Err(_) => continue,
+                    };
+                    let payload = payload_from_raw(row.get::<_, Option<String>>(11).ok().flatten());
+                    if session_entry_is_empty(&entry, payload.as_ref()) {
+                        continue;
+                    }
+                    out.push((entry, payload));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Все непустые сессии с фактами v2 (для аналитики; без лимита 500).
+    /// `exclude_file` — текущая сессия (даже автосохранённая) в аналитику не входит.
+    pub fn analytics_sessions(&self) -> Vec<SessionRecord> {
+        self.analytics_sessions_excluding(None)
+    }
+
+    pub fn analytics_sessions_excluding(&self, exclude_file: Option<&str>) -> Vec<SessionRecord> {
+        let mut sessions: Vec<SessionRecord> = Vec::new();
+        let mut index: HashMap<i64, usize> = HashMap::new();
+        {
+            let mut stmt = match self.conn.prepare(
+                "SELECT id, file, date, duration, gold, items_value, total, per_hour, items_count, \
+                 unknown_items, location, payload, exp, exp_per_hour, kills_total, unknown_count \
+                 FROM sessions WHERE (?1 IS NULL OR file != ?1) ORDER BY date DESC, id DESC",
+            ) {
+                Ok(stmt) => stmt,
+                Err(_) => return sessions,
+            };
+            let mapped = match stmt.query_map(params![exclude_file], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, i64>(12)?,
+                    row.get::<_, i64>(13)?,
+                    row.get::<_, i64>(14)?,
+                    row.get::<_, i64>(15)?,
+                ))
+            }) {
+                Ok(rows) => rows,
+                Err(_) => return sessions,
+            };
+            for row in mapped.flatten() {
+                let (
+                    id, file, date, duration, gold, items_value, total, per_hour, items_count,
+                    unknown_items, location, raw_payload, exp, exp_per_hour, kills_total, unknown_count,
+                ) = row;
+                let payload = payload_from_raw(raw_payload);
+                let location_text = location
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Неизвестно".to_string());
+                let entry = json!({
+                    "file": file,
+                    "date": date.clone().unwrap_or_default(),
+                    "duration_seconds": duration,
+                    "gold_picked": gold,
+                    "items_value": items_value,
+                    "total": total,
+                    "per_hour": per_hour,
+                    "items_count": items_count,
+                    "unknown_items": unknown_items,
+                    "location": location_text.clone(),
+                });
+                if session_entry_is_empty(&entry, payload.as_ref()) {
+                    continue;
+                }
+                index.insert(id, sessions.len());
+                sessions.push(SessionRecord {
+                    file,
+                    date: date.unwrap_or_default(),
+                    duration,
+                    gold,
+                    items_value,
+                    total,
+                    per_hour,
+                    items_count,
+                    unknown_items,
+                    unknown_count,
+                    exp,
+                    exp_per_hour,
+                    kills_total,
+                    location: location_text,
+                    items: Vec::new(),
+                    kills: Vec::new(),
+                    locations: Vec::new(),
+                });
+            }
+        }
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT session_id, name, qty, price, value, location, time \
+             FROM session_items ORDER BY session_id, id",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    if let Some(&i) = index.get(&row.0) {
+                        sessions[i].items.push(ItemFact {
+                            name: row.1,
+                            qty: row.2,
+                            price: row.3,
+                            value: row.4,
+                            location: row.5.unwrap_or_default(),
+                            time: row.6.unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT session_id, monster, qty, location FROM session_kills ORDER BY session_id, id",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    if let Some(&i) = index.get(&row.0) {
+                        sessions[i].kills.push(KillFact {
+                            monster: row.1,
+                            qty: row.2,
+                            location: row.3.unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT session_id, location, seconds, gold, items_value, total, exp, kills_total \
+             FROM session_locations ORDER BY session_id",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    if let Some(&i) = index.get(&row.0) {
+                        sessions[i].locations.push(LocationFact {
+                            location: row.1,
+                            seconds: row.2,
+                            gold: row.3,
+                            items_value: row.4,
+                            total: row.5,
+                            exp: row.6,
+                            kills_total: row.7,
+                        });
+                    }
+                }
+            }
+        }
+        sessions
+    }
+
+    /// История неизвестных по сохранённым сессиям (v2). `exclude_file` —
+    /// файл текущей сессии: он может быть уже записан автосохранением, но в
+    /// историю не входит, пока сессия не завершена/не переключена.
+    pub fn unknown_history(&self, exclude_file: Option<&str>) -> Vec<UnknownHistoryRow> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT u.name, SUM(u.qty) AS qty, MAX(s.date) AS last_date, COUNT(DISTINCT s.id) AS sessions \
+             FROM session_unknowns u JOIN sessions s ON s.id = u.session_id \
+             WHERE (?1 IS NULL OR s.file != ?1) \
+             GROUP BY u.name ORDER BY qty DESC, last_date DESC, u.name ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![exclude_file], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    out.push(UnknownHistoryRow {
+                        name: row.0,
+                        qty: row.1,
+                        last_date: row.2.unwrap_or_default(),
+                        sessions: row.3,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn load_session(&self, file_name: &str) -> Option<Value> {
+        if Path::new(file_name).file_name().map(|s| s.to_string_lossy().to_string()) != Some(file_name.to_string()) {
+            return None;
+        }
+        if !file_name.starts_with("session_") || !file_name.ends_with(".json") {
+            return None;
+        }
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT payload FROM sessions WHERE file = ?1", params![file_name], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        let text = raw?;
+        let v: Value = serde_json::from_str(&text).ok()?;
+        if v.is_object() { Some(v) } else { None }
+    }
+
+    pub fn delete_session(&mut self, file_name: &str) -> bool {
+        if Path::new(file_name).file_name().map(|s| s.to_string_lossy().to_string()) != Some(file_name.to_string()) {
+            return false;
+        }
+        if !file_name.starts_with("session_") || !file_name.ends_with(".json") {
+            return false;
+        }
+        self.conn
+            .execute("DELETE FROM sessions WHERE file = ?1", params![file_name])
+            .map(|n| n > 0)
+            .unwrap_or(false)
+    }
+
+    pub fn clear_history(&mut self) -> i64 {
+        self.conn.execute("DELETE FROM sessions", []).map(|n| n as i64).unwrap_or(0)
+    }
+
+    pub fn known_locations(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT location FROM session_locations UNION SELECT location FROM sessions",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, Option<String>>(0)) {
+                for loc in rows.flatten().flatten() {
+                    if !loc.is_empty() && loc != "Неизвестно" {
+                        out.insert(loc);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn migrate_json(
+        &mut self,
+        prices_file: &Path,
+        aliases_file: &Path,
+        sessions_dir: &Path,
+        marker: Option<&Path>,
+    ) -> Result<bool, String> {
+        if self.meta_get("migrated_json").as_deref() == Some("1") {
+            return Ok(false);
+        }
+        let raw_prices = read_json_tolerant(prices_file, json!({}));
+        let mut prices: Vec<(String, i64)> = Vec::new();
+        if let Some(obj) = raw_prices.as_object() {
+            for (k, v) in obj {
+                let val = if let Some(inner) = v.as_object() {
+                    inner.get("price").cloned().unwrap_or(json!(0))
+                } else {
+                    v.clone()
+                };
+                if let Some(price) = value_as_int(val) {
+                    prices.push((k.clone(), price));
+                }
+            }
+        }
+        let raw_aliases = read_json_tolerant(aliases_file, json!({}));
+        let mut aliases: Vec<(String, String)> = Vec::new();
+        if let Some(obj) = raw_aliases.as_object() {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    if !s.is_empty() {
+                        aliases.push((k.clone(), s.to_string()));
+                    }
+                }
+            }
+        }
+        let history = read_json_strict(&sessions_dir.join("history.json"), json!([]))?;
+        let mut entries: HashMap<String, Value> = HashMap::new();
+        let mut names: Vec<String> = Vec::new();
+        if let Some(arr) = history.as_array() {
+            for entry in arr {
+                if let Some(file) = entry.get("file").and_then(Value::as_str) {
+                    if !file.is_empty() && !entries.contains_key(file) {
+                        entries.insert(file.to_string(), entry.clone());
+                        names.push(file.to_string());
+                    }
+                }
+            }
+        }
+        let mut payloads: HashMap<String, Value> = HashMap::new();
+        let mut session_files: Vec<PathBuf> = Vec::new();
+        if let Ok(rd) = fs::read_dir(sessions_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                if name.starts_with("session_") && name.ends_with(".json") {
+                    session_files.push(p);
+                }
+            }
+        }
+        session_files.sort();
+        for path in session_files {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let payload = read_json_strict(&path, Value::Null)?;
+            if payload.is_object() {
+                payloads.insert(name, payload);
+            } else if !payload.is_null() {
+                return Err(format!("{}: ожидался объект сессии", name));
+            }
+        }
+        for name in payloads.keys() {
+            if !entries.contains_key(name) {
+                names.push(name.clone());
+            }
+        }
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        for (name, price) in &prices {
+            tx.execute("INSERT OR REPLACE INTO prices(name, price) VALUES(?1, ?2)", params![name, price])
+                .map_err(|e| e.to_string())?;
+        }
+        for (raw, target) in &aliases {
+            tx.execute("INSERT OR REPLACE INTO aliases(raw, target) VALUES(?1, ?2)", params![raw, target])
+                .map_err(|e| e.to_string())?;
+        }
+        let mut count = 0usize;
+        for name in &names {
+            let exists: Option<i64> = tx
+                .query_row("SELECT 1 FROM sessions WHERE file = ?1", params![name], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if exists.is_some() {
+                continue;
+            }
+            let entry = entries.get(name).cloned().unwrap_or_else(|| json!({}));
+            let mut payload = payloads.get(name).cloned().unwrap_or_else(|| json!({}));
+            if !payload.is_object() {
+                payload = json!({});
+            }
+            {
+                let obj = payload.as_object_mut().unwrap();
+                let saved_at = obj.get("saved_at").and_then(Value::as_str).unwrap_or("").to_string();
+                if saved_at.is_empty() {
+                    obj.insert("saved_at".to_string(), entry.get("date").cloned().unwrap_or(json!("")));
+                }
+                for key in ["items", "unknown"] {
+                    if !obj.get(key).map(|v| v.is_object()).unwrap_or(false) {
+                        obj.insert(key.to_string(), json!({}));
+                    }
+                }
+                if !obj.get("event_log").map(|v| v.is_array()).unwrap_or(false) {
+                    obj.insert("event_log".to_string(), json!([]));
+                }
+                for (key, column) in [
+                    ("elapsed_seconds", "duration_seconds"),
+                    ("gold_picked", "gold_picked"),
+                    ("items_value", "items_value"),
+                    ("total", "total"),
+                    ("per_hour", "per_hour"),
+                    ("items_count", "items_count"),
+                    ("unknown_items", "unknown_items"),
+                    ("location", "location"),
+                ] {
+                    let missing = match obj.get(key) {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(s)) => s.is_empty(),
+                        _ => false,
+                    };
+                    if missing {
+                        if let Some(v) = entry.get(column) {
+                            if !v.is_null() {
+                                obj.insert(key.to_string(), v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let date = entry_date(&payload, entry.get("date").and_then(Value::as_str).unwrap_or(""));
+            let location = payload.get("location").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("Неизвестно").to_string();
+            let saved_at = payload.get("saved_at").and_then(Value::as_str).map(|s| s.to_string()).filter(|s| !s.is_empty())
+                .or_else(|| entry.get("date").and_then(Value::as_str).map(|s| s.to_string()))
+                .unwrap_or_default();
+            let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+            let exp = as_int(payload.get("exp")).max(0);
+            let exp_per_hour = as_int(payload.get("exp_per_hour"));
+            let kills_total = payload_kills_total(&payload);
+            let unknown_count = payload_unknown_count(&payload);
+            tx.execute(
+                "INSERT INTO sessions(file, date, duration, gold, items_value, total, per_hour, items_count, \
+                 unknown_items, location, saved_at, payload, exp, exp_per_hour, kills_total, unknown_count) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    name, date, as_int(payload.get("elapsed_seconds")), as_int(payload.get("gold_picked")),
+                    as_int(payload.get("items_value")), as_int(payload.get("total")), as_int(payload.get("per_hour")),
+                    as_int(payload.get("items_count")), as_int(payload.get("unknown_items")), location, saved_at,
+                    payload_json, exp, exp_per_hour, kills_total, unknown_count
+                ],
+            ).map_err(|e| e.to_string())?;
+            let session_id = tx.last_insert_rowid();
+            let facts = facts_from_payload(&payload);
+            insert_facts(&tx, session_id, &facts).map_err(|e| e.to_string())?;
+            count += 1;
+        }
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES('migrated_json', '1') \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        ).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        if let Some(marker) = marker {
+            let _ = fs::write(marker, now_iso_seconds());
+        }
+        super::log_info(
+            "data.db",
+            &format!("Миграция JSON → SQLite: цен {}, синонимов {}, сессий {}", prices.len(), aliases.len(), count),
+        );
+        Ok(true)
+    }
+
+    pub fn backup_zip(
+        &mut self,
+        base_dir: &Path,
+        sessions_dir: Option<&Path>,
+        extra_files: &[PathBuf],
+    ) -> Option<PathBuf> {
+        let _ = fs::create_dir_all(base_dir);
+        let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let mut target = base_dir.join(format!("loottrack-backup-{}.zip", stamp));
+        let mut index = 1;
+        while target.exists() {
+            target = base_dir.join(format!("loottrack-backup-{}_{}.zip", stamp, index));
+            index += 1;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!("loottrack-backup-tmp-{}-{}", std::process::id(), stamp));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let snapshot = tmp_dir.join("loottrack.db");
+        let result = (|| -> Result<(), String> {
+            let snap_str = snapshot.to_string_lossy().to_string();
+            let _ = fs::remove_file(&snapshot);
+            self.conn
+                .execute("VACUUM INTO ?1", params![snap_str])
+                .map_err(|e| format!("vacuum: {}", e))?;
+            let payloads: Vec<(String, Option<String>)> = {
+                let mut stmt = self.conn.prepare("SELECT file, payload FROM sessions ORDER BY id").map_err(|e| e.to_string())?;
+                let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                rows.flatten().collect()
+            };
+            let history_rows: Vec<Value> = {
+                let sql = format!("{} ORDER BY s.date ASC, s.id ASC", HISTORY_SELECT);
+                let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt.query_map([], entry_from_row).map_err(|e| e.to_string())?;
+                rows.flatten().collect()
+            };
+            let price_rows: Vec<(String, i64)> = self.load_prices();
+            let alias_rows: Vec<(String, String)> = self.load_aliases();
+            let mut sorted_prices = price_rows;
+            sorted_prices.sort_by(|a, b| b.1.cmp(&a.1));
+            let prices_pairs: Vec<(String, Value)> = sorted_prices.iter().map(|(n, p)| (n.clone(), json!(p))).collect();
+            let aliases_pairs: Vec<(String, Value)> = alias_rows.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+            let mut prices_json = String::from("{");
+            for (i, (k, v)) in prices_pairs.iter().enumerate() {
+                if i > 0 { prices_json.push_str(", "); }
+                prices_json.push_str(&serde_json::to_string(k).unwrap());
+                prices_json.push_str(": ");
+                prices_json.push_str(&serde_json::to_string(v).unwrap());
+            }
+            prices_json.push('}');
+            let mut aliases_json = String::from("{");
+            for (i, (k, v)) in aliases_pairs.iter().enumerate() {
+                if i > 0 { aliases_json.push_str(", "); }
+                aliases_json.push_str(&serde_json::to_string(k).unwrap());
+                aliases_json.push_str(": ");
+                aliases_json.push_str(&serde_json::to_string(v).unwrap());
+            }
+            aliases_json.push('}');
+
+            let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+            entries.push(("loottrack.db".to_string(), fs::read(&snapshot).map_err(|e| e.to_string())?));
+            for path in extra_files {
+                if path.is_file() {
+                    let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    if name == "prices.json" || name == "aliases.json" { continue; }
+                    entries.push((name, fs::read(path).map_err(|e| e.to_string())?));
+                }
+            }
+            entries.push(("prices.json".to_string(), prices_json.into_bytes()));
+            entries.push(("aliases.json".to_string(), aliases_json.into_bytes()));
+            let mut written: HashSet<String> = HashSet::new();
+            for (name, raw) in payloads {
+                if let Some(raw) = raw {
+                    if !raw.is_empty() && written.insert(name.clone()) {
+                        entries.push((format!("sessions/{}", name), raw.into_bytes()));
+                    }
+                }
+            }
+            let history_json = serde_json::to_string(&history_rows).unwrap_or_else(|_| "[]".to_string());
+            entries.push(("sessions/history.json".to_string(), history_json.into_bytes()));
+            written.insert("history.json".to_string());
+            if let Some(dir) = sessions_dir {
+                if dir.is_dir() {
+                    if let Ok(rd) = fs::read_dir(dir) {
+                        let mut names: Vec<String> = rd.flatten()
+                            .filter_map(|e| e.file_name().to_string_lossy().to_string().into())
+                            .filter(|n| n.ends_with(".json"))
+                            .collect();
+                        names.sort();
+                        for name in names {
+                            if written.contains(&name) { continue; }
+                            let p = dir.join(&name);
+                            if p.is_file() {
+                                entries.push((format!("sessions/{}", name), fs::read(&p).map_err(|e| e.to_string())?));
+                            }
+                        }
+                    }
+                }
+            }
+            write_zip_stored(&target, &entries)?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if let Err(err) = result {
+            super::log_warn("data.db", &format!("Не удалось создать резервную копию: {}", err));
+            let _ = fs::remove_file(&target);
+            return None;
+        }
+        Some(target)
+    }
+}
+
+/// Терпимое чтение JSON при первичной миграции: битый `prices.json`/`aliases.json`
+/// не должен блокировать открытие SQLite (warning + пустой словарь).
+fn read_json_tolerant(path: &Path, default: Value) -> Value {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            match serde_json::from_slice::<Value>(bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    super::log_warn(
+                        "data.db",
+                        &format!(
+                            "Не удалось прочитать {} при миграции: {} — используется пустой словарь",
+                            path.display(),
+                            err
+                        ),
+                    );
+                    default
+                }
+            }
+        }
+        Err(_) => default,
+    }
+}
+
+fn read_json_strict(path: &Path, default: Value) -> Result<Value, String> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+            serde_json::from_slice::<Value>(bytes).map_err(|e| format!("{}: {}", path.display(), e))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default),
+        Err(e) => Err(format!("{}: {}", path.display(), e)),
+    }
+}
+
+pub fn open_database(
+    path: &Path,
+    prices_file: Option<&Path>,
+    aliases_file: Option<&Path>,
+    sessions_dir: Option<&Path>,
+    marker: Option<&Path>,
+) -> Option<Arc<Mutex<Database>>> {
+    let db_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    let mut db = match Database::open(path) {
+        Ok(db) => db,
+        Err(err) => {
+            super::log_warn("data.db", &format!("Не удалось открыть базу {}: {}", path.display(), err));
+            return None;
+        }
+    };
+    if let (Some(pf), Some(af), Some(sd)) = (prices_file, aliases_file, sessions_dir) {
+        if let Err(err) = db.migrate_json(pf, af, sd, marker) {
+            super::log_warn("data.db", &format!("Миграция JSON не удалась: {}", err));
+            return None;
+        }
+    }
+    if let Some(pf) = prices_file {
+        if let Err(err) = db.import_prices_json(pf, db_mtime) {
+            super::log_warn("data.db", &format!("Импорт цен из prices.json не удался: {}", err));
+        }
+    }
+    Some(Arc::new(Mutex::new(db)))
+}
+
+// ---------------------------------------------------------------------------
+// CardBook и TypeBook (cards.db)
+// ---------------------------------------------------------------------------
+
+pub struct CardBook {
+    pub cards: Vec<(String, i64)>,
+    index: HashMap<String, usize>,
+}
+
+impl CardBook {
+    pub fn load(path: &Path) -> Self {
+        let mut book = Self { cards: Vec::new(), index: HashMap::new() };
+        if !path.exists() {
+            return book;
+        }
+        let conn = match Connection::open(path) {
+            Ok(c) => c,
+            Err(err) => {
+                super::log_warn("data.cards", &format!("Не удалось открыть карты {}: {}", path.display(), err));
+                return book;
+            }
+        };
+        let mut stmt = match conn.prepare("SELECT name, signs FROM cards") {
+            Ok(s) => s,
+            Err(err) => {
+                super::log_warn("data.cards", &format!("Не удалось прочитать карты {}: {}", path.display(), err));
+                return book;
+            }
+        };
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)));
+        if let Ok(rows) = rows {
+            for (name, signs) in rows.flatten() {
+                let name = name.unwrap_or_default().trim().to_string();
+                let count = signs.unwrap_or(0);
+                let key = normalize(&name);
+                if !name.is_empty() && !key.is_empty() {
+                    if !book.index.contains_key(&key) {
+                        book.index.insert(key, book.cards.len());
+                        book.cards.push((name, count));
+                    }
+                }
+            }
+        }
+        super::log_info("data.cards", &format!("Карт в базе: {}", book.cards.len()));
+        book
+    }
+
+    pub fn lookup(&self, raw_name: &str) -> Option<(String, i64)> {
+        let key = normalize(raw_name);
+        let idx = *self.index.get(&key)?;
+        Some(self.cards[idx].clone())
+    }
+
+    pub fn search(&self, query: &str) -> Vec<(String, i64)> {
+        let key = normalize(query);
+        let mut items: Vec<(String, i64)> = self
+            .cards
+            .iter()
+            .filter(|(name, _)| key.is_empty() || normalize(name).contains(&key))
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1));
+        items
+    }
+
+    pub fn len(&self) -> usize {
+        self.cards.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cards.is_empty()
+    }
+}
+
+pub struct TypeBook {
+    pub types: HashMap<String, String>,
+    index: HashMap<String, String>,
+}
+
+const RESOURCE_SUBTYPES: [&str; 2] = [
+    "предметы для ремесла",
+    "предметы для улучшения и крафта",
+];
+
+pub fn item_category(kind: &str, subtype: &str, _name: &str) -> String {
+    if kind == "Трофей" && RESOURCE_SUBTYPES.contains(&subtype.trim().to_lowercase().as_str()) {
+        return "Ресурс".to_string();
+    }
+    kind.to_string()
+}
+
+impl TypeBook {
+    pub fn load(path: &Path) -> Self {
+        let mut book = Self { types: HashMap::new(), index: HashMap::new() };
+        if !path.exists() {
+            return book;
+        }
+        let conn = match Connection::open(path) {
+            Ok(c) => c,
+            Err(err) => {
+                super::log_warn("data.types", &format!("Не удалось прочитать типы {}: {}", path.display(), err));
+                return book;
+            }
+        };
+        let mut stmt = match conn.prepare("SELECT name, type, subtype FROM item_types") {
+            Ok(s) => s,
+            Err(err) => {
+                super::log_warn("data.types", &format!("Не удалось прочитать типы {}: {}", path.display(), err));
+                return book;
+            }
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        });
+        if let Ok(rows) = rows {
+            for (name, kind, subtype) in rows.flatten() {
+                let name = name.unwrap_or_default().trim().to_string();
+                let kind = kind.unwrap_or_default().trim().to_string();
+                let key = normalize(&name);
+                if !name.is_empty() && !key.is_empty() && !kind.is_empty() {
+                    let category = item_category(&kind, &subtype.unwrap_or_default(), &name);
+                    book.types.insert(name, category.clone());
+                    book.index.insert(key, category);
+                }
+            }
+        }
+        super::log_info("data.types", &format!("Типов предметов: {}", book.types.len()));
+        book
+    }
+
+    pub fn lookup(&self, raw_name: &str) -> Option<String> {
+        if raw_name.is_empty() {
+            return None;
+        }
+        self.index.get(&normalize(raw_name)).cloned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PriceBook (data/prices.py)
+// ---------------------------------------------------------------------------
+
+const MIN_FUZZY_LEN: usize = 4;
+const LENGTH_FLOOR: f64 = 0.5;
+const NOISE_MAX_CHARS: usize = 8;
+const NOISE_MIN_COVERAGE: f64 = 0.97;
+const NOISE_MAX_WORD: usize = 3;
+const TRIGRAM_MIN_CONTAINMENT: f64 = 0.35;
+
+fn is_noise_suffix(matcher: &mut SequenceMatcher, first: &str, second: &str) -> bool {
+    let len1 = first.chars().count();
+    let len2 = second.chars().count();
+    let delta = len1.abs_diff(len2);
+    if delta > NOISE_MAX_CHARS {
+        return false;
+    }
+    let (shorter, longer) = if len1 <= len2 { (first, second) } else { (second, first) };
+    if !longer.starts_with(shorter) {
+        return false;
+    }
+    let tail = &longer[shorter.len()..];
+    let word_re = regex::Regex::new(r"[^\W\d_]").unwrap();
+    for word in tail.split_whitespace() {
+        if word_re.find_iter(word).count() > NOISE_MAX_WORD {
+            return false;
+        }
+    }
+    let matched: usize = matcher.matching_blocks().iter().map(|b| b.2).sum();
+    let letters = word_re.find_iter(shorter).count();
+    matched as f64 >= letters as f64 * NOISE_MIN_COVERAGE
+}
+
+/// Расстояние Левенштейна по символам (вставка/удаление/замена) с отсечением
+/// по `max`: `None`, если расстояние больше `max`.
+/// (Используется в нечётком поиске и подсказках похожих предметов.)
+fn levenshtein_within(first: &str, second: &str, max: usize) -> Option<usize> {
+    let a: Vec<char> = first.chars().collect();
+    let b: Vec<char> = second.chars().collect();
+    let (la, lb) = (a.len(), b.len());
+    if la.abs_diff(lb) > max {
+        return None;
+    }
+    if a == b {
+        return Some(0);
+    }
+    let mut prev: Vec<usize> = (0..=lb).collect();
+    let mut cur = vec![0usize; lb + 1];
+    for i in 1..=la {
+        cur[0] = i;
+        let mut row_min = cur[0];
+        for j in 1..=lb {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            row_min = row_min.min(cur[j]);
+        }
+        if row_min > max {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let distance = prev[lb];
+    if distance <= max { Some(distance) } else { None }
+}
+
+pub struct PriceBook {
+    pub threshold: f64,
+    /// Допуск Левенштейна для OCR-ошибок в нормализованном имени (0–2).
+    pub max_distance: usize,
+    pub db: Option<Arc<Mutex<Database>>>,
+    pub cards: Option<CardBook>,
+    pub sign_price: i64,
+    pub prices_path: PathBuf,
+    pub aliases_path: PathBuf,
+    prices_order: Vec<String>,
+    prices_map: HashMap<String, i64>,
+    pub aliases: HashMap<String, String>,
+    index: HashMap<String, String>,
+    norm_keys: Vec<(String, String, HashSet<String>)>,
+    cache: HashMap<String, Match>,
+}
+
+impl PriceBook {
+    pub fn new(
+        path: PathBuf,
+        aliases_path: PathBuf,
+        threshold: f64,
+        db: Option<Arc<Mutex<Database>>>,
+        cards: Option<CardBook>,
+        sign_price: i64,
+    ) -> Self {
+        let mut book = Self {
+            threshold,
+            max_distance: 2,
+            db,
+            cards,
+            sign_price,
+            prices_path: path,
+            aliases_path,
+            prices_order: Vec::new(),
+            prices_map: HashMap::new(),
+            aliases: HashMap::new(),
+            index: HashMap::new(),
+            norm_keys: Vec::new(),
+            cache: HashMap::new(),
+        };
+        book.load();
+        super::log_info(
+            "data.prices",
+            &format!("Предметов в базе: {}, синонимов: {}", book.prices_map.len(), book.aliases.len()),
+        );
+        book
+    }
+
+    pub fn load(&mut self) {
+        self.prices_order.clear();
+        self.prices_map.clear();
+        self.aliases.clear();
+        if let Some(db) = &self.db {
+            {
+                let guard = db.lock().unwrap();
+                for (name, price) in guard.load_prices() {
+                    self.prices_order.push(name.clone());
+                    self.prices_map.insert(name, price);
+                }
+                for (raw, target) in guard.load_aliases() {
+                    self.aliases.insert(raw, target);
+                }
+            }
+            self.rebuild_index();
+            return;
+        }
+        let raw = read_json(&self.prices_path, json!({}));
+        if let Some(obj) = raw.as_object() {
+            for (key, value) in obj {
+                let val = if let Some(inner) = value.as_object() {
+                    inner.get("price").cloned().unwrap_or(json!(0))
+                } else {
+                    value.clone()
+                };
+                if let Some(price) = value_as_int(val) {
+                    if !self.prices_map.contains_key(key) {
+                        self.prices_order.push(key.clone());
+                    }
+                    self.prices_map.insert(key.clone(), price);
+                }
+            }
+        }
+        let aliases = read_json(&self.aliases_path, json!({}));
+        if let Some(obj) = aliases.as_object() {
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    self.aliases.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        self.rebuild_index();
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        self.norm_keys.clear();
+        for name in &self.prices_order {
+            let key = normalize(name);
+            if !key.is_empty() && !self.index.contains_key(&key) {
+                let price = self.prices_map.get(name).copied().unwrap_or(0);
+                let _ = price;
+                self.index.insert(key.clone(), name.clone());
+                self.norm_keys.push((key.clone(), name.clone(), trigrams(&key)));
+            }
+        }
+        self.cache.clear();
+    }
+
+    pub fn prices(&self) -> Vec<(String, i64)> {
+        self.prices_order
+            .iter()
+            .map(|n| (n.clone(), self.prices_map.get(n).copied().unwrap_or(0)))
+            .collect()
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
+    /// Настраиваемый допуск Левенштейна (0 — выключить, 1–2 правки).
+    pub fn set_max_distance(&mut self, value: i64) {
+        let clamped = value.clamp(0, 2) as usize;
+        if self.max_distance != clamped {
+            self.max_distance = clamped;
+            self.cache.clear();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        let Some(cards) = &self.cards else { return self.prices_map.len() };
+        let extra = cards
+            .cards
+            .iter()
+            .filter(|(name, _)| !self.prices_map.contains_key(name) && self.card_price(name).is_some())
+            .count();
+        self.prices_map.len() + extra
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn card_price(&self, raw_name: &str) -> Option<Match> {
+        let cards = self.cards.as_ref()?;
+        let (canonical, signs) = cards.lookup(raw_name)?;
+        if signs <= 0 {
+            return None;
+        }
+        let explicit = self.prices_map.get(&canonical).copied().unwrap_or(0);
+        let computed = signs * self.sign_price.max(0);
+        let price = computed.max(explicit);
+        if price <= 0 {
+            return None;
+        }
+        Some(Match::new(canonical, Some(price), 1.0, "card"))
+    }
+
+    pub fn price_of(&self, name: &str) -> Option<i64> {
+        if let Some(card) = self.card_price(name) {
+            return card.price;
+        }
+        let canonical = self.index.get(&normalize(name))?;
+        self.prices_map.get(canonical).copied()
+    }
+
+    pub fn resolve(&mut self, raw_name: &str) -> Match {
+        let key = normalize(raw_name);
+        if key.is_empty() {
+            return Match::new(raw_name, None, 0.0, "empty");
+        }
+        if let Some(card) = self.card_price(raw_name) {
+            return card;
+        }
+        if let Some(alias) = self.aliases.get(&key) {
+            if let Some(price) = self.prices_map.get(alias) {
+                return Match::new(alias.clone(), Some(*price), 1.0, "alias");
+            }
+        }
+        if let Some(canonical) = self.index.get(&key) {
+            let price = self.prices_map.get(canonical).copied();
+            return Match::new(canonical.clone(), price, 1.0, "exact");
+        }
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
+        let m = self.fuzzy(raw_name, &key);
+        self.cache.insert(key, m.clone());
+        m
+    }
+
+    fn fuzzy(&self, raw_name: &str, key: &str) -> Match {
+        if key.chars().count() < MIN_FUZZY_LEN {
+            return Match::new(raw_name, None, 0.0, "short");
+        }
+        let mut best_name: Option<String> = None;
+        let mut best_ratio = 0.0f64;
+        let mut best_score = 0.0f64;
+        let mut matcher = SequenceMatcher::new("", key);
+        let qtri = trigrams(key);
+        for (cand_key, candidate, cand_tri) in &self.norm_keys {
+            let common = qtri.intersection(cand_tri).count();
+            if (common as f64) < TRIGRAM_MIN_CONTAINMENT * cand_tri.len() as f64 {
+                continue;
+            }
+            matcher.set_seq1(cand_key);
+            if matcher.real_quick_ratio() < LENGTH_FLOOR {
+                continue;
+            }
+            let ratio = matcher.ratio();
+            let score = if ratio >= self.threshold {
+                ratio
+            } else if is_noise_suffix(&mut matcher, cand_key, key) {
+                self.threshold
+            } else {
+                continue;
+            };
+            if score > best_score {
+                best_score = score;
+                best_ratio = ratio;
+                best_name = Some(candidate.clone());
+                if best_score >= 0.97 {
+                    break;
+                }
+            }
+        }
+        if let Some(name) = best_name {
+            let price = self.prices_map.get(&name).copied();
+            return Match::new(name, price, (best_ratio * 1000.0).round() / 1000.0, "fuzzy");
+        }
+        // Левенштейн: OCR-ошибки в 1–2 буквах нормализованного имени (длина ≥ 4).
+        // Латиницу не трогаем: её сначала пробует транслитерация в ChatParser.
+        if self.max_distance > 0 && !key.chars().any(|c| c.is_ascii_alphabetic()) {
+            let mut best: Option<(usize, f64, String)> = None;
+            for (cand_key, candidate, _) in &self.norm_keys {
+                // Короткие имена из БД (3 символа) нечётким Левенштейном не матчим.
+                if cand_key.chars().count() < MIN_FUZZY_LEN {
+                    continue;
+                }
+                let Some(distance) = levenshtein_within(key, cand_key, self.max_distance) else {
+                    continue;
+                };
+                if distance == 0 {
+                    continue;
+                }
+                matcher.set_seq1(cand_key);
+                let ratio = matcher.ratio();
+                let better = match &best {
+                    None => true,
+                    Some((best_d, best_r, best_name)) => {
+                        distance < *best_d
+                            || (distance == *best_d
+                                && (ratio > *best_r + 1e-12
+                                    || ((ratio - *best_r).abs() < 1e-12 && candidate < best_name)))
+                    }
+                };
+                if better {
+                    best = Some((distance, ratio, candidate.clone()));
+                }
+            }
+            if let Some((_, ratio, name)) = best {
+                let price = self.prices_map.get(&name).copied();
+                return Match::new(name, price, (ratio * 1000.0).round() / 1000.0, "fuzzy");
+            }
+        }
+        Match::new(raw_name, None, 0.0, "none")
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> Vec<(String, i64)> {
+        let key = normalize(query);
+        let mut card_names: HashSet<String> = HashSet::new();
+        let mut items: Vec<(String, i64)> = Vec::new();
+        if let Some(cards) = &self.cards {
+            for (name, signs) in cards.search(query) {
+                if signs <= 0 {
+                    continue;
+                }
+                if let Some(card) = self.card_price(&name) {
+                    card_names.insert(name.clone());
+                    items.push((name, card.price.unwrap_or(0)));
+                }
+            }
+        }
+        for (cand_key, name, _) in &self.norm_keys {
+            if card_names.contains(name) {
+                continue;
+            }
+            if key.is_empty() || cand_key.contains(&key) {
+                if let Some(price) = self.prices_map.get(name) {
+                    items.push((name.clone(), *price));
+                }
+            }
+        }
+        items.sort_by(|a, b| b.1.cmp(&a.1));
+        items.truncate(limit);
+        items
+    }
+
+    /// Похожие предметы из базы цен для подсказок при привязке неизвестных.
+    /// Вхождение подстроки (от 3 символов) приоритетнее, затем Левенштейн ≤ 3;
+    /// сортировка: класс совпадения, расстояние, similarity↓, цена↓, имя↑.
+    pub fn suggest(&self, query: &str, limit: usize) -> Vec<(String, i64)> {
+        let key = normalize(query);
+        if key.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(String, i64)> = self.prices();
+        if let Some(cards) = &self.cards {
+            for (name, _signs) in &cards.cards {
+                // Для карт — та же эффективная цена, что в resolve/search
+                // (max явной цены и signs × sign_price), даже если имя уже в prices_map.
+                if let Some(effective) = self.card_price(name).and_then(|card| card.price) {
+                    if let Some(existing) = candidates.iter_mut().find(|(n, _)| n == name) {
+                        existing.1 = effective;
+                    } else {
+                        candidates.push((name.clone(), effective));
+                    }
+                }
+            }
+        }
+        let qlen = key.chars().count();
+        let mut matcher = SequenceMatcher::new("", &key);
+        // (класс, расстояние, similarity, цена, имя)
+        let mut scored: Vec<(u8, usize, f64, i64, String)> = Vec::new();
+        for (name, price) in candidates {
+            let cand_key = normalize(&name);
+            if cand_key.is_empty() {
+                continue;
+            }
+            let cand_len = cand_key.chars().count();
+            let class = if cand_key == key {
+                0u8
+            } else if qlen >= 3
+                && (cand_key.contains(&key) || (cand_len >= 3 && key.contains(&cand_key)))
+            {
+                1u8
+            } else if qlen >= 3 {
+                2u8
+            } else {
+                continue;
+            };
+            let distance = if class < 2 {
+                0
+            } else {
+                match levenshtein_within(&key, &cand_key, 3) {
+                    Some(d) => d,
+                    None => continue,
+                }
+            };
+            matcher.set_seq1(&cand_key);
+            let ratio = matcher.ratio();
+            scored.push((class, distance, ratio, price, name));
+        }
+        scored.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                .then(b.3.cmp(&a.3))
+                .then(a.4.cmp(&b.4))
+        });
+        scored.into_iter().take(limit).map(|s| (s.4, s.3)).collect()
+    }
+
+    pub fn add(&mut self, name: &str, price: i64) -> Match {
+        let name = name.trim();
+        let card = self.cards.as_ref().and_then(|c| c.lookup(name));
+        let canonical = match &card {
+            Some((canonical, _)) => canonical.clone(),
+            None => self.index.get(&normalize(name)).cloned().unwrap_or_else(|| name.to_string()),
+        };
+        if let Some((_, signs)) = &card {
+            if *signs <= 0 {
+                return Match::new(canonical, Some(0), 0.0, "card");
+            }
+            if price <= 0 {
+                if let Some(effective) = self.card_price(name) {
+                    return effective;
+                }
+                return Match::new(canonical, Some(0), 0.0, "card");
+            }
+        }
+        if !self.prices_map.contains_key(&canonical) {
+            self.prices_order.push(canonical.clone());
+        }
+        self.prices_map.insert(canonical.clone(), price);
+        let norm = normalize(&canonical);
+        if !norm.is_empty() && !self.index.contains_key(&norm) {
+            self.index.insert(norm.clone(), canonical.clone());
+            self.norm_keys.push((norm.clone(), canonical.clone(), trigrams(&norm)));
+        }
+        self.cache.clear();
+        self.save_prices();
+        if card.is_some() {
+            if let Some(effective) = self.card_price(name) {
+                return effective;
+            }
+        }
+        Match::new(canonical, Some(price), 1.0, "added")
+    }
+
+    pub fn delete(&mut self, name: &str) -> bool {
+        let card = self.cards.as_ref().and_then(|c| c.lookup(name));
+        let canonical = match &card {
+            Some((canonical, _)) => canonical.clone(),
+            None => self.index.get(&normalize(name)).cloned().unwrap_or_else(|| name.to_string()),
+        };
+        if !self.prices_map.contains_key(&canonical) {
+            return false;
+        }
+        self.prices_map.remove(&canonical);
+        self.prices_order.retain(|n| n != &canonical);
+        self.rebuild_index();
+        self.save_prices();
+        true
+    }
+
+    pub fn add_alias(&mut self, wrong_name: &str, canonical: &str) {
+        let key = normalize(wrong_name);
+        let norm_canonical = normalize(canonical);
+        let target = self.index.get(&norm_canonical).cloned().unwrap_or_else(|| canonical.to_string());
+        if key.is_empty() || !self.prices_map.contains_key(&target) {
+            return;
+        }
+        self.aliases.insert(key.clone(), target.clone());
+        self.cache.remove(&key);
+        if let Some(db) = &self.db {
+            if let Err(err) = db.lock().unwrap().set_alias(&key, &target) {
+                super::log_warn("data.prices", &format!("Не удалось сохранить синоним: {}", err));
+            }
+        } else {
+            let pairs: Vec<(String, Value)> = self.aliases.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+            write_json_ordered(&self.aliases_path, &pairs, true);
+        }
+        super::log_info("data.prices", &format!("Синоним: {} → {}", wrong_name, target));
+    }
+
+    pub fn remove_alias(&mut self, wrong_name: &str) {
+        let key = normalize(wrong_name);
+        if self.aliases.remove(&key).is_some() {
+            self.cache.remove(&key);
+            if let Some(db) = &self.db {
+                if let Err(err) = db.lock().unwrap().delete_alias(&key) {
+                    super::log_warn("data.prices", &format!("Не удалось удалить синоним: {}", err));
+                }
+            } else {
+                let pairs: Vec<(String, Value)> = self.aliases.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+                write_json_ordered(&self.aliases_path, &pairs, true);
+            }
+        }
+    }
+
+    pub fn clear_aliases(&mut self) -> usize {
+        let n = self.aliases.len();
+        self.aliases.clear();
+        self.cache.clear();
+        if let Some(db) = &self.db {
+            if let Err(err) = db.lock().unwrap().clear_aliases() {
+                super::log_warn("data.prices", &format!("Не удалось очистить синонимы: {}", err));
+            }
+        } else {
+            write_json_ordered(&self.aliases_path, &[], true);
+        }
+        n
+    }
+
+    pub fn save_prices(&mut self) {
+        if let Some(db) = &self.db {
+            let pairs = self.prices();
+            if let Err(err) = db.lock().unwrap().replace_prices(&pairs) {
+                super::log_warn("data.prices", &format!("Не удалось сохранить цены в БД: {}", err));
+            }
+            return;
+        }
+        let mut pairs = self.prices();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        let ordered: Vec<(String, Value)> = pairs.into_iter().map(|(k, v)| (k, json!(v))).collect();
+        write_json_ordered(&self.prices_path, &ordered, true);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MonsterBook (data/monsters.py)
+// ---------------------------------------------------------------------------
+
+/// «Шумный хвост» для имён монстров: в отличие от `is_noise_suffix` для цен,
+/// покрытие считается от полной длины короткого имени (как в Python
+/// `_is_noise_suffix`), а не только от числа букв.
+fn is_noise_suffix_monster(matcher: &mut SequenceMatcher, first: &str, second: &str) -> bool {
+    let len1 = first.chars().count();
+    let len2 = second.chars().count();
+    let delta = len1.abs_diff(len2);
+    if delta > NOISE_MAX_CHARS {
+        return false;
+    }
+    let (shorter, longer) = if len1 <= len2 { (first, second) } else { (second, first) };
+    if !longer.starts_with(shorter) {
+        return false;
+    }
+    let tail = &longer[shorter.len()..];
+    let word_re = regex::Regex::new(r"[^\W\d_]").unwrap();
+    for word in tail.split_whitespace() {
+        if word_re.find_iter(word).count() > NOISE_MAX_WORD {
+            return false;
+        }
+    }
+    let matched: usize = matcher.matching_blocks().iter().map(|b| b.2).sum();
+    matched as f64 >= shorter.chars().count() as f64 * NOISE_MIN_COVERAGE
+}
+
+/// Справочник имён монстров (только имена, без `xp`/`level`) с точным и
+/// нечётким поиском; кэш хранит и положительные, и отрицательные результаты.
+pub struct MonsterBook {
+    pub path: PathBuf,
+    pub threshold: f64,
+    names: Vec<String>,
+    index: HashMap<String, String>,
+    norm_keys: Vec<(String, String, HashSet<String>)>,
+    cache: HashMap<String, Option<String>>,
+}
+
+impl MonsterBook {
+    /// Загружает справочник из SQLite; при отсутствии/повреждении БД книга
+    /// остаётся пустой (имена из лога идут как есть), в лог пишется warning.
+    pub fn load(path: PathBuf, threshold: f64) -> Self {
+        let mut book = Self::empty(path, threshold);
+        match Self::read_names(&book.path) {
+            Ok(names) => book.build(names),
+            Err(err) => {
+                super::log_warn(
+                    "data.monsters",
+                    &format!("Не удалось прочитать справочник монстров {}: {}", book.path.display(), err),
+                );
+            }
+        }
+        super::log_info("data.monsters", &format!("Монстров в справочнике: {}", book.names.len()));
+        book
+    }
+
+    /// Книга из готового списка имён (unit-тесты и parity-фикстуры).
+    pub fn from_names(names: &[String], threshold: f64) -> Self {
+        let mut book = Self::empty(PathBuf::new(), threshold);
+        book.build(names.to_vec());
+        book
+    }
+
+    fn empty(path: PathBuf, threshold: f64) -> Self {
+        Self {
+            path,
+            threshold,
+            names: Vec::new(),
+            index: HashMap::new(),
+            norm_keys: Vec::new(),
+            cache: HashMap::new(),
+        }
+    }
+
+    fn read_names(path: &Path) -> Result<Vec<String>, String> {
+        if !path.is_file() {
+            return Err("файл не найден".to_string());
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare("SELECT name FROM monsters").map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .map_err(|e| e.to_string())?;
+        let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for row in rows {
+            if let Some(name) = row.map_err(|e| e.to_string())? {
+                let name = name.trim().to_string();
+                if !name.is_empty() {
+                    set.insert(name);
+                }
+            }
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    fn build(&mut self, names: Vec<String>) {
+        let set: std::collections::BTreeSet<String> = names
+            .into_iter()
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+        self.names = set.into_iter().collect();
+        self.index.clear();
+        self.norm_keys.clear();
+        for name in &self.names {
+            let key = normalize(name);
+            if !key.is_empty() && !self.index.contains_key(&key) {
+                self.index.insert(key.clone(), name.clone());
+                self.norm_keys.push((key.clone(), name.clone(), trigrams(&key)));
+            }
+        }
+        self.cache.clear();
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    pub fn set_threshold(&mut self, threshold: f64) {
+        if threshold != self.threshold {
+            self.threshold = threshold;
+            self.cache.clear();
+        }
+    }
+
+    /// Каноническое имя из справочника или сырое имя, если совпадения нет.
+    pub fn resolve(&mut self, raw_name: &str) -> String {
+        let key = normalize(raw_name);
+        if key.is_empty() || self.norm_keys.is_empty() {
+            return raw_name.to_string();
+        }
+        if let Some(canonical) = self.index.get(&key) {
+            return canonical.clone();
+        }
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone().unwrap_or_else(|| raw_name.to_string());
+        }
+        let found = self.fuzzy(&key);
+        self.cache.insert(key, found.clone());
+        found.unwrap_or_else(|| raw_name.to_string())
+    }
+
+    fn fuzzy(&self, key: &str) -> Option<String> {
+        if key.chars().count() < MIN_FUZZY_LEN {
+            return None;
+        }
+        let mut best_name: Option<String> = None;
+        let mut best_score = 0.0f64;
+        let mut matcher = SequenceMatcher::new("", key);
+        let qtri = trigrams(key);
+        for (cand_key, candidate, cand_tri) in &self.norm_keys {
+            let common = qtri.intersection(cand_tri).count();
+            if (common as f64) < TRIGRAM_MIN_CONTAINMENT * cand_tri.len() as f64 {
+                continue;
+            }
+            matcher.set_seq1(cand_key);
+            if matcher.real_quick_ratio() < LENGTH_FLOOR {
+                continue;
+            }
+            let ratio = matcher.ratio();
+            let score = if ratio >= self.threshold {
+                ratio
+            } else if is_noise_suffix_monster(&mut matcher, cand_key, key) {
+                self.threshold
+            } else {
+                continue;
+            };
+            // Строгое сравнение: при равенстве остаётся первый по алфавиту.
+            if score > best_score {
+                best_score = score;
+                best_name = Some(candidate.clone());
+            }
+        }
+        best_name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("loottrack_store_test_{}_{}_{}.db", name, std::process::id(), nanos))
+    }
+
+    #[test]
+    fn incompatible_schema_is_rejected_without_changes() {
+        let path = temp_db("incompat");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE sessions (id INTEGER PRIMARY KEY, file TEXT);").unwrap();
+        }
+        let res = Database::open(&path);
+        assert!(res.is_err(), "несовместимая схема должна отклоняться");
+        let conn = Connection::open(&path).unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(tables, vec!["sessions".to_string()], "файл БД не должен меняться");
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(sessions)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(cols, vec!["id".to_string(), "file".to_string()]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wrong_schema_version_is_rejected() {
+        let path = temp_db("version");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute("INSERT INTO meta(key, value) VALUES('schema_version', '99')", []).unwrap();
+        }
+        assert!(Database::open(&path).is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fresh_and_reopened_db_ok() {
+        let path = temp_db("ok");
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.load_prices().len(), 0);
+        drop(db);
+        let db2 = Database::open(&path).unwrap();
+        assert_eq!(db2.load_prices().len(), 0);
+        drop(db2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn payload_is_empty_detects_empty_and_filled_sessions() {
+        let empty = json!({
+            "gold_picked": 0,
+            "items_value": 0,
+            "total": 0,
+            "per_hour": 0,
+            "items_count": 0,
+            "unique_items": 0,
+            "unknown_items": 0,
+            "unknown_count": 0,
+            "elapsed_seconds": 120,
+            "items": {},
+            "unknown": {},
+            "categories": {},
+            "location": "Неизвестно",
+            "location_stats": [],
+            "exp": 0,
+            "exp_per_hour": 0,
+            "kills": {},
+            "event_log": [],
+            "saved_at": "2026-12-22T10:00:00"
+        });
+        assert!(payload_is_empty(&empty));
+        assert!(payload_is_empty(&json!({})));
+        assert!(payload_is_empty(&json!(null)));
+        // Нулевые количества в словарях и событиях не делают сессию непустой.
+        let mut zeros = empty.clone();
+        zeros["items"] = json!({"Морион": 0});
+        zeros["unknown"] = json!({"Шкура": 0});
+        zeros["kills"] = json!({"Кабан": 0});
+        zeros["event_log"] = json!([{"type": "item", "quantity": 0, "total": 0}, {"type": "gold", "amount": 0}]);
+        assert!(payload_is_empty(&zeros));
+
+        for (key, value) in [
+            ("gold_picked", json!(1)),
+            ("items_value", json!(5)),
+            ("total", json!(5)),
+            ("exp", json!(10)),
+            ("items", json!({"Морион": 1})),
+            ("unknown", json!({"Шкура": 2})),
+            ("kills", json!({"Кабан": 1})),
+            (
+                "event_log",
+                json!([{"type": "item_unknown", "name": "Шкура", "quantity": 1, "total": 0}]),
+            ),
+            ("event_log", json!([{"type": "gold", "amount": 100}])),
+        ] {
+            let mut filled = empty.clone();
+            filled[key] = value;
+            assert!(!payload_is_empty(&filled), "непустая сессия по ключу {key}");
+        }
+    }
+
+    #[test]
+    fn empty_sessions_are_not_saved_and_hidden_in_history() {
+        let path = temp_db("empty_sessions");
+        let mut db = Database::open(&path).unwrap();
+        let empty = json!({
+            "gold_picked": 0, "items_value": 0, "total": 0, "per_hour": 0,
+            "items_count": 0, "unknown_items": 0, "unknown_count": 0,
+            "elapsed_seconds": 300, "items": {}, "unknown": {}, "kills": {},
+            "exp": 0, "event_log": [], "location": "Неизвестно"
+        });
+        db.save_session("session_empty.json", &empty).unwrap();
+        let count: i64 = db.conn.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "пустая сессия не должна попадать в БД");
+
+        // Старая пустая строка в БД (до фильтрации) не показывается в истории и аналитике.
+        db.conn
+            .execute(
+                "INSERT INTO sessions(file, date, duration, gold, items_value, total, per_hour, items_count, \
+                 unknown_items, location, saved_at, payload) \
+                 VALUES('session_legacy_empty.json', '2026-01-01 00:00', 100, 0, 0, 0, 0, 0, 0, 'Неизвестно', '', ?1)",
+                params![serde_json::to_string(&empty).unwrap()],
+            )
+            .unwrap();
+
+        for (file, date, gold) in [
+            ("session_20261201_100000.json", "2026-12-01 10:00", 100),
+            ("session_20261202_100000.json", "2026-12-02 10:00", 200),
+        ] {
+            let payload = json!({
+                "gold_picked": gold, "items_value": 0, "total": gold, "per_hour": gold * 10,
+                "items_count": 0, "unknown_items": 0, "unknown_count": 0,
+                "elapsed_seconds": 60, "items": {}, "unknown": {}, "kills": {},
+                "exp": 0, "event_log": [], "saved_at": date.replace(' ', "T"), "location": "Пещеры"
+            });
+            db.save_session(file, &payload).unwrap();
+        }
+        let all: i64 = db.conn.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0)).unwrap();
+        assert_eq!(all, 3, "две непустые и одна старая пустая строка");
+        let hist = db.history(10);
+        assert_eq!(hist.len(), 2, "история без пустых: {hist:?}");
+        assert_eq!(hist[0]["file"], "session_20261202_100000.json");
+        assert_eq!(db.history(1).len(), 1, "limit набирается после фильтра");
+        let best = db.best().expect("есть лучшая непустая сессия");
+        assert_eq!(best["file"], "session_20261202_100000.json");
+        let rows = db.analytics_rows(10);
+        assert_eq!(rows.len(), 2, "аналитика без пустых");
+        assert!(rows.iter().all(|(entry, _)| entry["file"] != "session_legacy_empty.json"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_nonzero_columns_survive_placeholder_payload_and_empty_resave_keeps_row() {
+        let path = temp_db("legacy_keep");
+        let mut db = Database::open(&path).unwrap();
+        let placeholder = json!({
+            "gold_picked": 0, "items_value": 0, "total": 0, "items": {}, "unknown": {},
+            "event_log": [], "saved_at": "", "location": "Пещеры"
+        });
+        // Старая запись: сводные колонки ненулевые, payload — заглушка с нулями.
+        db.conn
+            .execute(
+                "INSERT INTO sessions(file, date, duration, gold, items_value, total, per_hour, items_count, \
+                 unknown_items, location, saved_at, payload) \
+                 VALUES('session_legacy_keep.json', '2026-01-01 10:00', 60, 500, 0, 500, 30000, 0, 0, 'Пещеры', '', ?1)",
+                params![serde_json::to_string(&placeholder).unwrap()],
+            )
+            .unwrap();
+        let hist = db.history(10);
+        assert_eq!(hist.len(), 1, "ненулевые колонки не скрываются заглушкой: {hist:?}");
+        assert_eq!(hist[0]["gold_picked"], 500);
+        assert!(db.analytics_rows(10).iter().any(|(e, _)| e["file"] == "session_legacy_keep.json"));
+
+        // Повторное сохранение пустого снимка в тот же file не затирает непустую строку.
+        db.save_session("session_legacy_keep.json", &placeholder).unwrap();
+        let hist = db.history(10);
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["gold_picked"], 500, "пустой снимок не перезаписал сессию");
+        let _ = fs::remove_file(&path);
+    }
+
+    const V1_TEST_SCHEMA: &str = "
+CREATE TABLE prices (name TEXT PRIMARY KEY, price INTEGER NOT NULL);
+CREATE TABLE aliases (raw TEXT PRIMARY KEY, target TEXT NOT NULL);
+CREATE TABLE sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file TEXT UNIQUE NOT NULL,
+    date TEXT,
+    duration INTEGER NOT NULL DEFAULT 0,
+    gold INTEGER NOT NULL DEFAULT 0,
+    items_value INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    per_hour INTEGER NOT NULL DEFAULT 0,
+    items_count INTEGER NOT NULL DEFAULT 0,
+    unknown_items INTEGER NOT NULL DEFAULT 0,
+    location TEXT,
+    saved_at TEXT,
+    payload TEXT
+);
+CREATE INDEX idx_sessions_date ON sessions(date);
+CREATE TABLE session_items (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    qty INTEGER NOT NULL DEFAULT 0,
+    value INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, name)
+);
+CREATE INDEX idx_items_session ON session_items(session_id);
+CREATE TABLE session_locations (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    location TEXT NOT NULL,
+    seconds INTEGER NOT NULL DEFAULT 0,
+    gold INTEGER NOT NULL DEFAULT 0,
+    items_value INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, location)
+);
+CREATE INDEX idx_locations_session ON session_locations(session_id);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key, value) VALUES('schema_version', '1');
+";
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "loottrack_store_test_{}_{}_{}",
+            name,
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn insert_v1_session(conn: &Connection, file: &str, date: &str, payload: &Value) {
+        conn.execute(
+            "INSERT INTO sessions(file, date, duration, gold, items_value, total, per_hour, items_count, \
+             unknown_items, location, saved_at, payload) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                file,
+                date,
+                as_int(payload.get("elapsed_seconds")),
+                as_int(payload.get("gold_picked")),
+                as_int(payload.get("items_value")),
+                as_int(payload.get("total")),
+                as_int(payload.get("per_hour")),
+                as_int(payload.get("items_count")),
+                as_int(payload.get("unknown_items")),
+                payload.get("location").and_then(Value::as_str).unwrap_or("Неизвестно"),
+                payload.get("saved_at").and_then(Value::as_str).unwrap_or(date),
+                serde_json::to_string(payload).unwrap(),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn backup_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().map(|n| n.to_string_lossy().contains(".v1-backup-")).unwrap_or(false))
+            .collect()
+    }
+
+    #[test]
+    fn v1_migration_creates_backup_and_normalized_facts() {
+        let dir = temp_dir("migr_v1");
+        let db_path = dir.join("loottrack.db");
+        let payload_a = json!({
+            "saved_at": "2026-12-01T10:00:00",
+            "elapsed_seconds": 300, "gold_picked": 100, "items_value": 250, "total": 350,
+            "per_hour": 4200, "items_count": 3, "unique_items": 2, "unknown_items": 1,
+            "unknown_count": 1, "location": "Пещеры",
+            "items": {"Морион": 2, "Клык орка": 1},
+            "unknown": {"Шкура": 1},
+            "location_stats": [
+                {"location": "Пещеры", "seconds": 240, "gold": 100, "items_value": 200, "total": 300, "per_hour": 4500},
+                {"location": "Шахты", "seconds": 60, "gold": 0, "items_value": 50, "total": 50, "per_hour": 3000}
+            ],
+            "exp": 70, "exp_per_hour": 840, "kills": {"Кабан": 1},
+            "event_log": [
+                {"type": "item", "name": "Морион", "quantity": 1, "price": 100, "total": 100, "time": "10:00:01", "location": "Пещеры"},
+                {"type": "item", "name": "Морион", "quantity": 1, "price": 100, "total": 100, "time": "10:01:00", "location": "Шахты"},
+                {"type": "item", "name": "Клык орка", "quantity": 1, "price": 50, "total": 50, "time": "10:02:00", "location": "Шахты"},
+                {"type": "item_unknown", "name": "Шкура", "quantity": 1, "price": null, "total": 0, "time": "10:03:00", "location": "Шахты"},
+                {"type": "gold", "amount": 100, "time": "10:04:00", "location": "Пещеры"}
+            ]
+        });
+        let payload_b = json!({
+            "saved_at": "2026-12-02T10:00:00",
+            "elapsed_seconds": 60, "gold_picked": 500, "items_value": 0, "total": 500,
+            "per_hour": 30000, "items_count": 3, "unique_items": 1, "unknown_items": 0,
+            "unknown_count": 0, "location": "Шахты",
+            "items": {"Морион": 3}, "unknown": {}, "exp": 0, "kills": {}, "event_log": []
+        });
+        let payload_c = json!({
+            "saved_at": "2026-12-03T10:00:00",
+            "elapsed_seconds": 10, "gold_picked": 0, "items_value": 0, "total": 0,
+            "per_hour": 0, "items_count": 0, "unknown_items": 0, "unknown_count": 0,
+            "location": "Неизвестно", "items": {}, "unknown": {}, "exp": 0, "kills": {}, "event_log": []
+        });
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(V1_TEST_SCHEMA).unwrap();
+            conn.execute("INSERT INTO prices(name, price) VALUES('Морион', 100)", []).unwrap();
+            insert_v1_session(&conn, "session_a.json", "2026-12-01 10:00", &payload_a);
+            insert_v1_session(&conn, "session_b.json", "2026-12-02 10:00", &payload_b);
+            insert_v1_session(&conn, "session_c.json", "2026-12-03 10:00", &payload_c);
+        }
+
+        let mut db = Database::open(&db_path).expect("миграция v1→v2");
+        let backups = backup_files(&dir);
+        assert_eq!(backups.len(), 1, "автобэкап: {backups:?}");
+        {
+            let bconn = Connection::open(&backups[0]).unwrap();
+            let ver: String = bconn
+                .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, "1", "бэкап — исходная v1");
+            let count: i64 = bconn.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 3);
+        }
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("2"));
+        assert!(db.meta_get("v1_backup").is_some());
+        let count = |sql: &str| -> i64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM session_items"), 4);
+        assert_eq!(count("SELECT count(*) FROM session_unknowns"), 1);
+        assert_eq!(count("SELECT count(*) FROM session_kills"), 1);
+        assert_eq!(count("SELECT count(*) FROM session_locations"), 4);
+        assert_eq!(db.history(10).len(), 2, "пустая сессия C отфильтрована");
+        let hist = db.unknown_history(None);
+        assert_eq!(
+            hist,
+            vec![UnknownHistoryRow {
+                name: "Шкура".to_string(),
+                qty: 1,
+                last_date: "2026-12-01 10:00".to_string(),
+                sessions: 1
+            }]
+        );
+
+        let sessions = db.analytics_sessions();
+        assert_eq!(sessions.len(), 2);
+        let a = sessions.iter().find(|s| s.file == "session_a.json").expect("A");
+        assert_eq!(a.exp, 70);
+        assert_eq!(a.exp_per_hour, 840);
+        assert_eq!(a.kills_total, 1);
+        assert_eq!(a.unknown_count, 1);
+        assert_eq!(a.items.len(), 3);
+        assert_eq!(a.items[0].name, "Морион");
+        assert_eq!(a.items[0].price, Some(100));
+        assert_eq!(a.items[0].value, 100);
+        assert_eq!(a.items[0].location, "Пещеры");
+        assert_eq!(a.items[0].time, "10:00:01");
+        let m_total: i64 = a.items.iter().map(|i| i.value).sum();
+        assert_eq!(m_total, 250);
+        assert_eq!(a.kills, vec![KillFact { monster: "Кабан".to_string(), qty: 1, location: "Пещеры".to_string() }]);
+        let pesh = a.locations.iter().find(|l| l.location == "Пещеры").unwrap();
+        assert_eq!((pesh.exp, pesh.kills_total), (70, 1));
+        let shah = a.locations.iter().find(|l| l.location == "Шахты").unwrap();
+        assert_eq!((shah.exp, shah.kills_total, shah.seconds, shah.total), (0, 0, 60, 50));
+
+        let b = sessions.iter().find(|s| s.file == "session_b.json").expect("B");
+        assert_eq!(b.items.len(), 1);
+        assert_eq!(b.items[0].price, None, "старая сессия без журнала: цена неизвестна");
+        assert_eq!(b.items[0].value, 0);
+        assert_eq!(b.items[0].location, "Шахты");
+        assert_eq!(b.locations[0].location, "Шахты");
+
+        // Цены сохранённых фактов не пересчитываются при изменении прайса.
+        db.set_price("Морион", 9999).unwrap();
+        let after = db.analytics_sessions();
+        let a2 = after.iter().find(|s| s.file == "session_a.json").unwrap();
+        assert_eq!(a2.items.iter().map(|i| i.value).sum::<i64>(), 250);
+        assert_eq!(a2.items[0].price, Some(100));
+        drop(db);
+
+        // Повторное открытие v2 не запускает миграцию заново.
+        let db2 = Database::open(&db_path).unwrap();
+        assert_eq!(backup_files(&dir).len(), 1);
+        assert_eq!(db2.analytics_sessions().len(), 2);
+        drop(db2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1_incompatible_or_corrupt_db_is_rejected_without_changes() {
+        let dir = temp_dir("migr_bad");
+        let db_path = dir.join("loottrack.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(V1_TEST_SCHEMA).unwrap();
+            conn.execute_batch("ALTER TABLE sessions DROP COLUMN payload;").unwrap();
+        }
+        let before = fs::read(&db_path).unwrap();
+        assert!(Database::open(&db_path).is_err(), "v1 без колонки payload отклоняется");
+        assert_eq!(fs::read(&db_path).unwrap(), before, "файл не изменён");
+        assert!(backup_files(&dir).is_empty(), "бэкап не создаётся при отказе");
+
+        let bad_path = dir.join("corrupt.db");
+        fs::write(&bad_path, b"not a sqlite database").unwrap();
+        let before_bad = fs::read(&bad_path).unwrap();
+        assert!(Database::open(&bad_path).is_err());
+        assert_eq!(fs::read(&bad_path).unwrap(), before_bad);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_prices_json_respects_newer_db_and_runs_once() {
+        let dir = temp_dir("prices_import");
+        let db_path = dir.join("loottrack.db");
+        let prices_path = dir.join("prices.json");
+        // 1) prices.json старее БД: отличающаяся цена не затирает БД, недостающая добавляется.
+        fs::write(&prices_path, json!({"Морион": 12000, "Клык орка": 100, "Новый": 50}).to_string()).unwrap();
+        {
+            let mut db = Database::open(&db_path).unwrap();
+            db.set_price("Морион", 9900).unwrap();
+            db.set_price("Клык орка", 100).unwrap();
+            let newer_db = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+            let (added, updated, skipped) = db.import_prices_json(&prices_path, Some(newer_db)).unwrap();
+            assert_eq!((added, updated, skipped), (1, 0, 1));
+            let map: HashMap<String, i64> = db.load_prices().into_iter().collect();
+            assert_eq!(map.get("Морион"), Some(&9900), "свежая цена БД не затёрта");
+            assert_eq!(map.get("Новый"), Some(&50));
+            assert_eq!(db.meta_get("prices_json_imported").as_deref(), Some("1"));
+            // Повторно (даже если файл изменился) импорт не запускается.
+            fs::write(&prices_path, json!({"Морион": 1, "Ещё": 2}).to_string()).unwrap();
+            let (a2, u2, s2) = db.import_prices_json(&prices_path, None).unwrap();
+            assert_eq!((a2, u2, s2), (0, 0, 0));
+            let map2: HashMap<String, i64> = db.load_prices().into_iter().collect();
+            assert_eq!(map2.get("Морион"), Some(&9900));
+        }
+        // 2) prices.json новее исходной БД: отличающаяся цена переносится как пользовательская.
+        let dir2 = temp_dir("prices_import_new");
+        let db_path2 = dir2.join("loottrack.db");
+        let prices_path2 = dir2.join("prices.json");
+        fs::write(&prices_path2, json!({"Морион": 12000}).to_string()).unwrap();
+        {
+            let mut db = Database::open(&db_path2).unwrap();
+            db.set_price("Морион", 9900).unwrap();
+            let old_db = Some(std::time::SystemTime::UNIX_EPOCH);
+            let (added, updated, skipped) = db.import_prices_json(&prices_path2, old_db).unwrap();
+            assert_eq!((added, updated, skipped), (0, 1, 0));
+            let map: HashMap<String, i64> = db.load_prices().into_iter().collect();
+            assert_eq!(map.get("Морион"), Some(&12000));
+        }
+        // 3) нет prices.json — метка не ставится, позже файл импортируется.
+        let dir3 = temp_dir("prices_import_missing");
+        let db_path3 = dir3.join("loottrack.db");
+        let prices_path3 = dir3.join("prices.json");
+        {
+            let mut db = Database::open(&db_path3).unwrap();
+            assert_eq!(db.import_prices_json(&prices_path3, None).unwrap(), (0, 0, 0));
+            assert!(db.meta_get("prices_json_imported").is_none());
+            fs::write(&prices_path3, json!({"Новый": 7}).to_string()).unwrap();
+            assert_eq!(db.import_prices_json(&prices_path3, None).unwrap(), (1, 0, 0));
+            assert_eq!(db.meta_get("prices_json_imported").as_deref(), Some("1"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dir3);
+
+        // 4) Битый prices.json: ошибка импорта, метка не ставится, БД не меняется.
+        let dir4 = temp_dir("prices_import_broken");
+        let db_path4 = dir4.join("loottrack.db");
+        let prices_path4 = dir4.join("prices.json");
+        fs::write(&prices_path4, "{broken").unwrap();
+        {
+            let mut db = Database::open(&db_path4).unwrap();
+            db.set_price("Морион", 9900).unwrap();
+            assert!(db.import_prices_json(&prices_path4, None).is_err());
+            assert!(db.meta_get("prices_json_imported").is_none());
+            let map: HashMap<String, i64> = db.load_prices().into_iter().collect();
+            assert_eq!(map.get("Морион"), Some(&9900));
+        }
+        // Битый prices.json не мешает первичной миграции JSON → SQLite и открытию БД.
+        let dir5 = temp_dir("prices_import_broken_fresh");
+        let db_path5 = dir5.join("loottrack.db");
+        let prices_path5 = dir5.join("prices.json");
+        let aliases_path5 = dir5.join("aliases.json");
+        let sessions_dir5 = dir5.join("sessions");
+        fs::create_dir_all(&sessions_dir5).unwrap();
+        fs::write(&prices_path5, "{broken").unwrap();
+        fs::write(&aliases_path5, "{broken").unwrap();
+        fs::write(sessions_dir5.join("history.json"), "[]").unwrap();
+        let shared = open_database(
+            &db_path5,
+            Some(&prices_path5),
+            Some(&aliases_path5),
+            Some(&sessions_dir5),
+            None,
+        )
+        .expect("битый prices.json не блокирует открытие БД");
+        let db = shared.lock().unwrap();
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("2"));
+        assert_eq!(db.meta_get("migrated_json").as_deref(), Some("1"));
+        assert!(db.load_prices().is_empty());
+        assert!(db.meta_get("prices_json_imported").is_none(), "битый файл не помечается импортированным");
+        drop(db);
+        let _ = fs::remove_dir_all(&dir4);
+        let _ = fs::remove_dir_all(&dir5);
+    }
+
+    #[test]
+    fn facts_from_payload_new_format_distributes_exp_and_kills_by_location() {
+        let payload = json!({
+            "location": "Пещеры",
+            "items_value": 300, "total": 400, "gold_picked": 100,
+            "items": {"Морион": 3}, "unknown": {"Шкура": 1},
+            "exp": 200, "kills": {"Кабан": 2, "Жук": 1},
+            "location_stats": [
+                {"location": "Пещеры", "seconds": 100, "gold": 100, "items_value": 200, "total": 300,
+                 "exp": 150, "kills": {"Кабан": 2}},
+                {"location": "Шахты", "seconds": 50, "gold": 0, "items_value": 100, "total": 100,
+                 "exp": 50, "kills": {"Жук": 1}}
+            ],
+            "event_log": [
+                {"type": "item", "name": "Морион", "quantity": 2, "price": 100, "total": 200, "location": "Пещеры", "time": "10:00:00"},
+                {"type": "item", "name": "Морион", "quantity": 1, "price": 100, "total": 100, "location": "Шахты", "time": "10:01:00"},
+                {"type": "item_unknown", "name": "Шкура", "quantity": 1, "location": "Шахты", "time": "10:02:00"}
+            ]
+        });
+        let facts = facts_from_payload(&payload);
+        assert_eq!(facts.items.len(), 2);
+        assert_eq!(facts.items[0].location, "Пещеры");
+        assert_eq!(facts.items[1].location, "Шахты");
+        assert_eq!(facts.unknowns, vec![UnknownFact { name: "Шкура".into(), qty: 1, location: "Шахты".into() }]);
+        assert_eq!(
+            facts.kills,
+            vec![
+                KillFact { monster: "Кабан".into(), qty: 2, location: "Пещеры".into() },
+                KillFact { monster: "Жук".into(), qty: 1, location: "Шахты".into() }
+            ]
+        );
+        let pesh = facts.locations.iter().find(|l| l.location == "Пещеры").unwrap();
+        assert_eq!((pesh.exp, pesh.kills_total), (150, 2));
+        let shah = facts.locations.iter().find(|l| l.location == "Шахты").unwrap();
+        assert_eq!((shah.exp, shah.kills_total), (50, 1));
+        // Старый формат без per-loc exp/kills: всё на основную локацию.
+        let old = json!({
+            "location": "Пещеры", "exp": 70, "kills": {"Кабан": 1},
+            "location_stats": [{"location": "Пещеры", "seconds": 10, "gold": 0, "items_value": 0, "total": 0},
+                               {"location": "Шахты", "seconds": 10, "gold": 0, "items_value": 0, "total": 0}],
+            "event_log": [{"type": "gold", "amount": 1, "location": "Шахты"}]
+        });
+        let old_facts = facts_from_payload(&old);
+        let pesh = old_facts.locations.iter().find(|l| l.location == "Пещеры").unwrap();
+        assert_eq!((pesh.exp, pesh.kills_total), (70, 1));
+        let shah = old_facts.locations.iter().find(|l| l.location == "Шахты").unwrap();
+        assert_eq!((shah.exp, shah.kills_total), (0, 0));
+        assert_eq!(old_facts.kills, vec![KillFact { monster: "Кабан".into(), qty: 1, location: "Пещеры".into() }]);
+    }
+
+    fn text_price_book(prices: Value) -> (PriceBook, PathBuf, PathBuf) {
+        let dir = temp_dir("price_book");
+        let prices_path = dir.join("prices.json");
+        let aliases_path = dir.join("aliases.json");
+        fs::write(&prices_path, prices.to_string()).unwrap();
+        fs::write(&aliases_path, "{}").unwrap();
+        let book = PriceBook::new(prices_path.clone(), aliases_path.clone(), 0.99, None, None, 50000);
+        (book, prices_path, aliases_path)
+    }
+
+    #[test]
+    fn levenshtein_fuzzy_recognizes_ocr_errors_and_respects_threshold() {
+        let (mut book, prices_path, aliases_path) = text_price_book(json!({
+            "Морион": 9900, "Ключ Каменный": 1500, "Осколок хрустальной реки": 900
+        }));
+        assert_eq!(book.max_distance, 2);
+        // 1 правка: замена, удаление, вставка.
+        let m = book.resolve("Мориан");
+        assert_eq!((m.canonical.as_str(), m.price, m.source.as_str()), ("Морион", Some(9900), "fuzzy"));
+        let m = book.resolve("Мрион");
+        assert_eq!((m.canonical.as_str(), m.price), ("Морион", Some(9900)));
+        let m = book.resolve("Моррион");
+        assert_eq!((m.canonical.as_str(), m.price), ("Морион", Some(9900)));
+        // 2 правки (пропущены буквы) — при выключенном SequenceMatcher-пороге 0.99.
+        let m = book.resolve("Ключ Кмнный");
+        assert_eq!((m.canonical.as_str(), m.price, m.source.as_str()), ("Ключ Каменный", Some(1500), "fuzzy"));
+        // 3+ правок — не распознаём.
+        let m = book.resolve("Ключ Кмнныйь");
+        assert_eq!(m.source, "none");
+        assert_eq!(m.price, None);
+
+        // Порог настраиваемый: 1 правка ловится, 2 — нет; 0 — выключено.
+        book.set_max_distance(1);
+        assert_eq!(book.resolve("Ключ Кмнный").source, "none");
+        assert_eq!(book.resolve("Ключ Каменый").canonical, "Ключ Каменный");
+        assert_eq!(book.resolve("Мориан").canonical, "Морион");
+        book.set_max_distance(0);
+        assert_eq!(book.resolve("Мориан").source, "none");
+        book.set_max_distance(2);
+        assert_eq!(book.resolve("Ключ Кмнный").canonical, "Ключ Каменный");
+        // Кэш: повторный запрос того же ключа даёт тот же результат.
+        assert_eq!(book.resolve("Ключ Кмнный").canonical, "Ключ Каменный");
+        let _ = fs::remove_dir_all(prices_path.parent().unwrap());
+        let _ = aliases_path;
+        // Короткие (<4) — как раньше, без Левенштейна; короткие кандидаты (3 буквы)
+        // тоже не матчим нечётко, даже если вход ≥ 4 символов.
+        let (mut short_book, sp, _ap) = text_price_book(json!({"Лен": 10, "Мёд": 5, "Морион": 9900}));
+        assert_eq!(short_book.resolve("Лн").source, "short");
+        assert_eq!(short_book.resolve("Лана").source, "none", "не матчим короткого кандидата «Лен»");
+        assert_eq!(short_book.resolve("Мода").source, "none", "не матчим короткого кандидата «Мёд»");
+        let _ = fs::remove_dir_all(sp.parent().unwrap());
+    }
+
+    #[test]
+    fn price_book_suggest_ranks_substring_exact_and_levenshtein() {
+        let (book, prices_path, _aliases) = text_price_book(json!({
+            "Морион": 9900,
+            "Клык орка": 202,
+            "Зеркальный осколок": 500,
+            "Зеркальный оскопок": 450,
+            "Осколок хрустальной реки": 900,
+            "Клык": 900,
+            "Северный мох": 101,
+            "Зеленый мох": 60
+        }));
+        let names = |v: Vec<(String, i64)>| v.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        // Точное совпадение первым, затем вхождения подстроки.
+        let got = names(book.suggest("Морион", 3));
+        assert_eq!(got[0], "Морион");
+        let got = names(book.suggest("Осколок", 5));
+        assert_eq!(got[0], "Зеркальный осколок", "вхождение «осколок» в начале имени");
+        assert!(got.contains(&"Зеркальный оскопок".to_string()) || got.len() <= 2);
+        // Опечатка в 1 букву: похожий предмет из БД выше остальных.
+        let got = names(book.suggest("Зеркальный осколок", 5));
+        assert_eq!(got[0], "Зеркальный осколок");
+        let got = names(book.suggest("Зеркальный оскопок", 2));
+        assert!(got.contains(&"Зеркальный оскопок".to_string()));
+        assert!(got.contains(&"Зеркальный осколок".to_string()));
+        // Подстрока из 2 символов не считается совпадением; пустой запрос — пусто.
+        assert!(book.suggest("", 5).is_empty());
+        assert!(book.suggest("   ", 5).is_empty());
+        let got = names(book.suggest("мох", 5));
+        assert_eq!(got.iter().filter(|n| n.contains("мох")).count(), 2);
+        // Обратное вхождение: запрос содержит короткое имя из базы («Клык волка» → «Клык»).
+        let got = names(book.suggest("Клык волка", 5));
+        assert!(got.contains(&"Клык".to_string()), "обратное вхождение подстроки: {got:?}");
+        assert!(got.contains(&"Клык орка".to_string()), "{got:?}");
+        // Далёкий запрос — пусто; limit соблюдается.
+        assert!(book.suggest("абракадабра", 5).is_empty());
+        assert_eq!(book.suggest("о", 5).len(), 0);
+        let _ = fs::remove_dir_all(prices_path.parent().unwrap());
+    }
+
+    #[test]
+    fn price_book_suggest_uses_effective_card_price() {
+        let dir = temp_dir("suggest_cards");
+        let prices_path = dir.join("prices.json");
+        let aliases_path = dir.join("aliases.json");
+        let cards_path = dir.join("cards.db");
+        fs::write(
+            &prices_path,
+            json!({"Карта: Лёд": 1000, "Карта: Огонь": 200000}).to_string(),
+        )
+        .unwrap();
+        fs::write(&aliases_path, "{}").unwrap();
+        {
+            let conn = Connection::open(&cards_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cards (name TEXT PRIMARY KEY, signs INTEGER NOT NULL DEFAULT 0);",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO cards(name, signs) VALUES('Карта: Лёд', 2)", []).unwrap();
+            conn.execute("INSERT INTO cards(name, signs) VALUES('Карта: Огонь', 2)", []).unwrap();
+        }
+        let cards = CardBook::load(&cards_path);
+        let book = PriceBook::new(prices_path, aliases_path, 0.82, None, Some(cards), 50_000);
+        assert_eq!(book.price_of("Карта: Лёд"), Some(100_000));
+        assert_eq!(
+            book.suggest("Карта: Лёд", 1),
+            vec![("Карта: Лёд".to_string(), 100_000)],
+            "явная цена ниже расчётной — подсказка показывает расчётную"
+        );
+        assert_eq!(
+            book.suggest("Карта: Огонь", 1),
+            vec![("Карта: Огонь".to_string(), 200_000)],
+            "явная цена выше расчётной — остаётся явная"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_real_root_database_copy() {
+        let root_db = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("loottrack.db");
+        if !root_db.is_file() {
+            eprintln!("пропуск: нет {}", root_db.display());
+            return;
+        }
+        {
+            let conn = Connection::open(&root_db).unwrap();
+            let version: Option<String> = conn
+                .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+                .optional()
+                .unwrap();
+            if version.as_deref() != Some("1") {
+                eprintln!("пропуск: {} уже не v1 ({:?})", root_db.display(), version);
+                return;
+            }
+        }
+        let dir = temp_dir("real_copy");
+        let copy_path = dir.join("loottrack.db");
+        fs::copy(&root_db, &copy_path).unwrap();
+        let (orig_sessions, orig_non_empty, orig_locations, orig_items_value, orig_events_items_value, orig_unknown_rows, orig_items);
+        {
+            let orig = Connection::open(&copy_path).unwrap();
+            orig_sessions = orig.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap();
+            orig_items = orig.query_row("SELECT count(*) FROM session_items", [], |r| r.get::<_, i64>(0)).unwrap();
+            orig_locations = orig.query_row("SELECT count(*) FROM session_locations", [], |r| r.get::<_, i64>(0)).unwrap();
+            orig_items_value = orig.query_row("SELECT COALESCE(SUM(items_value), 0) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap();
+            let mut ev_items_value = 0i64;
+            let mut unknown_rows = 0i64;
+            let mut non_empty = 0i64;
+            let mut stmt = orig.prepare("SELECT payload FROM sessions").unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0)).unwrap();
+            for raw in rows.flatten() {
+                let Some(payload) = raw.and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { continue };
+                if payload.is_object() && !payload_is_empty(&payload) {
+                    non_empty += 1;
+                }
+                let events = payload.get("event_log").and_then(Value::as_array).cloned().unwrap_or_default();
+                if !events.is_empty() {
+                    ev_items_value += as_int(payload.get("items_value"));
+                }
+                unknown_rows += payload.get("unknown").and_then(Value::as_object).map(|m| m.len() as i64).unwrap_or(0);
+            }
+            orig_events_items_value = ev_items_value;
+            orig_unknown_rows = unknown_rows;
+            orig_non_empty = non_empty;
+        }
+        let db = Database::open(&copy_path).expect("миграция реальной копии");
+        let backups = backup_files(&dir);
+        assert_eq!(backups.len(), 1, "автобэкап реальной копии");
+        let sessions = db.analytics_sessions();
+        assert!(sessions.len() < orig_sessions as usize, "пустые сессии отфильтрованы");
+        assert_eq!(sessions.len(), orig_non_empty as usize, "непустых сессий столько же, сколько по правилу фильтра");
+        let items_sum: i64 = sessions.iter().flat_map(|s| s.items.iter()).map(|i| i.value).sum();
+        assert_eq!(items_sum, orig_events_items_value, "суммы предметов сохранены (items_value)");
+        assert!(items_sum <= orig_items_value);
+        let new_items: i64 = db.conn.query_row("SELECT count(*) FROM session_items", [], |r| r.get(0)).unwrap();
+        assert!(new_items > 0);
+        let new_locations: i64 = db.conn.query_row("SELECT count(*) FROM session_locations", [], |r| r.get(0)).unwrap();
+        assert_eq!(new_locations, orig_locations, "строки локаций перенесены 1:1");
+        let new_unknowns: i64 = db.conn.query_row("SELECT count(*) FROM session_unknowns", [], |r| r.get(0)).unwrap();
+        assert_eq!(new_unknowns, orig_unknown_rows);
+        let total_events: i64 = sessions.iter().map(|s| s.items.len() as i64).sum();
+        assert!(total_events > 0);
+        let hist = db.unknown_history(None);
+        if new_unknowns > 0 {
+            assert!(!hist.is_empty());
+            assert!(hist.iter().all(|r| r.qty > 0 && !r.last_date.is_empty()));
+        }
+        eprintln!(
+            "ROOT COPY: old_sessions={orig_sessions} old_items={orig_items} old_locations={orig_locations} old_items_value={orig_items_value} -> nonempty={} items={new_items} unknowns={new_unknowns} locations={new_locations} items_sum={items_sum} events_items_value={orig_events_items_value} unknown_history_rows={} backup={}",
+            sessions.len(),
+            hist.len(),
+            backups[0].file_name().unwrap().to_string_lossy()
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_json_creates_v2_facts_and_prices() {
+        let dir = temp_dir("migrate_json_v2");
+        let db_path = dir.join("loottrack.db");
+        let prices_path = dir.join("prices.json");
+        let aliases_path = dir.join("aliases.json");
+        let sessions_dir = dir.join("sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        fs::write(&prices_path, json!({"Морион": 100, "Клык орка": 202}).to_string()).unwrap();
+        fs::write(&aliases_path, "{}").unwrap();
+        let payload = json!({
+            "saved_at": "2026-12-05T10:00:00", "elapsed_seconds": 120, "gold_picked": 50,
+            "items_value": 100, "total": 150, "per_hour": 4500, "items_count": 1,
+            "unique_items": 1, "unknown_items": 1, "unknown_count": 2, "location": "Пещеры",
+            "items": {"Морион": 1}, "unknown": {"Шкура": 2}, "exp": 30, "kills": {"Кабан": 1},
+            "location_stats": [{"location": "Пещеры", "seconds": 120, "gold": 50, "items_value": 100, "total": 150}],
+            "event_log": [
+                {"type": "item", "name": "Морион", "quantity": 1, "price": 100, "total": 100, "location": "Пещеры", "time": "10:00:01"},
+                {"type": "item_unknown", "name": "Шкура", "quantity": 2, "price": null, "total": 0, "location": "Пещеры", "time": "10:00:02"}
+            ]
+        });
+        fs::write(sessions_dir.join("session_20261205_100000.json"), payload.to_string()).unwrap();
+        let history = json!([{
+            "file": "session_20261205_100000.json", "date": "2026-12-05 10:00",
+            "duration_seconds": 120, "gold_picked": 50, "items_value": 100, "total": 150,
+            "per_hour": 4500, "items_count": 1, "unknown_items": 1, "location": "Пещеры",
+            "locations": ["Пещеры"]
+        }]);
+        fs::write(sessions_dir.join("history.json"), history.to_string()).unwrap();
+        let shared = open_database(&db_path, Some(&prices_path), Some(&aliases_path), Some(&sessions_dir), None)
+            .expect("open_database с миграцией JSON");
+        let db = shared.lock().unwrap();
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("2"));
+        assert_eq!(db.meta_get("migrated_json").as_deref(), Some("1"));
+        let map: HashMap<String, i64> = db.load_prices().into_iter().collect();
+        assert_eq!(map.get("Морион"), Some(&100));
+        let records = db.analytics_sessions();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].items.len(), 1);
+        assert_eq!(records[0].items[0].price, Some(100));
+        assert_eq!(records[0].items[0].value, 100);
+        assert_eq!(records[0].unknown_count, 2);
+        assert_eq!(records[0].exp, 30);
+        assert_eq!(records[0].kills_total, 1);
+        assert_eq!(db.unknown_history(None).len(), 1);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn migrate_desktop_db_copy_manual() {
+        let src = match std::env::var("LOOTTRACK_REAL_DB") {
+            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => {
+                eprintln!("LOOTTRACK_REAL_DB не задан — пропуск");
+                return;
+            }
+        };
+        assert!(src.is_file(), "нет файла {}", src.display());
+        let dir = temp_dir("desktop_copy");
+        let copy = dir.join("loottrack.db");
+        fs::copy(&src, &copy).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let extra = PathBuf::from(format!("{}{}", src.display(), suffix));
+            if extra.is_file() {
+                let _ = fs::copy(&extra, dir.join(format!("loottrack.db{}", suffix)));
+            }
+        }
+        let src_mtime = fs::metadata(&src).ok().and_then(|m| m.modified().ok());
+        let prices_src = src.parent().unwrap().join("prices.json");
+        let prices_copy = dir.join("prices.json");
+        if prices_src.is_file() {
+            fs::copy(&prices_src, &prices_copy).unwrap();
+        }
+        let (old_version, old_sessions, old_empty, old_items, old_locations, old_prices);
+        {
+            let conn = Connection::open(&copy).unwrap();
+            old_version = conn
+                .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get::<_, String>(0))
+                .unwrap_or_default();
+            old_sessions = conn.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap();
+            old_items = conn.query_row("SELECT count(*) FROM session_items", [], |r| r.get::<_, i64>(0)).unwrap();
+            old_locations = conn.query_row("SELECT count(*) FROM session_locations", [], |r| r.get::<_, i64>(0)).unwrap();
+            old_prices = conn.query_row("SELECT count(*) FROM prices", [], |r| r.get::<_, i64>(0)).unwrap();
+            let mut stmt = conn.prepare("SELECT payload FROM sessions").unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, Option<String>>(0)).unwrap();
+            let mut empty = 0i64;
+            for raw in rows.flatten() {
+                let payload = raw.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}));
+                if !payload.is_object() || payload_is_empty(&payload) {
+                    empty += 1;
+                }
+            }
+            old_empty = empty;
+        }
+        let mut db = Database::open(&copy).expect("миграция копии Desktop-БД");
+        let backups = backup_files(&dir);
+        assert_eq!(backups.len(), 1);
+        let backup = &backups[0];
+        let (b_ver, b_sessions): (String, i64) = {
+            let bconn = Connection::open(backup).unwrap();
+            (
+                bconn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap(),
+                bconn.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0)).unwrap(),
+            )
+        };
+        let price_import = if prices_copy.is_file() {
+            Some(db.import_prices_json(&prices_copy, src_mtime).unwrap())
+        } else {
+            None
+        };
+        let records = db.analytics_sessions();
+        let items: i64 = db.conn.query_row("SELECT count(*) FROM session_items", [], |r| r.get(0)).unwrap();
+        let unknowns: i64 = db.conn.query_row("SELECT count(*) FROM session_unknowns", [], |r| r.get(0)).unwrap();
+        let kills: i64 = db.conn.query_row("SELECT count(*) FROM session_kills", [], |r| r.get(0)).unwrap();
+        let locations: i64 = db.conn.query_row("SELECT count(*) FROM session_locations", [], |r| r.get(0)).unwrap();
+        let prices: i64 = db.conn.query_row("SELECT count(*) FROM prices", [], |r| r.get(0)).unwrap();
+        let items_sum: i64 = records.iter().flat_map(|s| s.items.iter()).map(|i| i.value).sum();
+        let hist = db.unknown_history(None);
+        println!(
+            "DESKTOP COPY: old_version={old_version} old_sessions={old_sessions} old_empty={old_empty} old_items={old_items} old_locations={old_locations} old_prices={old_prices}"
+        );
+        println!(
+            "MIGRATED: version={} backup={} backup_version={b_ver} backup_sessions={b_sessions} sessions_nonempty={} items={items} unknowns={unknowns} kills={kills} locations={locations} prices={prices} items_sum={items_sum} mode={}",
+            db.meta_get("schema_version").unwrap_or_default(),
+            backup.file_name().unwrap().to_string_lossy(),
+            records.len(),
+            db.meta_get("migrated_json").unwrap_or_default(),
+        );
+        println!("PRICES IMPORT: {:?}", price_import);
+        println!(
+            "UNKNOWN HISTORY: rows={} top={:?}",
+            hist.len(),
+            hist.iter().take(3).map(|r| (r.name.clone(), r.qty, r.last_date.clone(), r.sessions)).collect::<Vec<_>>()
+        );
+        assert_eq!(old_version, "1");
+        assert_eq!(b_ver, "1");
+        assert_eq!(b_sessions, old_sessions);
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("2"));
+        assert_eq!(records.len() as i64, old_sessions - old_empty);
+        assert_eq!(locations, old_locations, "локации перенесены 1:1");
+        assert_eq!(prices, old_prices, "количество цен не изменилось");
+        if let Some((added, updated, skipped)) = price_import {
+            assert_eq!((added, updated), (0, 0), "устаревший prices.json не меняет свежую БД");
+            println!("PRICES IMPORT: skipped_stale={skipped}");
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stored_zip_has_valid_signatures() {
+        let path = temp_db("zip").with_extension("zip");
+        let entries = vec![
+            ("a.txt".to_string(), b"hello".to_vec()),
+            ("dir/b.bin".to_string(), vec![1u8, 2, 3, 4]),
+        ];
+        write_zip_stored(&path, &entries).unwrap();
+        let data = fs::read(&path).unwrap();
+        assert_eq!(&data[..4], b"PK\x03\x04");
+        assert!(data.windows(4).any(|w| w == b"PK\x01\x02"));
+        assert!(data.windows(4).any(|w| w == b"PK\x05\x06"));
+        assert!(data.windows(5).any(|w| w == b"hello"));
+        let _ = fs::remove_file(&path);
+    }
+
+    fn monster_names() -> Vec<String> {
+        [
+            "Гог",
+            "Жук",
+            "Жук Носорог",
+            "Огр",
+            "Орк",
+            "Уж",
+            "Кабан",
+            "Кабан (спутник)",
+            "Луговая Жужа",
+            "Мерцающая Жужа",
+            "Зомби Воин",
+            "Зомби воин",
+            "Огненный Гролинг",
+            "Огненный гролинг",
+            "Чёрный Скарабей",
+            "Чёрный скарабей",
+            "Ядовитый Таракан (спутник)",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    fn make_monsters_db(path: &Path, names: &[String]) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE monsters (name TEXT PRIMARY KEY);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);",
+        )
+        .unwrap();
+        for name in names {
+            conn.execute("INSERT INTO monsters(name) VALUES (?1)", params![name]).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('monsters_total', ?1)",
+            params![names.len().to_string()],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn monster_book_resolves_exact_fuzzy_and_collisions() {
+        let path = temp_db("monsters").with_extension("sqlite");
+        let names = monster_names();
+        make_monsters_db(&path, &names);
+        let mut book = MonsterBook::load(path.clone(), 0.82);
+        assert_eq!(book.len(), names.len());
+        assert_eq!(book.resolve("Кабан"), "Кабан");
+        assert_eq!(book.resolve("кабан"), "Кабан");
+        assert_eq!(book.resolve("Луговая Жужа."), "Луговая Жужа");
+        assert_eq!(book.resolve("Луковая Жужа"), "Луговая Жужа");
+        assert_eq!(book.resolve("Жук Насорог"), "Жук Носорог");
+        assert_eq!(book.resolve("Жук-Носорог"), "Жук Носорог");
+        assert_eq!(book.resolve("Кабан ООО"), "Кабан");
+        assert_eq!(book.resolve("Кабан ааа"), "Кабан");
+        assert_eq!(book.resolve("Ядовитый Таракан спутник"), "Ядовитый Таракан (спутник)");
+        assert_eq!(book.resolve("Зомби воин"), "Зомби Воин");
+        assert_eq!(book.resolve("Огненный гролинг"), "Огненный Гролинг");
+        assert_eq!(book.resolve("Чёрный скарабей"), "Чёрный Скарабей");
+        assert_eq!(book.resolve("Черный Скарабей"), "Чёрный Скарабей");
+        assert_eq!(book.resolve("Уж"), "Уж");
+        assert_eq!(book.resolve("Ужь"), "Ужь");
+        assert_eq!(book.resolve("Жук"), "Жук");
+        assert_eq!(book.resolve("Жуи"), "Жуи");
+        assert_eq!(book.resolve("Неизвестный моб"), "Неизвестный моб");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn monster_book_threshold_change_clears_cache() {
+        let mut book = MonsterBook::from_names(&monster_names(), 0.95);
+        assert_eq!(book.resolve("Луковая Жужа"), "Луковая Жужа");
+        book.set_threshold(0.82);
+        assert_eq!(book.resolve("Луковая Жужа"), "Луговая Жужа");
+        book.set_threshold(0.95);
+        assert_eq!(book.resolve("Луковая Жужа"), "Луковая Жужа");
+        assert_eq!(book.resolve("кабан"), "Кабан", "точные совпадения не зависят от порога");
+    }
+
+    #[test]
+    fn monster_book_missing_or_broken_db_falls_back_to_raw() {
+        let missing = temp_db("missing_monsters");
+        let mut book = MonsterBook::load(missing.clone(), 0.82);
+        assert!(book.is_empty());
+        assert_eq!(book.resolve("Луковая Жужа"), "Луковая Жужа");
+        let broken = temp_db("broken_monsters");
+        fs::write(&broken, b"not a sqlite database").unwrap();
+        let mut book = MonsterBook::load(broken.clone(), 0.82);
+        assert!(book.is_empty());
+        assert_eq!(book.resolve("Кабан"), "Кабан");
+        let _ = fs::remove_file(&missing);
+        let _ = fs::remove_file(&broken);
+    }
+
+    #[test]
+    fn monster_book_loads_project_db_with_778_names() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("monsters.db");
+        let mut book = MonsterBook::load(path, 0.82);
+        assert_eq!(book.len(), 778);
+        assert_eq!(book.resolve("Луковая Жужа"), "Луговая Жужа");
+        assert_eq!(book.resolve("Зомби воин"), "Зомби Воин");
+        assert_eq!(book.resolve("Чёрный скарабей"), "Чёрный Скарабей");
+        assert_eq!(book.resolve("Жук Носорог"), "Жук Носорог");
+    }
+}

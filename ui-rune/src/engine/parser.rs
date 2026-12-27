@@ -1,0 +1,2231 @@
+//! Разбор чата, статистика сессии, локации и нечёткое сравнение строк
+//! (порт `loottrack/domain/parser.py`, `stats.py`, `data/locations.py`,
+//! `data/prices.py` — нормализация и difflib.SequenceMatcher).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use chrono::{Local, Timelike};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+
+use super::store::{PriceBook, TypeBook};
+
+// ---------------------------------------------------------------------------
+// Нормализация и триграммы (data/prices.py)
+// ---------------------------------------------------------------------------
+
+fn re_punct() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[^\w\s]").unwrap())
+}
+
+fn re_spaces() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s+").unwrap())
+}
+
+pub fn normalize(name: &str) -> String {
+    let text = name.replace('ё', "е").replace('Ё', "Е").to_lowercase();
+    let text = re_punct().replace_all(&text, " ");
+    re_spaces().replace_all(&text, " ").trim().to_string()
+}
+
+pub fn trigrams(s: &str) -> HashSet<String> {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= 3 {
+        let mut set = HashSet::new();
+        set.insert(s.to_string());
+        return set;
+    }
+    let mut set = HashSet::new();
+    for i in 0..=chars.len() - 3 {
+        let gram: String = chars[i..i + 3].iter().collect();
+        set.insert(gram);
+    }
+    set
+}
+
+// ---------------------------------------------------------------------------
+// difflib.SequenceMatcher (autojunk=False, isjunk=None)
+// ---------------------------------------------------------------------------
+
+fn calc_ratio(matches: usize, length: usize) -> f64 {
+    if length > 0 {
+        2.0 * matches as f64 / length as f64
+    } else {
+        1.0
+    }
+}
+
+pub struct SequenceMatcher {
+    a: Vec<char>,
+    b: Vec<char>,
+    b2j: HashMap<char, Vec<usize>>,
+    blocks: Option<Vec<(usize, usize, usize)>>,
+}
+
+impl SequenceMatcher {
+    pub fn new(a: &str, b: &str) -> Self {
+        let mut m = Self { a: Vec::new(), b: Vec::new(), b2j: HashMap::new(), blocks: None };
+        m.set_seq2(b);
+        m.set_seq1(a);
+        m
+    }
+
+    pub fn set_seq1(&mut self, a: &str) {
+        self.a = a.chars().collect();
+        self.blocks = None;
+    }
+
+    pub fn set_seq2(&mut self, b: &str) {
+        self.b = b.chars().collect();
+        self.b2j.clear();
+        for (i, ch) in self.b.iter().enumerate() {
+            self.b2j.entry(*ch).or_default().push(i);
+        }
+        self.blocks = None;
+    }
+
+    pub fn real_quick_ratio(&self) -> f64 {
+        let (la, lb) = (self.a.len(), self.b.len());
+        calc_ratio(la.min(lb), la + lb)
+    }
+
+    fn find_longest_match(
+        &self,
+        alo: usize,
+        ahi: usize,
+        blo: usize,
+        bhi: usize,
+    ) -> (usize, usize, usize) {
+        let mut besti = alo;
+        let mut bestj = blo;
+        let mut bestsize = 0usize;
+        let mut j2len: HashMap<usize, usize> = HashMap::new();
+        for i in alo..ahi {
+            let mut newj2len: HashMap<usize, usize> = HashMap::new();
+            if let Some(indices) = self.b2j.get(&self.a[i]) {
+                for &j in indices {
+                    if j < blo {
+                        continue;
+                    }
+                    if j >= bhi {
+                        break;
+                    }
+                    let prev = if j > 0 { j2len.get(&(j - 1)).copied().unwrap_or(0) } else { 0 };
+                    let k = prev + 1;
+                    newj2len.insert(j, k);
+                    if k > bestsize {
+                        besti = i + 1 - k;
+                        bestj = j + 1 - k;
+                        bestsize = k;
+                    }
+                }
+            }
+            j2len = newj2len;
+        }
+        // isjunk=None: расширение по не-джанк элементам (первый цикл в Python)
+        while besti > alo && bestj > blo && self.a[besti - 1] == self.b[bestj - 1] {
+            besti -= 1;
+            bestj -= 1;
+            bestsize += 1;
+        }
+        while besti + bestsize < ahi
+            && bestj + bestsize < bhi
+            && self.a[besti + bestsize] == self.b[bestj + bestsize]
+        {
+            bestsize += 1;
+        }
+        (besti, bestj, bestsize)
+    }
+
+    pub fn matching_blocks(&mut self) -> Vec<(usize, usize, usize)> {
+        if let Some(blocks) = &self.blocks {
+            return blocks.clone();
+        }
+        let (la, lb) = (self.a.len(), self.b.len());
+        let mut queue = vec![(0usize, la, 0usize, lb)];
+        let mut blocks: Vec<(usize, usize, usize)> = Vec::new();
+        while let Some((alo, ahi, blo, bhi)) = queue.pop() {
+            let (i, j, k) = self.find_longest_match(alo, ahi, blo, bhi);
+            if k > 0 {
+                blocks.push((i, j, k));
+                if alo < i && blo < j {
+                    queue.push((alo, i, blo, j));
+                }
+                if i + k < ahi && j + k < bhi {
+                    queue.push((i + k, ahi, j + k, bhi));
+                }
+            }
+        }
+        blocks.sort_unstable();
+        let mut non_adjacent: Vec<(usize, usize, usize)> = Vec::new();
+        let (mut i1, mut j1, mut k1) = (0usize, 0usize, 0usize);
+        for (i2, j2, k2) in blocks {
+            if i1 + k1 == i2 && j1 + k1 == j2 {
+                k1 += k2;
+            } else {
+                if k1 > 0 {
+                    non_adjacent.push((i1, j1, k1));
+                }
+                i1 = i2;
+                j1 = j2;
+                k1 = k2;
+            }
+        }
+        if k1 > 0 {
+            non_adjacent.push((i1, j1, k1));
+        }
+        non_adjacent.push((la, lb, 0));
+        self.blocks = Some(non_adjacent.clone());
+        non_adjacent
+    }
+
+    pub fn ratio(&mut self) -> f64 {
+        let blocks = self.matching_blocks();
+        let matches: usize = blocks.iter().map(|b| b.2).sum();
+        calc_ratio(matches, self.a.len() + self.b.len())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Модели событий и совпадений
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Match {
+    pub canonical: String,
+    pub price: Option<i64>,
+    pub ratio: f64,
+    pub source: String,
+}
+
+impl Match {
+    pub fn found(&self) -> bool {
+        self.price.is_some()
+    }
+
+    pub fn new(canonical: impl Into<String>, price: Option<i64>, ratio: f64, source: &str) -> Self {
+        Self { canonical: canonical.into(), price, ratio, source: source.to_string() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemEvent {
+    pub name: String,
+    pub raw_name: String,
+    pub quantity: i64,
+    pub unit_price: Option<i64>,
+    pub total: i64,
+    pub time: String,
+    pub location: String,
+    pub ratio: f64,
+}
+
+impl ItemEvent {
+    pub fn resolved(&self) -> bool {
+        self.unit_price.is_some()
+    }
+
+    pub fn to_dict(&self) -> Value {
+        json!({
+            "type": if self.resolved() { "item" } else { "item_unknown" },
+            "name": self.name,
+            "quantity": self.quantity,
+            "price": self.unit_price,
+            "total": self.total,
+            "time": self.time,
+            "location": self.location,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoldEvent {
+    pub amount: i64,
+    pub time: String,
+    pub location: String,
+}
+
+impl GoldEvent {
+    pub fn to_dict(&self) -> Value {
+        json!({
+            "type": "gold",
+            "amount": self.amount,
+            "time": self.time,
+            "location": self.location,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Item(ItemEvent),
+    Gold(GoldEvent),
+}
+
+impl Event {
+    pub fn to_dict(&self) -> Value {
+        match self {
+            Event::Item(e) => e.to_dict(),
+            Event::Gold(e) => e.to_dict(),
+        }
+    }
+
+    pub fn time(&self) -> &str {
+        match self {
+            Event::Item(e) => &e.time,
+            Event::Gold(e) => &e.time,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ChatParser (domain/parser.py)
+// ---------------------------------------------------------------------------
+
+const MIN_NAME_LEN: usize = 3;
+const MIN_LETTERS: usize = 3;
+const MAX_SEEN: usize = 2000;
+const HISTORY_GRACE: i64 = 5;
+/// Допуск на «часы чуть впереди» для распознанного времени строки чата.
+/// OCR-ошибка вида 13:16:40 → 13:46:40 не должна сдвигать границу свежести
+/// в будущее и блокировать последующие строки как «историю».
+const FUTURE_GRACE_SECS: i64 = 120;
+/// Строка считается «свежей» (калибрует смещение игровых часов) только если
+/// её время отличается от локальных часов не больше чем на этот допуск.
+/// Иначе (старый чат после `prime`, пауза, сдвинутые часы игры) смещение не
+/// фиксируем, чтобы не отбрасывать потом реальные свежие строки.
+const FRESH_OFFSET_BAND_SECS: i64 = 60;
+
+struct ReSet {
+    item: Regex,
+    gold: Regex,
+    item_no_time: Regex,
+    gold_no_time: Regex,
+    qty: Regex,
+    strip: Regex,
+    letters: Regex,
+    latin: Regex,
+}
+
+fn res() -> &'static ReSet {
+    static RE: OnceLock<ReSet> = OnceLock::new();
+    RE.get_or_init(|| ReSet {
+        item: Regex::new(r"(?i)(\d{1,2}:\d{2}:\d{2})\s*Получен\s*предмет[:\s]?\s*(.+)").unwrap(),
+        gold: Regex::new(r"(?i)(\d{1,2}:\d{2}:\d{2})\s*Поднято\s+([\d\s]{1,12}?)\s*з[а-яё]{4}[ао]").unwrap(),
+        item_no_time: Regex::new(r"(?i)Получен\s*предмет[:\s]?\s*(.+)").unwrap(),
+        gold_no_time: Regex::new(r"(?i)Поднято\s+([\d\s]{1,12}?)\s*з[а-яё]{4}[ао]").unwrap(),
+        qty: Regex::new(r"(?i)[\(\[]?\s*([0-9ЗзОоЧчХхXxбБ]{1,3})\s*(?:шт|[шw][тtr])\.?\s*[\)\]]?|[хxХX]\s*([0-9]{1,3})").unwrap(),
+        strip: Regex::new(r#"[*"`«»|\\/_\[\]{}()<>°#@!&^~?$]"#).unwrap(),
+        letters: Regex::new(r"[^\W\d_]").unwrap(),
+        latin: Regex::new(r"[A-Za-z]").unwrap(),
+    })
+}
+
+fn translit(ch: char) -> Option<char> {
+    Some(match ch {
+        'a' => 'а', 'e' => 'е', 'o' => 'о', 'p' => 'р', 'c' => 'с', 'x' => 'х', 'y' => 'у',
+        'k' => 'к', 'm' => 'м', 't' => 'т', 'b' => 'в', 'h' => 'н', 'n' => 'п',
+        'A' => 'А', 'E' => 'Е', 'O' => 'О', 'P' => 'Р', 'C' => 'С', 'X' => 'Х', 'Y' => 'У',
+        'K' => 'К', 'M' => 'М', 'T' => 'Т', 'B' => 'В', 'H' => 'Н',
+        _ => return None,
+    })
+}
+
+fn transliterate(name: &str) -> String {
+    name.chars().map(|c| translit(c).unwrap_or(c)).collect()
+}
+
+fn char_len(s: &str) -> usize {
+    s.chars().count()
+}
+
+fn count_letters(s: &str) -> usize {
+    res().letters.find_iter(s).count()
+}
+
+pub struct ChatParser {
+    seen_set: HashSet<String>,
+    seen_order: VecDeque<String>,
+    last_time: String,
+    newest: String,
+    /// Смещение игровых часов относительно локальных в момент принятия `newest`
+    /// (`newest - локальные часы`, сек); нужно, чтобы отличать OCR-скачок времени
+    /// от постоянно сдвинутых часов игры даже после длинной паузы.
+    newest_offset: Option<i64>,
+    accepted_at: HashMap<String, i64>,
+    pub dropped: usize,
+    pub duplicates: usize,
+    take_note: String,
+    prime_mode: bool,
+    /// Фиксированное «текущее время» для тестов (часы, минуты, секунды).
+    pub clock_override: Option<(u32, u32, u32)>,
+}
+
+impl Default for ChatParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChatParser {
+    pub fn new() -> Self {
+        Self {
+            seen_set: HashSet::new(),
+            seen_order: VecDeque::new(),
+            last_time: String::new(),
+            newest: String::new(),
+            newest_offset: None,
+            accepted_at: HashMap::new(),
+            dropped: 0,
+            duplicates: 0,
+            take_note: String::new(),
+            prime_mode: false,
+            clock_override: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.seen_set.clear();
+        self.seen_order.clear();
+        self.last_time.clear();
+        self.newest.clear();
+        self.newest_offset = None;
+        self.accepted_at.clear();
+        self.dropped = 0;
+        self.duplicates = 0;
+        self.take_note.clear();
+        self.prime_mode = false;
+    }
+
+    pub fn prime(&mut self, lines: &[String], book: &mut PriceBook) -> usize {
+        let mut frame: HashMap<String, i64> = HashMap::new();
+        let mut count = 0usize;
+        self.prime_mode = true;
+        if super::trace_enabled() {
+            super::trace_write("-- синхронизация чата: строки идут в зачёт не будут");
+        }
+        for line in lines {
+            if self.parse_line_inner(line, &mut frame, "", book).is_some() {
+                count += 1;
+            }
+        }
+        self.prime_mode = false;
+        super::log_info("domain.parser", &format!("Пропущено строк текущего чата: {}", count));
+        if super::trace_enabled() {
+            super::trace_write(&format!("-- синхронизация: помечено строк {}", count));
+        }
+        count
+    }
+
+    pub fn parse_frame(
+        &mut self,
+        lines: &[String],
+        location: &str,
+        book: &mut PriceBook,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        let mut frame: HashMap<String, i64> = HashMap::new();
+        for line in lines {
+            if let Some(event) = self.parse_line_inner(line, &mut frame, location, book) {
+                events.push(event);
+            }
+        }
+        if super::trace_enabled() {
+            super::trace_write(&format!(
+                "-- разбор кадра: строк {}, событий {} (всего отброшено {}, повторов {})",
+                lines.len(), events.len(), self.dropped, self.duplicates
+            ));
+        }
+        events
+    }
+
+    fn match_item(&mut self, line: &str) -> Option<(String, String, bool)> {
+        let (time_str, rest) = if let Some(caps) = res().item.captures(line) {
+            (caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default(),
+             caps.get(2).map(|m| m.as_str().to_string()).unwrap_or_default())
+        } else {
+            let caps = res().item_no_time.captures(line)?;
+            (String::new(), caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default())
+        };
+        let from_line = !time_str.is_empty() && valid_time(&time_str);
+        Some((self.keep_time(time_str), rest, from_line))
+    }
+
+    fn match_gold(&mut self, line: &str) -> Option<(String, i64)> {
+        let (time_str, raw_amount) = if let Some(caps) = res().gold.captures(line) {
+            (caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default(),
+             caps.get(2).map(|m| m.as_str().to_string()).unwrap_or_default())
+        } else {
+            let caps = res().gold_no_time.captures(line)?;
+            (String::new(), caps.get(1).map(|m| m.as_str().to_string()).unwrap_or_default())
+        };
+        Some((self.keep_time(time_str), parse_amount(&raw_amount)))
+    }
+
+    fn keep_time(&mut self, mut time_str: String) -> String {
+        if !time_str.is_empty() && !valid_time(&time_str) {
+            time_str.clear();
+        }
+        if !time_str.is_empty() {
+            self.last_time = time_str.clone();
+        } else if !self.last_time.is_empty() {
+            time_str = self.last_time.clone();
+        }
+        time_str
+    }
+
+    fn seconds(time: &str) -> Option<i64> {
+        let parts: Vec<&str> = time.split(':').collect();
+        if parts.len() != 3 || !parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+            return None;
+        }
+        let h: i64 = parts[0].parse().ok()?;
+        let m: i64 = parts[1].parse().ok()?;
+        let s: i64 = parts[2].parse().ok()?;
+        if h > 23 || m > 59 || s > 59 {
+            return None;
+        }
+        Some(h * 3600 + m * 60 + s)
+    }
+
+    fn too_old(&self, time_str: &str, newest: &str) -> bool {
+        let (Some(line), Some(last)) = (Self::seconds(time_str), Self::seconds(newest)) else {
+            return true;
+        };
+        let mut delta = last - line;
+        if delta < -12 * 3600 {
+            delta += 24 * 3600;
+        }
+        delta > HISTORY_GRACE
+    }
+
+    fn now_seconds(&self) -> i64 {
+        let (h, m, s) = match self.clock_override {
+            Some((h, m, s)) => (h, m, s),
+            None => {
+                let now = Local::now();
+                (now.hour(), now.minute(), now.second())
+            }
+        };
+        h as i64 * 3600 + m as i64 * 60 + s as i64
+    }
+
+    /// На сколько секунд распознанное время впереди реальных часов
+    /// (с учётом перехода через полночь); отрицательное — позади.
+    fn seconds_ahead_of_clock(&self, time_str: &str) -> Option<i64> {
+        let value = Self::seconds(time_str)?;
+        let mut delta = value - self.now_seconds();
+        if delta < -12 * 3600 {
+            delta += 24 * 3600;
+        }
+        Some(delta)
+    }
+
+    /// Смещение часов, если строка выглядит свежей относительно локальных
+    /// часов (|time - now| <= FRESH_OFFSET_BAND_SECS); иначе None.
+    fn fresh_offset(&self, time_str: &str) -> Option<i64> {
+        let ahead = self.seconds_ahead_of_clock(time_str)?;
+        if ahead.abs() <= FRESH_OFFSET_BAND_SECS {
+            Some(ahead)
+        } else {
+            None
+        }
+    }
+
+    fn near_now(&self, time_str: &str) -> bool {
+        let Some(value) = Self::seconds(time_str) else { return false };
+        let current = self.now_seconds();
+        let delta = (current - value).abs();
+        let delta = delta.min(24 * 3600 - delta);
+        delta <= 2 * 3600
+    }
+
+    fn future_noise(&self, time_str: &str, newest: &str) -> bool {
+        if newest.is_empty() || time_str.is_empty() {
+            return false;
+        }
+        // Сравниваем смещение кандидата с ожидаемым смещением игровых часов,
+        // зафиксированным при принятии `newest`. Так OCR-скачок вперёд
+        // (13:16:40 → 13:46:40) отличается от постоянно сдвинутых часов игры
+        // даже после длинной паузы и до/после полуночи.
+        if let (Some(cand), Some(base)) =
+            (self.seconds_ahead_of_clock(time_str), self.newest_offset)
+        {
+            // Кандидат и впереди реальных часов, и отклонился вперёд от
+            // ожидаемого смещения игровых часов — это OCR-ошибка времени.
+            if cand > FUTURE_GRACE_SECS && cand - base > FUTURE_GRACE_SECS {
+                return true;
+            }
+        }
+        let new_s = Self::seconds(time_str).unwrap_or(0);
+        let old_s = Self::seconds(newest).unwrap_or(0);
+        if new_s <= old_s {
+            return false;
+        }
+        self.near_now(newest) && !self.near_now(time_str)
+    }
+
+    fn clock_rescue(&self, time_str: &str, newest: &str) -> bool {
+        self.near_now(time_str) && !self.near_now(newest)
+    }
+
+    fn take(&mut self, time_str: &str, key: &str, frame: &mut HashMap<String, i64>) -> bool {
+        if time_str.is_empty() {
+            if !self.register(key) {
+                self.duplicates += 1;
+                self.take_note = "повтор по тексту строки".to_string();
+                return false;
+            }
+            self.take_note = "время не прочитано, сверено по тексту".to_string();
+            return true;
+        }
+        let newest = self.newest.clone();
+        if self.future_noise(time_str, &newest) {
+            self.take_note = format!("неправдоподобное время: {}", time_str);
+            return false;
+        }
+        if !newest.is_empty() && time_str < newest.as_str() && !self.is_wrap(time_str) {
+            if self.too_old(time_str, &newest) {
+                if !self.clock_rescue(time_str, &newest) {
+                    self.take_note = format!("история: {} < свежайшей {}", time_str, newest);
+                    return false;
+                }
+                self.newest.clear();
+                self.newest_offset = None;
+                self.accepted_at.clear();
+            }
+        }
+        if self.newest.is_empty() || time_str > self.newest.as_str() || self.is_wrap(time_str) {
+            self.newest = time_str.to_string();
+            self.newest_offset = self.fresh_offset(time_str);
+            self.accepted_at.clear();
+        }
+        let row = frame.get(time_str).copied().unwrap_or(0) + 1;
+        frame.insert(time_str.to_string(), row);
+        let already = self.accepted_at.get(time_str).copied().unwrap_or(0);
+        if row <= already {
+            self.duplicates += 1;
+            self.take_note = format!(
+                "повтор: строка {} секунды {} уже учтена (принято {})",
+                row, time_str, already
+            );
+            return false;
+        }
+        self.accepted_at.insert(time_str.to_string(), already + 1);
+        if !self.register(&format!("{}|{}", time_str, already + 1)) {
+            self.take_note = format!("повтор ключа {}|{}", time_str, already + 1);
+            return false;
+        }
+        self.take_note = format!("строка {} секунды {}", row, time_str);
+        true
+    }
+
+    fn is_wrap(&self, time_str: &str) -> bool {
+        let new_hour = time_str.split(':').next().and_then(|s| s.parse::<i64>().ok());
+        let old_hour = self.newest.split(':').next().and_then(|s| s.parse::<i64>().ok());
+        match (new_hour, old_hour) {
+            (Some(new_h), Some(old_h)) => old_h >= 22 && new_h <= 2,
+            _ => false,
+        }
+    }
+
+    fn parse_line_inner(
+        &mut self,
+        line: &str,
+        frame: &mut HashMap<String, i64>,
+        location: &str,
+        book: &mut PriceBook,
+    ) -> Option<Event> {
+        if let Some((time_str, rest, from_line)) = self.match_item(line) {
+            let (name, qty) = split_name(&rest);
+            if name.is_empty() {
+                self.dropped += 1;
+                self.trace_reject(line, "не осталось названия предмета");
+                return None;
+            }
+            if is_garbage(&name) {
+                self.dropped += 1;
+                self.trace_reject(line, &format!("имя слишком короткое: {:?}", name));
+                return None;
+            }
+            if let Some(reason) = self.reject_reason(&name, from_line, book) {
+                self.dropped += 1;
+                self.trace_reject(line, &reason);
+                return None;
+            }
+            let key = format!("{}|item|{}|{}", time_str, name.to_lowercase(), qty);
+            if !self.take(&time_str, &key, frame) {
+                let note = self.take_note.clone();
+                self.trace_reject(line, &note);
+                return None;
+            }
+            let event = self.make_item(&time_str, &name, qty, location, book);
+            let what = format!(
+                "item {:?} x{} время={}, {}",
+                event.name, qty,
+                if time_str.is_empty() { "нет" } else { time_str.as_str() },
+                self.take_note
+            );
+            self.trace_accept(line, &what);
+            return Some(Event::Item(event));
+        }
+        if let Some((time_str, amount)) = self.match_gold(line) {
+            if amount <= 0 {
+                self.trace_reject(line, "не разобралась сумма золота");
+                return None;
+            }
+            let key = format!("{}|gold|{}", time_str, amount);
+            if !self.take(&time_str, &key, frame) {
+                let note = self.take_note.clone();
+                self.trace_reject(line, &note);
+                return None;
+            }
+            let event = GoldEvent { amount, time: time_str.clone(), location: location.to_string() };
+            let what = format!(
+                "gold {} время={}, {}",
+                amount,
+                if time_str.is_empty() { "нет" } else { time_str.as_str() },
+                self.take_note
+            );
+            self.trace_accept(line, &what);
+            return Some(Event::Gold(event));
+        }
+        self.trace_reject(line, "не разобрано: нет ни «Получен предмет», ни «Поднято … золота»");
+        None
+    }
+
+    fn trace_reject(&self, line: &str, why: &str) {
+        if super::trace_enabled() {
+            let tag = if self.prime_mode { "СИНХР-ОТКАЗ" } else { "ПРОПУСК" };
+            super::trace_write(&format!(
+                "  [{}] {:?} -> {}: {}",
+                super::trace_frame_num(), line, tag, why
+            ));
+        }
+    }
+
+    fn trace_accept(&self, line: &str, what: &str) {
+        if super::trace_enabled() {
+            let tag = if self.prime_mode { "СИНХР-ПРИНЯТО" } else { "ПРИНЯТО" };
+            super::trace_write(&format!(
+                "  [{}] {:?} -> {}: {}",
+                super::trace_frame_num(), line, tag, what
+            ));
+        }
+    }
+
+    fn make_item(
+        &mut self,
+        time_str: &str,
+        name: &str,
+        qty: i64,
+        location: &str,
+        book: &mut PriceBook,
+    ) -> ItemEvent {
+        let m = self.resolve(name, book);
+        if m.found() {
+            let price = m.price.unwrap_or(0);
+            ItemEvent {
+                name: m.canonical.clone(),
+                raw_name: name.to_string(),
+                quantity: qty,
+                unit_price: Some(price),
+                total: price * qty,
+                time: time_str.to_string(),
+                location: location.to_string(),
+                ratio: m.ratio,
+            }
+        } else {
+            ItemEvent {
+                name: name.to_string(),
+                raw_name: name.to_string(),
+                quantity: qty,
+                unit_price: None,
+                total: 0,
+                time: time_str.to_string(),
+                location: location.to_string(),
+                ratio: m.ratio,
+            }
+        }
+    }
+
+    fn resolve(&mut self, name: &str, book: &mut PriceBook) -> Match {
+        let m = book.resolve(name);
+        if m.found() || !res().latin.is_match(name) {
+            return m;
+        }
+        let t = transliterate(name);
+        if t != name {
+            let alt = book.resolve(&t);
+            if alt.found() {
+                return alt;
+            }
+        }
+        m
+    }
+
+    fn reject_reason(&mut self, name: &str, from_line: bool, book: &mut PriceBook) -> Option<String> {
+        if self.resolve(name, book).found() {
+            return None;
+        }
+        if res().latin.is_match(name) {
+            return Some(format!("латиница, предмет не найден: {:?}", name));
+        }
+        if !from_line {
+            return Some(format!("не прочитано время, а предмет не известен: {:?}", name));
+        }
+        None
+    }
+
+    fn register(&mut self, key: &str) -> bool {
+        if self.seen_set.contains(key) {
+            return false;
+        }
+        self.seen_set.insert(key.to_string());
+        self.seen_order.push_back(key.to_string());
+        if self.seen_set.len() > MAX_SEEN {
+            for _ in 0..(MAX_SEEN / 2) {
+                if let Some(old) = self.seen_order.pop_front() {
+                    self.seen_set.remove(&old);
+                }
+            }
+        }
+        true
+    }
+}
+
+fn valid_time(value: &str) -> bool {
+    let parts: Vec<&str> = value.split(':').collect();
+    if !(parts.len() == 2 || parts.len() == 3) {
+        return false;
+    }
+    if !parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    let h: i64 = parts[0].parse().unwrap_or(99);
+    let m: i64 = parts[1].parse().unwrap_or(99);
+    if h > 23 || m > 59 {
+        return false;
+    }
+    parts.len() == 2 || parts[2].parse::<i64>().map(|s| s <= 59).unwrap_or(false)
+}
+
+fn split_name(text: &str) -> (String, i64) {
+    let mut quantity: i64 = 1;
+    let matches: Vec<_> = res()
+        .qty
+        .captures_iter(text)
+        .filter(|caps| {
+            let m = caps.get(0).unwrap();
+            if m.start() == 0 {
+                return true;
+            }
+            let prev = text[..m.start()].chars().next_back();
+            !prev.map(|c| c.is_alphanumeric()).unwrap_or(false)
+        })
+        .collect();
+    if !matches.is_empty() {
+        let last = matches.last().unwrap();
+        let raw = last
+            .get(1)
+            .or_else(|| last.get(2))
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default();
+        quantity = parse_quantity(&raw);
+        let mut out = text.to_string();
+        for caps in matches.iter().rev() {
+            let m = caps.get(0).unwrap();
+            out.replace_range(m.start()..m.end(), " ");
+        }
+        let name = res().strip.replace_all(&out, " ");
+        let name = re_spaces().replace_all(&name, " ");
+        let name = name.trim_matches(|c: char| matches!(c, ' ' | '.' | ',' | ';' | ':' | '!' | '-'));
+        return (name.to_string(), quantity.max(1));
+    }
+    let name = res().strip.replace_all(text, " ");
+    let name = re_spaces().replace_all(&name, " ");
+    let name = name.trim_matches(|c: char| matches!(c, ' ' | '.' | ',' | ';' | ':' | '!' | '-'));
+    (name.to_string(), quantity.max(1))
+}
+
+fn parse_quantity(raw: &str) -> i64 {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return 1;
+    }
+    let mut s: String = raw
+        .chars()
+        .map(|c| match c {
+            'Х' | 'х' | 'X' | 'x' => '1',
+            'З' | 'з' => '3',
+            'О' | 'о' => '0',
+            'Ч' | 'ч' => '4',
+            'б' | 'Б' => '6',
+            other => other,
+        })
+        .collect();
+    s.retain(|c| c.is_ascii_digit());
+    if s.is_empty() {
+        return 1;
+    }
+    s.parse::<i64>().map(|v| v.max(1)).unwrap_or(1)
+}
+
+fn parse_amount(raw: &str) -> i64 {
+    let s: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if s.is_empty() {
+        0
+    } else {
+        s.parse::<i64>().unwrap_or(0)
+    }
+}
+
+fn is_garbage(name: &str) -> bool {
+    if char_len(name) < MIN_NAME_LEN {
+        return true;
+    }
+    count_letters(name) < MIN_LETTERS
+}
+
+// ---------------------------------------------------------------------------
+// LocationBook (data/locations.py)
+// ---------------------------------------------------------------------------
+
+const LOC_MIN_LEN: usize = 3;
+const LOC_MAX_LEN: usize = 32;
+const LOC_MIN_LETTERS: usize = 3;
+const LOC_FUZZY_THRESHOLD: f64 = 0.72;
+const LOC_REF_FUZZY_THRESHOLD: f64 = 0.80;
+const LOC_REF_BASE_THRESHOLD: f64 = 0.92;
+const LOC_REF_FUZZY_MIN_LEN: usize = 5;
+
+/// Эталонная локация из `locations.db` (Royal Quest Wiki).
+#[derive(Clone, Debug)]
+struct RefLocation {
+    name: String,
+    loose: String,
+    base: String,
+    floor: Option<i64>,
+}
+
+/// Ключ для сравнения с эталоном: нижний регистр, ё→е, латинские двойники →
+/// кириллица, пунктуация → пробел, пробелы схлопнуты.
+fn loose_location_key(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        let lc = ch.to_lowercase().next().unwrap_or(ch);
+        let mapped = match lc {
+            'ё' => 'е',
+            'a' => 'а',
+            'b' => 'в',
+            'c' => 'с',
+            'e' => 'е',
+            'h' => 'н',
+            'k' => 'к',
+            'm' => 'м',
+            'o' => 'о',
+            'p' => 'р',
+            't' => 'т',
+            'x' => 'х',
+            'y' => 'у',
+            '—' | '–' => '-',
+            '.' | ',' | ':' | ';' | '!' | '?' | '"' | '\'' | '(' | ')' | '[' | ']' | '«' | '»' => ' ',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    re_spaces().replace_all(out.trim(), " ").to_string()
+}
+
+fn floor_re_full() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(\d+)\s*[-–]?\s*й\s*этаж").unwrap())
+}
+
+fn floor_re_short() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(?:^|[\s.,-])(\d+)\s*[-–]?\s*й(?:\s|$)").unwrap())
+}
+
+/// Делит нормализованное название на базу и номер этажа:
+/// «заброшенные шахты -3-й этаж» → («заброшенные шахты», Some(3)),
+/// «заброшенные шахты -3-й 9» → то же (OCR без слова «этаж»).
+fn split_floor(loose: &str) -> (String, Option<i64>) {
+    for re in [floor_re_full(), floor_re_short()] {
+        if let Some(m) = re.captures(loose) {
+            let whole = m.get(0).unwrap();
+            let Some(n) = m.get(1).and_then(|g| g.as_str().parse::<i64>().ok()) else { continue };
+            let base = loose[..whole.start()]
+                .trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | '-' | '—' | '_'))
+                .to_string();
+            if !base.is_empty() {
+                return (base, Some(n));
+            }
+        }
+    }
+    (loose.to_string(), None)
+}
+
+pub struct LocationBook {
+    pub known: Vec<String>,
+    index: HashMap<String, String>,
+    reference: Vec<RefLocation>,
+    ref_index: HashMap<String, String>,
+    pub rejected: usize,
+}
+
+impl LocationBook {
+    pub fn new(known: impl IntoIterator<Item = String>) -> Self {
+        let mut book = Self {
+            known: Vec::new(),
+            index: HashMap::new(),
+            reference: Vec::new(),
+            ref_index: HashMap::new(),
+            rejected: 0,
+        };
+        for name in known {
+            if !book.index.contains_key(&Self::key(&name)) {
+                book.known.push(name.clone());
+                book.index.insert(Self::key(&name), name);
+            }
+        }
+        book
+    }
+
+    /// Загружает эталонный справочник локаций из `locations.db` (read-only).
+    /// При отсутствии/ошибке работа продолжается по известным локациям.
+    pub fn load_reference(&mut self, path: &std::path::Path) {
+        match Self::read_reference(path) {
+            Ok(names) => {
+                self.set_reference(&names);
+                super::log_info(
+                    "data.locations",
+                    &format!("Локаций в справочнике: {}", self.reference.len()),
+                );
+            }
+            Err(err) => {
+                self.reference.clear();
+                self.ref_index.clear();
+                super::log_warn(
+                    "data.locations",
+                    &format!("Не удалось прочитать справочник локаций {}: {}", path.display(), err),
+                );
+            }
+        }
+    }
+
+    /// Эталон из готового списка имён (unit-тесты и загрузчик).
+    pub fn set_reference(&mut self, names: &[String]) {
+        self.reference.clear();
+        self.ref_index.clear();
+        for raw in names {
+            let name = raw.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let loose = loose_location_key(&name);
+            if loose.is_empty() {
+                continue;
+            }
+            let (base, floor) = split_floor(&loose);
+            self.ref_index.entry(loose.clone()).or_insert_with(|| name.clone());
+            self.reference.push(RefLocation { name, loose, base, floor });
+        }
+    }
+
+    pub fn reference_len(&self) -> usize {
+        self.reference.len()
+    }
+
+    fn read_reference(path: &std::path::Path) -> Result<Vec<String>, String> {
+        if !path.is_file() {
+            return Err("файл не найден".to_string());
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare("SELECT name FROM locations ORDER BY id").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        let mut names = Vec::new();
+        for row in rows {
+            let name = row.map_err(|e| e.to_string())?;
+            let name = name.trim().to_string();
+            if !name.is_empty() {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    fn key(name: &str) -> String {
+        let lower = name.trim().to_lowercase().replace('ё', "е");
+        re_spaces().replace_all(&lower, " ").to_string()
+    }
+
+    /// Точное эталонное совпадение и совпадение по этажу/базе.
+    fn match_reference_structured(&self, loose: &str) -> Option<String> {
+        if self.reference.is_empty() {
+            return None;
+        }
+        if let Some(exact) = self.ref_index.get(loose) {
+            return Some(exact.clone());
+        }
+        let (cand_base, cand_floor) = split_floor(loose);
+        if let Some(floor) = cand_floor {
+            let mut best_name: Option<String> = None;
+            let mut best_ratio = 0.0f64;
+            for r in &self.reference {
+                if r.floor != Some(floor) {
+                    continue;
+                }
+                if r.base == cand_base {
+                    return Some(r.name.clone());
+                }
+                let mut m = SequenceMatcher::new(&cand_base, &r.base);
+                let ratio = m.ratio();
+                if ratio > best_ratio {
+                    best_ratio = ratio;
+                    best_name = Some(r.name.clone());
+                }
+            }
+            if best_ratio >= LOC_REF_BASE_THRESHOLD {
+                return best_name;
+            }
+            // Если номер этажа распознан, не подменяем его совпадением с другим этажом/именем.
+            return None;
+        }
+        None
+    }
+
+    /// Нестрогий фаззи по не-этажным названиям эталона: только для прошедших
+    /// `plausible()` кандидатов длиной ≥ 5 и без числовых эталонных имён
+    /// («Скверна 7» и «Скверна» не должны становиться «Скверна 1»).
+    fn match_reference_fuzzy(&self, loose: &str) -> Option<String> {
+        if self.reference.is_empty() || loose.chars().count() < LOC_REF_FUZZY_MIN_LEN {
+            return None;
+        }
+        let mut best_name: Option<String> = None;
+        let mut best_ratio = 0.0f64;
+        for r in &self.reference {
+            if r.floor.is_some() || r.loose.chars().any(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let mut m = SequenceMatcher::new(loose, &r.loose);
+            let ratio = m.ratio();
+            if ratio > best_ratio {
+                best_ratio = ratio;
+                best_name = Some(r.name.clone());
+            }
+        }
+        if best_ratio >= LOC_REF_FUZZY_THRESHOLD {
+            best_name
+        } else {
+            None
+        }
+    }
+
+    pub fn accept(&mut self, text: &str) -> Option<String> {
+        let collapsed = re_spaces().replace_all(text, " ");
+        let name = collapsed
+            .trim_matches(|c: char| matches!(c, ' ' | '.' | ':' | '-' | '—' | '_'))
+            .to_string();
+        let key = Self::key(&name);
+        if let Some(exact) = self.index.get(&key) {
+            return Some(exact.clone());
+        }
+        let loose = loose_location_key(&name);
+        // Известные локации из сессий имеют приоритет (в т.ч. латинские двойники/пунктуация).
+        if !loose.is_empty() {
+            if let Some(exact_known) = self.known.iter().find(|known| loose_location_key(known) == loose) {
+                return Some(exact_known.clone());
+            }
+        }
+        if let Some(found) = self.match_reference_structured(&loose) {
+            return Some(found);
+        }
+        if !Self::plausible(&name) {
+            self.rejected += 1;
+            return None;
+        }
+        let mut best_name: Option<String> = None;
+        let mut best_ratio = 0.0f64;
+        for other in &self.known {
+            let other_key = Self::key(other);
+            if other_key.is_empty() {
+                continue;
+            }
+            let ratio = SequenceMatcher::new(&key, &other_key).ratio();
+            if ratio > best_ratio {
+                best_ratio = ratio;
+                best_name = Some(other.clone());
+            }
+        }
+        if let Some(best) = best_name {
+            if best_ratio >= LOC_FUZZY_THRESHOLD {
+                return Some(best);
+            }
+        }
+        if let Some(found) = self.match_reference_fuzzy(&loose) {
+            return Some(found);
+        }
+        self.known.push(name.clone());
+        self.index.insert(key, name.clone());
+        Some(name)
+    }
+
+    fn plausible(name: &str) -> bool {
+        let len = char_len(name);
+        if !(LOC_MIN_LEN..=LOC_MAX_LEN).contains(&len) {
+            return false;
+        }
+        if name.chars().any(|c| c.is_ascii_alphabetic()) || name.chars().any(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        count_letters(name) >= LOC_MIN_LETTERS
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SessionStats (domain/stats.py)
+// ---------------------------------------------------------------------------
+
+pub const UNKNOWN_LOCATION: &str = "Неизвестно";
+
+fn fmt_thousands(value: i64) -> String {
+    let neg = value < 0;
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if neg {
+        format!("-{}", out)
+    } else {
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct LocAcc {
+    gold: i64,
+    items_value: i64,
+    seconds: f64,
+    exp: i64,
+    kills: std::collections::BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocationStat {
+    pub location: String,
+    pub gold: i64,
+    pub items_value: i64,
+    pub total: i64,
+    pub seconds: i64,
+    pub per_hour: i64,
+    pub is_current: bool,
+    pub exp: i64,
+    /// Убийства монстров в этой локации (имя → количество).
+    pub kills: std::collections::BTreeMap<String, i64>,
+}
+
+impl LocationStat {
+    pub fn to_dict(&self) -> Value {
+        json!({
+            "location": self.location,
+            "gold": self.gold,
+            "items_value": self.items_value,
+            "total": self.total,
+            "seconds": self.seconds,
+            "per_hour": self.per_hour,
+            "is_current": self.is_current,
+            "exp": self.exp,
+            "kills": self.kills,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StatsSnapshot {
+    pub gold_picked: i64,
+    pub items_value: i64,
+    pub total: i64,
+    pub per_hour: i64,
+    pub items_count: i64,
+    pub unique_items: i64,
+    pub elapsed_seconds: i64,
+    pub items: std::collections::BTreeMap<String, i64>,
+    pub unknown: std::collections::BTreeMap<String, i64>,
+    pub location: String,
+    pub location_stats: Vec<LocationStat>,
+    pub categories: std::collections::BTreeMap<String, i64>,
+    pub exp: i64,
+    pub exp_per_hour: i64,
+    pub kills: std::collections::BTreeMap<String, i64>,
+}
+
+impl StatsSnapshot {
+    pub fn to_dict(&self) -> Value {
+        let unknown_count: i64 = self.unknown.values().sum();
+        let items: Map<String, Value> = self.items.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let unknown: Map<String, Value> = self.unknown.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let categories: Map<String, Value> = self.categories.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let kills: Map<String, Value> = self.kills.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        json!({
+            "gold_picked": self.gold_picked,
+            "items_value": self.items_value,
+            "total": self.total,
+            "per_hour": self.per_hour,
+            "items_count": self.items_count,
+            "unique_items": self.unique_items,
+            "unknown_items": self.unknown.len() as i64,
+            "unknown_count": unknown_count,
+            "elapsed_seconds": self.elapsed_seconds,
+            "items": items,
+            "unknown": unknown,
+            "categories": categories,
+            "location": self.location,
+            "location_stats": self.location_stats.iter().map(|s| s.to_dict()).collect::<Vec<_>>(),
+            "exp": self.exp,
+            "exp_per_hour": self.exp_per_hour,
+            "kills": kills,
+        })
+    }
+}
+
+pub struct SessionStats {
+    types: Option<TypeBook>,
+    pub gold: i64,
+    pub items_value: i64,
+    items: std::collections::BTreeMap<String, i64>,
+    unknown: std::collections::BTreeMap<String, i64>,
+    pub exp: i64,
+    kills: std::collections::BTreeMap<String, i64>,
+    pub event_log: Vec<Value>,
+    started_at: Instant,
+    pause_started: Option<Instant>,
+    paused_total: f64,
+    loc_pause_base: f64,
+    pub location: String,
+    loc_stats: Vec<(String, LocAcc)>,
+    loc_started: Instant,
+    loc_gold_base: i64,
+    loc_items_base: i64,
+    last_event_text: String,
+    type_warnings: HashSet<String>,
+}
+
+impl SessionStats {
+    pub fn new(types: Option<TypeBook>) -> Self {
+        let now = Instant::now();
+        Self {
+            types,
+            gold: 0,
+            items_value: 0,
+            items: Default::default(),
+            unknown: Default::default(),
+            exp: 0,
+            kills: Default::default(),
+            event_log: Vec::new(),
+            started_at: now,
+            pause_started: None,
+            paused_total: 0.0,
+            loc_pause_base: 0.0,
+            location: UNKNOWN_LOCATION.to_string(),
+            loc_stats: Vec::new(),
+            loc_started: now,
+            loc_gold_base: 0,
+            loc_items_base: 0,
+            last_event_text: String::new(),
+            type_warnings: HashSet::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let now = Instant::now();
+        let was_paused = self.pause_started.is_some();
+        self.gold = 0;
+        self.items_value = 0;
+        self.items.clear();
+        self.unknown.clear();
+        self.exp = 0;
+        self.kills.clear();
+        self.event_log.clear();
+        self.started_at = now;
+        self.paused_total = 0.0;
+        self.pause_started = if was_paused { Some(now) } else { None };
+        self.loc_pause_base = 0.0;
+        self.location = UNKNOWN_LOCATION.to_string();
+        self.loc_stats.clear();
+        self.loc_started = now;
+        self.loc_gold_base = 0;
+        self.loc_items_base = 0;
+        self.last_event_text.clear();
+        self.type_warnings.clear();
+    }
+
+    pub fn total(&self) -> i64 {
+        self.gold + self.items_value
+    }
+
+    pub fn paused_seconds(&self) -> f64 {
+        let mut total = self.paused_total;
+        if let Some(started) = self.pause_started {
+            total += started.elapsed().as_secs_f64();
+        }
+        total
+    }
+
+    pub fn pause(&mut self) {
+        if self.pause_started.is_none() {
+            self.pause_started = Some(Instant::now());
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if let Some(started) = self.pause_started {
+            self.paused_total += started.elapsed().as_secs_f64();
+            self.pause_started = None;
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.pause_started.is_some()
+    }
+
+    /// Активное время: на паузе считается от момента начала паузы (точно
+    /// заморожено, без дрожания от двух вызовов Instant::now()).
+    fn active_seconds(&self) -> f64 {
+        match self.pause_started {
+            Some(started) => (started.saturating_duration_since(self.started_at).as_secs_f64() - self.paused_total).max(0.0),
+            None => (self.started_at.elapsed().as_secs_f64() - self.paused_total).max(0.0),
+        }
+    }
+
+    pub fn elapsed(&self) -> i64 {
+        self.active_seconds() as i64
+    }
+
+    pub fn per_hour(&self) -> i64 {
+        let seconds = self.active_seconds();
+        if seconds > 1.0 {
+            (self.total() as f64 / seconds * 3600.0) as i64
+        } else {
+            0
+        }
+    }
+
+    pub fn exp_per_hour(&self) -> i64 {
+        let seconds = self.active_seconds();
+        if seconds > 1.0 {
+            (self.exp as f64 / seconds * 3600.0) as i64
+        } else {
+            0
+        }
+    }
+
+    /// Учитывает убийство монстра и полученный за него опыт
+    /// (`exp == 0` — убийство без опыта, например на максимальном уровне).
+    pub fn apply_kill(&mut self, monster: &str, exp: i64) {
+        if monster.is_empty() || exp < 0 {
+            return;
+        }
+        self.exp += exp;
+        *self.kills.entry(monster.to_string()).or_insert(0) += 1;
+        // Опыт и убийства относятся к локации, активной в момент убийства.
+        if self.location != UNKNOWN_LOCATION {
+            let loc = self.location.clone();
+            let acc = self.loc_entry(&loc);
+            acc.exp += exp;
+            *acc.kills.entry(monster.to_string()).or_insert(0) += 1;
+        }
+        self.last_event_text = format!("+{} опыта ({})", fmt_thousands(exp), monster);
+    }
+
+    pub fn last_event(&self) -> &str {
+        &self.last_event_text
+    }
+
+    pub fn apply(&mut self, event: &Event) {
+        match event {
+            Event::Gold(e) => {
+                self.gold += e.amount;
+                self.last_event_text = format!("+{} голд", fmt_thousands(e.amount));
+                super::log_info(
+                    "domain.stats",
+                    &format!("Добыча: золото +{} ({})", e.amount, self.location),
+                );
+            }
+            Event::Item(e) => {
+                if e.resolved() {
+                    *self.items.entry(e.name.clone()).or_insert(0) += e.quantity;
+                    self.items_value += e.total;
+                    self.last_event_text = format!(
+                        "{} x{} ({})",
+                        e.name, e.quantity, fmt_thousands(e.total)
+                    );
+                    super::log_info(
+                        "domain.stats",
+                        &format!("Добыча: {} x{} = {} ({})", e.name, e.quantity, e.total, self.location),
+                    );
+                } else {
+                    *self.unknown.entry(e.name.clone()).or_insert(0) += e.quantity;
+                    self.last_event_text = format!("{} x{} (❓)", e.name, e.quantity);
+                    super::log_info(
+                        "domain.stats",
+                        &format!("Добыча: {} x{} без цены ({})", e.name, e.quantity, self.location),
+                    );
+                }
+            }
+        }
+        self.event_log.push(event.to_dict());
+    }
+
+    fn loc_entry(&mut self, name: &str) -> &mut LocAcc {
+        if let Some(pos) = self.loc_stats.iter().position(|(n, _)| n == name) {
+            return &mut self.loc_stats[pos].1;
+        }
+        self.loc_stats.push((name.to_string(), LocAcc::default()));
+        &mut self.loc_stats.last_mut().unwrap().1
+    }
+
+    fn location_seconds(&self) -> f64 {
+        let paused = self.paused_seconds() - self.loc_pause_base;
+        (self.loc_started.elapsed().as_secs_f64() - paused).max(0.0)
+    }
+
+    fn flush_location(&mut self) {
+        if self.location == UNKNOWN_LOCATION {
+            return;
+        }
+        let name = self.location.clone();
+        self.accumulate(&name);
+    }
+
+    fn accumulate(&mut self, name: &str) {
+        let gold = self.gold - self.loc_gold_base;
+        let items_value = self.items_value - self.loc_items_base;
+        let seconds = self.location_seconds();
+        let entry = self.loc_entry(name);
+        entry.gold += gold;
+        entry.items_value += items_value;
+        entry.seconds += seconds;
+    }
+
+    pub fn set_location(&mut self, name: &str) -> bool {
+        if name.is_empty() || name == self.location {
+            return false;
+        }
+        self.flush_location();
+        self.location = name.to_string();
+        self.loc_started = Instant::now();
+        self.loc_pause_base = self.paused_seconds();
+        self.loc_gold_base = self.gold;
+        self.loc_items_base = self.items_value;
+        super::log_info("domain.stats", &format!("Локация: {}", name));
+        true
+    }
+
+    pub fn location_summary(&self) -> Vec<LocationStat> {
+        let mut totals: Vec<(String, LocAcc)> = self.loc_stats.clone();
+        if self.location != UNKNOWN_LOCATION {
+            let gold = self.gold - self.loc_gold_base;
+            let items_value = self.items_value - self.loc_items_base;
+            let seconds = self.location_seconds();
+            if let Some((_, acc)) = totals.iter_mut().find(|(n, _)| *n == self.location) {
+                acc.gold += gold;
+                acc.items_value += items_value;
+                acc.seconds += seconds;
+            } else {
+                totals.push((
+                    self.location.clone(),
+                    LocAcc { gold, items_value, seconds, exp: 0, kills: Default::default() },
+                ));
+            }
+        }
+        let mut result: Vec<LocationStat> = totals
+            .into_iter()
+            .map(|(name, data)| {
+                let total = data.gold + data.items_value;
+                let seconds = data.seconds as i64;
+                LocationStat {
+                    is_current: name == self.location,
+                    location: name,
+                    gold: data.gold,
+                    items_value: data.items_value,
+                    total,
+                    seconds,
+                    per_hour: if seconds > 0 {
+                        (total as f64 / seconds as f64 * 3600.0) as i64
+                    } else {
+                        0
+                    },
+                    exp: data.exp,
+                    kills: data.kills,
+                }
+            })
+            .collect();
+        result.sort_by(|a, b| b.per_hour.cmp(&a.per_hour));
+        result
+    }
+
+    pub fn reprice(&mut self, book: &mut PriceBook) -> i64 {
+        let mut total = 0i64;
+        for entry in self.event_log.iter_mut() {
+            if entry.get("type").and_then(Value::as_str) != Some("item") {
+                continue;
+            }
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let quantity = entry.get("quantity").and_then(Value::as_i64).unwrap_or(0);
+            let price = book
+                .price_of(&name)
+                .unwrap_or_else(|| entry.get("price").and_then(Value::as_i64).unwrap_or(0));
+            let obj = entry.as_object_mut().unwrap();
+            obj.insert("price".to_string(), json!(price));
+            obj.insert("total".to_string(), json!(price * quantity));
+            total += price * quantity;
+        }
+        self.items_value = total;
+        total
+    }
+
+    pub fn bind_price(&mut self, raw_name: &str, canonical: &str, price: i64) -> i64 {
+        let qty = self.unknown.remove(raw_name).unwrap_or(0);
+        if qty > 0 {
+            *self.items.entry(canonical.to_string()).or_insert(0) += qty;
+            self.items_value += price * qty;
+            self.last_event_text = format!(
+                "{} x{} ({})",
+                canonical, qty, fmt_thousands(price * qty)
+            );
+            self.relabel_event_log(raw_name, canonical, price);
+        }
+        qty
+    }
+
+    fn relabel_event_log(&mut self, raw_name: &str, canonical: &str, price: i64) {
+        for entry in self.event_log.iter_mut() {
+            let is_unknown = entry.get("type").and_then(Value::as_str) == Some("item_unknown");
+            let name_matches = entry.get("name").and_then(Value::as_str) == Some(raw_name);
+            if is_unknown && name_matches {
+                let qty = entry.get("quantity").and_then(Value::as_i64).unwrap_or(0);
+                let obj = entry.as_object_mut().unwrap();
+                obj.insert("type".to_string(), json!("item"));
+                obj.insert("name".to_string(), json!(canonical));
+                obj.insert("price".to_string(), json!(price));
+                obj.insert("total".to_string(), json!(qty * price));
+            }
+        }
+    }
+
+    pub fn remove_unknown(&mut self, name: &str) -> i64 {
+        self.unknown.remove(name).unwrap_or(0)
+    }
+
+    pub fn clear_unknown(&mut self) -> i64 {
+        let count: i64 = self.unknown.values().sum();
+        self.unknown.clear();
+        count
+    }
+
+    pub fn snapshot(&mut self) -> StatsSnapshot {
+        let unknown_total: i64 = self.unknown.values().sum();
+        let items_count = self.items.values().sum::<i64>() + unknown_total;
+        let unique_items = (self.items.len() + self.unknown.len()) as i64;
+        let location_stats = self.location_summary();
+        let categories = self.category_totals();
+        StatsSnapshot {
+            gold_picked: self.gold,
+            items_value: self.items_value,
+            total: self.total(),
+            per_hour: self.per_hour(),
+            items_count,
+            unique_items,
+            elapsed_seconds: self.elapsed(),
+            items: self.items.clone(),
+            unknown: self.unknown.clone(),
+            location: self.location.clone(),
+            location_stats,
+            categories,
+            exp: self.exp,
+            exp_per_hour: self.exp_per_hour(),
+            kills: self.kills.clone(),
+        }
+    }
+
+    /// Суммарная стоимость известных предметов текущей сессии по журналу:
+    /// имя → сумма `total` записей типа `item`. Неизвестные (`item_unknown`)
+    /// без цены и в карту не попадают. Используется в протокольном `stats`
+    /// для окна «Текущая сессия» (формат сохраняемого снимка не меняется).
+    pub fn item_values(&self) -> std::collections::BTreeMap<String, i64> {
+        let mut values = std::collections::BTreeMap::new();
+        for entry in &self.event_log {
+            if entry.get("type").and_then(Value::as_str) != Some("item") {
+                continue;
+            }
+            let Some(name) = entry.get("name").and_then(Value::as_str) else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            let total = entry.get("total").and_then(Value::as_i64).unwrap_or(0);
+            *values.entry(name.to_string()).or_insert(0) += total;
+        }
+        values
+    }
+
+    fn category_totals(&mut self) -> std::collections::BTreeMap<String, i64> {
+        let mut totals: std::collections::BTreeMap<String, i64> = Default::default();
+        if self.types.is_none() {
+            totals.insert("Трофей".to_string(), self.items_value);
+            return totals;
+        }
+        for entry in &self.event_log {
+            let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind != "item" && kind != "item_unknown" {
+                continue;
+            }
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+            let category = if name.is_empty() {
+                None
+            } else {
+                self.types.as_ref().and_then(|t| t.lookup(name))
+            };
+            let category = match category {
+                Some(c) => c,
+                None => {
+                    if !name.is_empty() && !self.type_warnings.contains(name) {
+                        self.type_warnings.insert(name.to_string());
+                        super::log_warn(
+                            "domain.stats",
+                            &format!("Тип предмета не найден: {} → трофеи", name),
+                        );
+                    }
+                    "Трофей".to_string()
+                }
+            };
+            let total = entry.get("total").and_then(Value::as_i64).unwrap_or(0);
+            *totals.entry(category).or_insert(0) += total;
+        }
+        totals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn normalize_matches_python() {
+        assert_eq!(normalize("Ключ Каменный"), "ключ каменный");
+        assert_eq!(normalize("Ключ (Каменный)"), "ключ каменный");
+        assert_eq!(normalize("Ёлка"), normalize("Елка"));
+        assert_eq!(normalize("  Зелёный   мох "), "зеленый мох");
+    }
+
+    #[test]
+    fn sequence_matcher_ratio() {
+        let mut m = SequenceMatcher::new("мориоон", "морион");
+        let r = m.ratio();
+        assert!((r - 0.923076923).abs() < 1e-6, "{r}");
+        let mut m2 = SequenceMatcher::new("abcd", "bcde");
+        assert!((m2.ratio() - 0.75).abs() < 1e-9);
+        assert!((m2.real_quick_ratio() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_quantity_fixes() {
+        assert_eq!(parse_quantity("ХО"), 10);
+        assert_eq!(parse_quantity("Х2"), 12);
+        assert_eq!(parse_quantity("ЗО"), 30);
+        assert_eq!(parse_quantity("бО"), 60);
+    }
+
+    #[test]
+    fn split_name_parses_ocr_quantity_variants() {
+        for (line, expected_name, expected_qty) in [
+            ("Сердце стужи (3 шт.)", "Сердце стужи", 3),
+            ("Сердце стужи (3wT.)", "Сердце стужи", 3),
+            ("Сердце стужи (3wr.)", "Сердце стужи", 3),
+            ("Сердце стужи (3wt.)", "Сердце стужи", 3),
+            ("Сердце стужи (Зшт.)", "Сердце стужи", 3),
+            ("Элениумное сплетение (бшт.)", "Элениумное сплетение", 6),
+            ("Сердце стужи x3", "Сердце стужи", 3),
+        ] {
+            assert_eq!(
+                split_name(line),
+                (expected_name.to_string(), expected_qty),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_parser_heart_quantity_from_ocr_noise() {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "loottrack_parser_heart_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let _cleanup = Cleanup(dir.clone());
+        let prices = dir.join("prices.json");
+        std::fs::write(&prices, r#"{"Сердце стужи": 389000}"#).unwrap();
+        let mut book = PriceBook::new(
+            prices.clone(),
+            dir.join("aliases.json"),
+            0.82,
+            None,
+            None,
+            50_000,
+        );
+        let mut parser = ChatParser::new();
+        let events = parser.parse_frame(
+            &["11:09:41 Получен предмет: Сердце стужи (3wT.)".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            Event::Item(item) => {
+                assert_eq!(item.name, "Сердце стужи");
+                assert_eq!(item.quantity, 3);
+                assert_eq!(item.total, 389_000 * 3);
+                assert_eq!(item.time, "11:09:41");
+            }
+            other => panic!("ожидался item, получено {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fmt_thousands_like_python() {
+        assert_eq!(fmt_thousands(0), "0");
+        assert_eq!(fmt_thousands(500), "500");
+        assert_eq!(fmt_thousands(1500), "1,500");
+        assert_eq!(fmt_thousands(1284500), "1,284,500");
+        assert_eq!(fmt_thousands(-1234), "-1,234");
+    }
+
+    #[test]
+    fn item_values_sums_resolved_events_only() {
+        let mut stats = SessionStats::new(None);
+        let item = |name: &str, quantity: i64, unit_price: Option<i64>, total: i64| {
+            Event::Item(ItemEvent {
+                name: name.to_string(),
+                raw_name: name.to_string(),
+                quantity,
+                unit_price,
+                total,
+                time: "12:00:00".to_string(),
+                location: "Пещеры".to_string(),
+                ratio: 1.0,
+            })
+        };
+        stats.apply(&item("Морион", 2, Some(9900), 19800));
+        stats.apply(&item("Морион", 1, Some(9900), 9900));
+        stats.apply(&item("Клык", 3, Some(100), 300));
+        stats.apply(&item("Неизвестный", 1, None, 0));
+        let values = stats.item_values();
+        assert_eq!(values.get("Морион"), Some(&29700));
+        assert_eq!(values.get("Клык"), Some(&300));
+        assert!(!values.contains_key("Неизвестный"));
+    }
+
+    #[test]
+    fn exp_and_kills_accumulate_in_snapshot_and_reset() {
+        let mut stats = SessionStats::new(None);
+        stats.apply_kill("Кабан", 70);
+        stats.apply_kill("Кабан", 124);
+        stats.apply_kill("Луговая Жужа", 14);
+        stats.apply_kill("Мерцающая Жужа", 0);
+        assert_eq!(stats.exp, 208);
+        assert_eq!(stats.kills.get("Кабан"), Some(&2));
+        assert_eq!(stats.kills.get("Луговая Жужа"), Some(&1));
+        assert_eq!(stats.kills.get("Мерцающая Жужа"), Some(&1));
+        assert_eq!(stats.kills.values().sum::<i64>(), 4);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.exp, 208);
+        assert_eq!(snapshot.kills.get("Кабан"), Some(&2));
+        assert_eq!(snapshot.kills.get("Мерцающая Жужа"), Some(&1));
+        let dict = snapshot.to_dict();
+        assert_eq!(dict["exp"], 208);
+        assert_eq!(dict["kills"]["Кабан"], 2);
+        assert_eq!(dict["kills"]["Мерцающая Жужа"], 1);
+        assert!(dict.get("exp_per_hour").is_some());
+        // Убийства не попадают в event_log (журнал предметов/золота).
+        assert!(stats.event_log.is_empty());
+        stats.reset();
+        assert_eq!(stats.exp, 0);
+        assert!(stats.kills.is_empty());
+        assert_eq!(stats.snapshot().exp, 0);
+    }
+
+    #[test]
+    fn chat_parser_rejects_future_ocr_time_and_keeps_loot() {
+        let dir = std::env::temp_dir().join(format!(
+            "loottrack_parser_future_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = TempDirGuard(dir.clone());
+        let prices = dir.join("prices.json");
+        std::fs::write(
+            &prices,
+            r#"{"Зеркальный осколок": 500, "Хвостик ройки": 2500, "Северный мох": 100}"#,
+        )
+        .unwrap();
+        let mut book = PriceBook::new(prices, dir.join("aliases.json"), 0.82, None, None, 50_000);
+        let mut parser = ChatParser::new();
+        parser.clock_override = Some((13, 17, 0));
+        // Первый кадр задаёт нормальную границу свежести 13:16:40.
+        let ev = parser.parse_frame(
+            &["13:16:40 Получен предмет: Зеркальный осколок".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1);
+        // OCR прочитал 13:16:40 как 13:46:40; реальные строки этой же секунды
+        // не должны стать «историей».
+        let lines = vec![
+            "13:46:40 Получен предмет: Зеркальный осколок".to_string(),
+            "13:16:42 Получен предмет: Хвостик ройки".to_string(),
+            "13:16:43 Поднято 1987 золота".to_string(),
+        ];
+        let ev = parser.parse_frame(&lines, "Адамант", &mut book);
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert!(matches!(&ev[0], Event::Item(i) if i.name == "Хвостик ройки"));
+        assert!(matches!(&ev[1], Event::Gold(g) if g.amount == 1987));
+        let ev = parser.parse_frame(
+            &["13:17:01 Получен предмет: Северный мох".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1);
+    }
+
+    #[test]
+    fn chat_parser_keeps_clock_offset_when_game_clock_ahead() {
+        let dir = std::env::temp_dir().join(format!(
+            "loottrack_parser_offset_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = TempDirGuard(dir.clone());
+        let prices = dir.join("prices.json");
+        std::fs::write(
+            &prices,
+            r#"{"Зеркальный осколок": 500, "Северный мох": 100}"#,
+        )
+        .unwrap();
+        let mut book = PriceBook::new(prices, dir.join("aliases.json"), 0.82, None, None, 50_000);
+        // Часы игры, постоянно ушедшие вперёд (например, +1 час), не ломаем,
+        // включая длинную паузу без строк: сравниваем смещение с моментом
+        // принятия newest, а не с «запасом впереди» локальных часов.
+        let mut offset = ChatParser::new();
+        offset.clock_override = Some((13, 17, 0));
+        let ev = offset.parse_frame(
+            &["14:16:40 Получен предмет: Зеркальный осколок".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1);
+        let ev = offset.parse_frame(
+            &["14:16:41 Получен предмет: Северный мох".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1);
+        // Локальные часы ушли на 59 минут вперёд; новая реальная строка игры
+        // по-прежнему на +1 час (15:16:02 при локальных 14:16:00).
+        offset.clock_override = Some((14, 16, 0));
+        let ev = offset.parse_frame(
+            &["15:16:02 Получен предмет: Зеркальный осколок".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1, "сдвинутые часы + длинная пауза не должны ломаться");
+    }
+
+    #[test]
+    fn chat_parser_stale_prime_does_not_break_offset_or_future_filter() {
+        let dir = std::env::temp_dir().join(format!(
+            "loottrack_parser_stale_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = TempDirGuard(dir.clone());
+        let prices = dir.join("prices.json");
+        std::fs::write(
+            &prices,
+            r#"{"Зеркальный осколок": 500, "Хвостик ройки": 2500, "Северный мох": 100}"#,
+        )
+        .unwrap();
+        let mut book = PriceBook::new(prices, dir.join("aliases.json"), 0.82, None, None, 50_000);
+        // Часы игры +1 час, первая строка после старта — старый чат (prime, 10 мин назад).
+        // Такая строка не должна калибровать смещение и блокировать свежие строки.
+        let mut offset = ChatParser::new();
+        offset.clock_override = Some((13, 17, 0));
+        let ev = offset.parse_frame(
+            &["14:07:00 Получен предмет: Зеркальный осколок".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1);
+        offset.clock_override = Some((13, 17, 10));
+        let ev = offset.parse_frame(
+            &["14:17:10 Получен предмет: Хвостик ройки".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1, "свежая строка после stale-prime не отклоняется");
+        // Пауза, во время которой выпал лут (строка с лагом 7 минут), затем свежая строка.
+        offset.clock_override = Some((13, 25, 0));
+        let ev = offset.parse_frame(
+            &["14:18:00 Получен предмет: Северный мох".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1, "строка с лагом после паузы принимается");
+        offset.clock_override = Some((13, 25, 5));
+        let ev = offset.parse_frame(
+            &["14:25:05 Получен предмет: Зеркальный осколок".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1, "следующая свежая строка принимается");
+        // Обычные часы: stale-prime не калибрует, но первая свежая строка
+        // включает защиту от OCR-скачка.
+        let mut local = ChatParser::new();
+        local.clock_override = Some((13, 17, 0));
+        let ev = local.parse_frame(
+            &["13:05:00 Получен предмет: Зеркальный осколок".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1);
+        assert!(local.newest_offset.is_none(), "старая строка не калибрует смещение");
+        local.clock_override = Some((13, 17, 10));
+        let ev = local.parse_frame(
+            &["13:17:05 Получен предмет: Хвостик ройки".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1);
+        assert!(local.newest_offset.is_some(), "свежая строка включает защиту");
+        let ev = local.parse_frame(
+            &["13:47:05 Получен предмет: Северный мох".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert!(ev.is_empty(), "OCR-скачок +30 минут отсекается");
+    }
+
+    #[test]
+    fn chat_parser_rejects_midnight_wrap_future_ocr_time() {
+        let dir = std::env::temp_dir().join(format!(
+            "loottrack_parser_midnight_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = TempDirGuard(dir.clone());
+        let prices = dir.join("prices.json");
+        std::fs::write(
+            &prices,
+            r#"{"Зеркальный осколок": 500, "Северный мох": 100}"#,
+        )
+        .unwrap();
+        let mut book = PriceBook::new(prices, dir.join("aliases.json"), 0.82, None, None, 50_000);
+        let mut parser = ChatParser::new();
+        parser.clock_override = Some((23, 59, 50));
+        let ev = parser.parse_frame(
+            &["23:59:40 Получен предмет: Зеркальный осколок".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1);
+        // OCR прочитал 00:00:05 как 00:20:40 (впереди на 21 минуту) — после
+        // полуночи это не должно стать новой границей и «съесть» реальные строки.
+        let lines = vec![
+            "00:20:40 Получен предмет: Зеркальный осколок".to_string(),
+            "00:00:05 Получен предмет: Северный мох".to_string(),
+        ];
+        let ev = parser.parse_frame(&lines, "Адамант", &mut book);
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert!(matches!(&ev[0], Event::Item(i) if i.name == "Северный мох"));
+        let ev = parser.parse_frame(
+            &["00:00:06 Получен предмет: Зеркальный осколок".to_string()],
+            "Адамант",
+            &mut book,
+        );
+        assert_eq!(ev.len(), 1, "после полуночной OCR-ошибки реальные строки принимаются");
+    }
+
+    #[test]
+    fn location_book_matches_reference_and_floors() {
+        let known = vec![
+            "Столица Варлон".to_string(),
+            "Мертвый город".to_string(),
+            "Адамант".to_string(),
+        ];
+        let reference: Vec<String> = [
+            "Заброшенные шахты. -1-й этаж",
+            "Заброшенные шахты. -2-й этаж",
+            "Заброшенные шахты. -3-й этаж",
+            "Пирамида. 1-й этаж",
+            "Пирамида. 2-й этаж",
+            "Варлон",
+            "Аранта",
+            "Скверна 1",
+            "Скверна 2",
+            "Мёртвый город",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut book = LocationBook::new(known);
+        book.set_reference(&reference);
+        assert_eq!(book.reference_len(), reference.len());
+        // OCR без слова «этаж» и с мусорным хвостом.
+        assert_eq!(
+            book.accept("Заброшенные шахты -3-Й 9").as_deref(),
+            Some("Заброшенные шахты. -3-й этаж")
+        );
+        assert_eq!(
+            book.accept("Заброшенные шахты -1-Й 9").as_deref(),
+            Some("Заброшенные шахты. -1-й этаж")
+        );
+        assert_eq!(book.accept("Пирамида 2-Й 9").as_deref(), Some("Пирамида. 2-й этаж"));
+        assert_eq!(
+            book.accept("Заброшенные шахты. -2-й этаж").as_deref(),
+            Some("Заброшенные шахты. -2-й этаж")
+        );
+        // Известные локации сохраняются (не подменяются эталоном «Варлон»).
+        assert_eq!(book.accept("Столица Варлон").as_deref(), Some("Столица Варлон"));
+        assert_eq!(book.accept("Мёртвый город").as_deref(), Some("Мертвый город"));
+        assert_eq!(book.accept("Адамант").as_deref(), Some("Адамант"));
+        assert_eq!(book.accept("Аранта").as_deref(), Some("Аранта"));
+        assert_eq!(book.accept("Скверна 1").as_deref(), Some("Скверна 1"));
+        // Числовые/короткие имена не подменяются эталонным фаззи.
+        assert_eq!(book.accept("Скверна 7"), None);
+        assert_eq!(book.accept("Скверна 8"), None);
+        let skipped = book.accept("Скверна");
+        assert_ne!(skipped.as_deref(), Some("Скверна 1"));
+        assert_eq!(book.accept("Ирис 2"), None);
+        // Мусор по-прежнему отбрасывается, чистое новое имя добавляется.
+        assert_eq!(book.accept("О"), None);
+        assert_eq!(book.accept("???"), None);
+        assert_eq!(book.accept("Sew Срхс"), None);
+        assert_eq!(book.accept("Новая пещера").as_deref(), Some("Новая пещера"));
+        // Короткие имена не уводятся фаззи в «Ирис».
+        let mut short = LocationBook::new(Vec::<String>::new());
+        short.set_reference(&["Ирис".to_string()]);
+        assert_ne!(short.accept("рис").as_deref(), Some("Ирис"));
+        assert_ne!(short.accept("Ири").as_deref(), Some("Ирис"));
+        assert_eq!(short.accept("Ирис").as_deref(), Some("Ирис"));
+    }
+
+    #[test]
+    fn location_book_known_locations_take_priority() {
+        let known = vec![
+            "Эльан".to_string(),
+            "Мертвый город".to_string(),
+            "Столица Варлон".to_string(),
+        ];
+        let reference: Vec<String> = ["Эльтан", "Мёртвый город", "Варлон"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut book = LocationBook::new(known);
+        book.set_reference(&reference);
+        // OCR-опечатка/латиница у известной локации остаётся известной, а не уходит в «Эльтан».
+        assert_eq!(book.accept("Эльанн").as_deref(), Some("Эльан"));
+        assert_eq!(book.accept("Эльaн").as_deref(), Some("Эльан"));
+        assert_eq!(book.accept("Эльан").as_deref(), Some("Эльан"));
+        assert_eq!(book.accept("Эльтан").as_deref(), Some("Эльтан"));
+        // ё в верхнем регистре и латинская o в известной локации.
+        assert_eq!(book.accept("МЁРТВЫЙ ГОРОД").as_deref(), Some("Мертвый город"));
+        assert_eq!(book.accept("Мёртвый гoрод").as_deref(), Some("Мертвый город"));
+        assert_eq!(book.accept("Столица Варлон").as_deref(), Some("Столица Варлон"));
+    }
+
+    #[test]
+    fn location_book_without_reference_behaves_as_before() {
+        let mut book = LocationBook::new(Vec::<String>::new());
+        assert_eq!(book.accept("Заброшенные шахты -3-Й 9"), None);
+        assert_eq!(book.accept("Новая локация").as_deref(), Some("Новая локация"));
+    }
+
+    #[test]
+    fn location_book_reads_locations_db() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("locations.db");
+        let mut book = LocationBook::new(Vec::<String>::new());
+        book.load_reference(&path);
+        assert_eq!(book.reference_len(), 223);
+        assert_eq!(
+            book.accept("Заброшенные шахты -3-Й 9").as_deref(),
+            Some("Заброшенные шахты. -3-й этаж")
+        );
+        assert_eq!(book.accept("Пирамида 1-Й 9").as_deref(), Some("Пирамида. 1-й этаж"));
+        assert_eq!(book.accept("Пирамида 2-Й 9").as_deref(), Some("Пирамида. 2-й этаж"));
+        assert_eq!(book.accept("Пирамида, 3-й этаж").as_deref(), Some("Пирамида, 3-й этаж"));
+        assert_eq!(book.accept("Пирамиды 0-Й 9").as_deref(), Some("Пирамиды. 0-й этаж"));
+        assert_eq!(book.accept("Пирамида 0-Й 9"), None);
+        assert_eq!(
+            book.accept("Особняк Кукольника 2-Й 9").as_deref(),
+            Some("Особняк Кукольника. 2-й этаж.")
+        );
+        assert_eq!(book.accept("Катакомбы 1-Й 9").as_deref(), Some("Катакомбы 1-й этаж"));
+        for n in 1..=6 {
+            let name = format!("Скверна {n}");
+            assert_eq!(book.accept(&name).as_deref(), Some(name.as_str()), "{name}");
+        }
+        for bad in ["Скверна 7", "Скверна 8", "Ирис 2", "Адамант 2", "О", "???", "Sew Срхс"] {
+            assert_eq!(book.accept(bad), None, "{bad}");
+        }
+        assert_ne!(book.accept("Скверна").as_deref(), Some("Скверна 1"));
+        assert_eq!(book.accept("Адамант").as_deref(), Some("Адамант"));
+        assert_eq!(book.accept("Столица Варлон").as_deref(), Some("Столица Варлон"));
+        assert_eq!(book.accept("Ирис").as_deref(), Some("Ирис"));
+    }
+}

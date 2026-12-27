@@ -1,0 +1,294 @@
+{
+ "prices": {
+  "Клык орка": 202,
+  "Северный мох": 101,
+  "Зеленый мох": 60,
+  "Морион": 9900,
+  "Ключ Каменный": 1500,
+  "Сердце Террана": 320,
+  "Корешок Эльтана": 45,
+  "Осколок хрустальной реки": 900,
+  "Карта: Огненный шар": 150000,
+  "Карта: Лёд": 100000
+ },
+ "aliases": {},
+ "cards": [
+  [
+   "Карта: Огненный шар",
+   2
+  ],
+  [
+   "Карта: Лёд",
+   3
+  ],
+  [
+   "Карта: Пустая",
+   0
+  ]
+ ],
+ "sign_price": 50000,
+ "threshold": 0.82,
+ "resolves": [
+  {
+   "query": "Морион",
+   "canonical": "Морион",
+   "price": 9900,
+   "ratio": 1.0,
+   "source": "exact",
+   "found": true
+  },
+  {
+   "query": "мОРИОН!",
+   "canonical": "Морион",
+   "price": 9900,
+   "ratio": 1.0,
+   "source": "exact",
+   "found": true
+  },
+  {
+   "query": "Мориоон",
+   "canonical": "Морион",
+   "price": 9900,
+   "ratio": 0.923,
+   "source": "fuzzy",
+   "found": true
+  },
+  {
+   "query": "Клык орка ООО",
+   "canonical": "Клык орка",
+   "price": 202,
+   "ratio": 0.818,
+   "source": "fuzzy",
+   "found": true
+  },
+  {
+   "query": "Клык орка и О",
+   "canonical": "Клык орка",
+   "price": 202,
+   "ratio": 0.818,
+   "source": "fuzzy",
+   "found": true
+  },
+  {
+   "query": "Клык орка И ож о",
+   "canonical": "Клык орка",
+   "price": 202,
+   "ratio": 0.72,
+   "source": "fuzzy",
+   "found": true
+  },
+  {
+   "query": "Зеленый мох. р о",
+   "canonical": "Зеленый мох",
+   "price": 60,
+   "ratio": 0.846,
+   "source": "fuzzy",
+   "found": true
+  },
+  {
+   "query": "Зеленый мох. о ии -",
+   "canonical": "Зеленый мох",
+   "price": 60,
+   "ratio": 0.815,
+   "source": "fuzzy",
+   "found": true
+  },
+  {
+   "query": "Северный мох 0 о",
+   "canonical": "Северный мох",
+   "price": 101,
+   "ratio": 0.857,
+   "source": "fuzzy",
+   "found": true
+  },
+  {
+   "query": "Супер меч дракона",
+   "canonical": "Супер меч дракона",
+   "price": null,
+   "ratio": 0.0,
+   "source": "none",
+   "found": false
+  },
+  {
+   "query": "Zm",
+   "canonical": "Zm",
+   "price": null,
+   "ratio": 0.0,
+   "source": "short",
+   "found": false
+  },
+  {
+   "query": "Карта: Лёд",
+   "canonical": "Карта: Лёд",
+   "price": 150000,
+   "ratio": 1.0,
+   "source": "card",
+   "found": true
+  },
+  {
+   "query": "Карта: Огненный шар",
+   "canonical": "Карта: Огненный шар",
+   "price": 150000,
+   "ratio": 1.0,
+   "source": "card",
+   "found": true
+  },
+  {
+   "query": "Карта: Пустая",
+   "canonical": "Карта: Пустая",
+   "price": null,
+   "ratio": 0.0,
+   "source": "none",
+   "found": false
+  },
+  {
+   "query": "",
+   "canonical": "",
+   "price": null,
+   "ratio": 0.0,
+   "source": "empty",
+   "found": false
+  },
+  {
+   "query": "   ",
+   "canonical": "   ",
+   "price": null,
+   "ratio": 0.0,
+   "source": "empty",
+   "found": false
+  },
+  {
+   "query": "Ключ (Каменный)",
+   "canonical": "Ключ Каменный",
+   "price": 1500,
+   "ratio": 1.0,
+   "source": "exact",
+   "found": true
+  }
+ ],
+ "price_of": [
+  {
+   "query": "Морион",
+   "price": 9900
+  },
+  {
+   "query": "морион",
+   "price": 9900
+  },
+  {
+   "query": "Карта: Лёд",
+   "price": 150000
+  },
+  {
+   "query": "Карта: Огненный шар",
+   "price": 150000
+  },
+  {
+   "query": "Карта: Пустая",
+   "price": null
+  },
+  {
+   "query": "нет такого",
+   "price": null
+  }
+ ],
+ "searches": [
+  {
+   "query": "мох",
+   "items": [
+    [
+     "Северный мох",
+     101
+    ],
+    [
+     "Зеленый мох",
+     60
+    ]
+   ]
+  },
+  {
+   "query": "мо",
+   "items": [
+    [
+     "Морион",
+     9900
+    ],
+    [
+     "Северный мох",
+     101
+    ],
+    [
+     "Зеленый мох",
+     60
+    ]
+   ]
+  },
+  {
+   "query": "карта",
+   "items": [
+    [
+     "Карта: Лёд",
+     150000
+    ],
+    [
+     "Карта: Огненный шар",
+     150000
+    ]
+   ]
+  },
+  {
+   "query": "",
+   "items": [
+    [
+     "Карта: Лёд",
+     150000
+    ],
+    [
+     "Карта: Огненный шар",
+     150000
+    ],
+    [
+     "Морион",
+     9900
+    ],
+    [
+     "Ключ Каменный",
+     1500
+    ],
+    [
+     "Осколок хрустальной реки",
+     900
+    ],
+    [
+     "Сердце Террана",
+     320
+    ],
+    [
+     "Клык орка",
+     202
+    ],
+    [
+     "Северный мох",
+     101
+    ],
+    [
+     "Зеленый мох",
+     60
+    ],
+    [
+     "Корешок Эльтана",
+     45
+    ]
+   ]
+  },
+  {
+   "query": "ключ",
+   "items": [
+    [
+     "Ключ Каменный",
+     1500
+    ]
+   ]
+  }
+ ]
+}

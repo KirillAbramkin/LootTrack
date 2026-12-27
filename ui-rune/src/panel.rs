@@ -1,0 +1,4587 @@
+//! Панель LootTrack: второе окно с полным набором функций старого Tkinter-UI.
+//!
+//! Разделы: неизвестные трофеи, база цен, история сессий, аналитика,
+//! настройки. Все правки уходят движку командами v2 с `id`; ответы `result`
+//! возвращаются в [`PanelState::apply_result`] и обновляют списки. Данные
+//! неизвестных берутся из снимка `stats` — движок сам присылает новый снимок
+//! после любой мутации.
+
+use std::collections::BTreeMap;
+use std::f32::consts::PI;
+
+use rune::tok::TextStyle;
+use rune::{Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use serde_json::{Value, json};
+
+use crate::hud;
+use crate::theme::Theme;
+
+pub const WIDTH: f32 = 860.0;
+pub const HEIGHT: f32 = 600.0;
+
+const BG: Color = Color { r: 0.05, g: 0.055, b: 0.07, a: 0.96 };
+const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 };
+const TEXT: Color = Color { r: 0.90, g: 0.91, b: 0.93, a: 1.0 };
+const DIM: Color = Color { r: 0.58, g: 0.61, b: 0.66, a: 1.0 };
+const GOLD: Color = Color { r: 0.91, g: 0.76, b: 0.35, a: 1.0 };
+const OK: Color = Color { r: 0.37, g: 0.82, b: 0.54, a: 1.0 };
+const DANGER: Color = Color { r: 0.86, g: 0.36, b: 0.36, a: 1.0 };
+const WARN: Color = Color { r: 0.88, g: 0.64, b: 0.23, a: 1.0 };
+const BTN_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 };
+const TRACK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 };
+
+const TITLE: TextStyle = TextStyle::new(15.0, 700.0);
+const SECTION: TextStyle = TextStyle::new(10.5, 600.0);
+const BODY: TextStyle = TextStyle::new(12.0, 400.0);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    Unknown,
+    Prices,
+    History,
+    Analytics,
+    Settings,
+}
+
+impl Default for Section {
+    fn default() -> Self {
+        Section::Unknown
+    }
+}
+
+impl Section {
+    pub const ALL: [Section; 5] = [
+        Section::Unknown,
+        Section::Prices,
+        Section::History,
+        Section::Analytics,
+        Section::Settings,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Unknown => "Неизвестные",
+            Section::Prices => "Цены",
+            Section::History => "Сессии",
+            Section::Analytics => "Аналитика",
+            Section::Settings => "Настройки",
+        }
+    }
+}
+
+/// Вкладка раздела «Настройки».
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SettingsTab {
+    #[default]
+    Basic,
+    Advanced,
+}
+
+impl SettingsTab {
+    pub const ALL: [SettingsTab; 2] = [SettingsTab::Basic, SettingsTab::Advanced];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            SettingsTab::Basic => "basic",
+            SettingsTab::Advanced => "advanced",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Basic => "Основные",
+            SettingsTab::Advanced => "Расширенные",
+        }
+    }
+}
+
+/// Подтверждение перед необратимым действием.
+#[derive(Clone, PartialEq)]
+pub enum ConfirmAction {
+    ClearUnknown,
+    ClearAliases,
+    ResetSettings,
+    DeletePrice(String),
+    DeleteSession(String),
+    ClearHistory,
+    RemoveUnknown(String),
+}
+
+/// Сортировка списка цен в разделе «Трофеи и цены».
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PriceSort {
+    /// Порядок движка (по цене ↓).
+    #[default]
+    Default,
+    PriceDesc,
+    PriceAsc,
+    NameAsc,
+}
+
+pub struct Confirm {
+    pub question: String,
+    pub action: ConfirmAction,
+}
+
+/// Строка истории неизвестных по сохранённым сессиям (`get_unknowns`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnknownHistoryRow {
+    pub name: String,
+    pub qty: i64,
+    pub last_date: String,
+    pub sessions: i64,
+}
+
+pub struct SessionRow {
+    pub file: String,
+    pub date: String,
+    pub total: i64,
+    /// Разбираются для деталей сессии и колонок таблицы.
+    #[allow(dead_code)]
+    pub gold: i64,
+    #[allow(dead_code)]
+    pub items_value: i64,
+    pub per_hour: i64,
+    pub seconds: i64,
+    pub location: String,
+}
+
+/// Строка таблицы предметов в окне сессии.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionItem {
+    pub name: String,
+    pub qty: i64,
+    /// Цена за штуку; None — цены нет (неизвестный предмет/старый журнал).
+    pub price: Option<i64>,
+    /// Суммарная стоимость позиции; None — цены нет.
+    pub total: Option<i64>,
+}
+
+/// Данные модального окна «Текущая сессия» / «Сохранённая сессия».
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionDetail {
+    pub title: String,
+    /// true — живая текущая сессия (обновляется из `stats`).
+    pub current: bool,
+    pub location: String,
+    pub seconds: i64,
+    pub total: i64,
+    pub gold: i64,
+    pub items_value: i64,
+    pub items: Vec<SessionItem>,
+    pub unknown: Vec<(String, i64)>,
+    /// Опыт и опыт в час; None — в старой сохранённой сессии полей нет.
+    pub exp: Option<i64>,
+    pub exp_per_hour: Option<i64>,
+    /// Убитые монстры (имя → количество), по убыванию количества; None — нет данных.
+    pub kills: Option<Vec<(String, i64)>>,
+}
+
+impl SessionDetail {
+    /// Сборка таблицы из снимка `stats` текущей сессии.
+    pub fn from_stats(stats: &crate::protocol::Stats) -> Self {
+        let values: BTreeMap<&str, i64> = stats
+            .item_values_map
+            .iter()
+            .map(|(name, value)| (name.as_str(), *value))
+            .collect();
+        let mut items: Vec<SessionItem> = stats
+            .items_map
+            .iter()
+            .filter(|(_, qty)| *qty > 0)
+            .map(|(name, qty)| {
+                let total = values.get(name.as_str()).copied();
+                let price = match total {
+                    Some(value) if *qty > 0 => Some(value / *qty),
+                    _ => None,
+                };
+                SessionItem {
+                    name: name.clone(),
+                    qty: *qty,
+                    price,
+                    total,
+                }
+            })
+            .collect();
+        sort_session_items(&mut items);
+        let mut unknown: Vec<(String, i64)> = stats
+            .unknown_map
+            .iter()
+            .filter(|(_, qty)| *qty > 0)
+            .map(|(name, qty)| (name.clone(), *qty))
+            .collect();
+        unknown.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut kills: Vec<(String, i64)> = stats
+            .kills
+            .iter()
+            .filter(|(_, qty)| *qty > 0)
+            .map(|(name, qty)| (name.clone(), *qty))
+            .collect();
+        kills.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        SessionDetail {
+            title: "Текущая сессия".to_string(),
+            current: true,
+            location: stats.location.clone(),
+            seconds: stats.elapsed,
+            total: stats.total,
+            gold: stats.gold,
+            items_value: stats.items_value,
+            items,
+            unknown,
+            exp: Some(stats.exp),
+            exp_per_hour: Some(stats.exp_rate),
+            kills: Some(kills),
+        }
+    }
+}
+
+fn sort_session_items(items: &mut [SessionItem]) {
+    items.sort_by(|a, b| {
+        b.total
+            .unwrap_or(0)
+            .cmp(&a.total.unwrap_or(0))
+            .then(b.qty.cmp(&a.qty))
+            .then(a.name.cmp(&b.name))
+    });
+}
+
+fn saved_session_title(session: &Value) -> String {
+    let date = session
+        .get("saved_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.len() >= 16)
+        .map(|s| s.chars().take(16).collect::<String>().replace('T', " "));
+    match date {
+        Some(date) => format!("Сохранённая сессия · {date}"),
+        None => "Сохранённая сессия".to_string(),
+    }
+}
+
+/// Разбор сохранённой сессии (`get_session`) в таблицу предметов и цен.
+/// Количество берётся из `items`/`unknown`, суммы — из `event_log` (тип
+/// `item`); старые сессии без журнала показывают позиции без цены.
+pub fn session_detail_from_payload(session: &Value) -> Option<SessionDetail> {
+    let obj = session.as_object()?;
+    let int = |key: &str| obj.get(key).and_then(Value::as_i64).unwrap_or(0);
+    let mut known: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let mut unknown_events: BTreeMap<String, i64> = BTreeMap::new();
+    if let Some(events) = obj.get("event_log").and_then(Value::as_array) {
+        for event in events {
+            let Some(kind) = event.get("type").and_then(Value::as_str) else { continue };
+            let Some(name) = event.get("name").and_then(Value::as_str) else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            let qty = event.get("quantity").and_then(Value::as_i64).unwrap_or(0);
+            match kind {
+                "item" => {
+                    let total = event.get("total").and_then(Value::as_i64).unwrap_or(0);
+                    let entry = known.entry(name.to_string()).or_insert((0, 0));
+                    entry.0 += qty;
+                    entry.1 += total;
+                }
+                "item_unknown" => {
+                    *unknown_events.entry(name.to_string()).or_insert(0) += qty;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut items: Vec<SessionItem> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    if let Some(counts) = obj.get("items").and_then(Value::as_object) {
+        for (name, qty_value) in counts {
+            let qty = qty_value.as_i64().unwrap_or(0);
+            if name.is_empty() || qty <= 0 {
+                continue;
+            }
+            seen.push(name.clone());
+            let (ev_qty, ev_total) = known.get(name).copied().unwrap_or((0, 0));
+            let price = if ev_qty > 0 { Some(ev_total / ev_qty) } else { None };
+            let total = if ev_qty > 0 { Some(ev_total) } else { None };
+            items.push(SessionItem {
+                name: name.clone(),
+                qty,
+                price,
+                total,
+            });
+        }
+    }
+    // Если журнал содержит предмет, которого почему-то нет в `items` — не теряем.
+    for (name, (ev_qty, ev_total)) in &known {
+        if seen.contains(name) || *ev_qty <= 0 {
+            continue;
+        }
+        items.push(SessionItem {
+            name: name.clone(),
+            qty: *ev_qty,
+            price: Some(ev_total / ev_qty),
+            total: Some(*ev_total),
+        });
+    }
+    sort_session_items(&mut items);
+    let mut unknown: Vec<(String, i64)> = Vec::new();
+    let mut seen_unknown: Vec<String> = Vec::new();
+    if let Some(counts) = obj.get("unknown").and_then(Value::as_object) {
+        for (name, qty_value) in counts {
+            let qty = qty_value.as_i64().unwrap_or(0);
+            if name.is_empty() || qty <= 0 {
+                continue;
+            }
+            seen_unknown.push(name.clone());
+            unknown.push((name.clone(), qty));
+        }
+    }
+    for (name, qty) in &unknown_events {
+        if *qty > 0 && !seen_unknown.contains(name) {
+            unknown.push((name.clone(), *qty));
+        }
+    }
+    unknown.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let location = obj
+        .get("location")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("неизвестно")
+        .to_string();
+    let seconds = int("elapsed_seconds");
+    let exp = obj.get("exp").and_then(Value::as_i64);
+    let exp_per_hour = obj.get("exp_per_hour").and_then(Value::as_i64).or_else(|| {
+        exp.map(|value| if seconds > 1 { (value as f64 / seconds as f64 * 3600.0) as i64 } else { 0 })
+    });
+    let kills = obj.get("kills").and_then(Value::as_object).map(|map| {
+        let mut rows: Vec<(String, i64)> = map
+            .iter()
+            .filter_map(|(name, qty)| {
+                let qty = qty.as_i64().unwrap_or(0);
+                if name.is_empty() || qty <= 0 {
+                    None
+                } else {
+                    Some((name.clone(), qty))
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        rows
+    });
+    Some(SessionDetail {
+        title: saved_session_title(session),
+        current: false,
+        location,
+        seconds,
+        total: int("total"),
+        gold: int("gold_picked"),
+        items_value: int("items_value"),
+        items,
+        unknown,
+        exp,
+        exp_per_hour,
+        kills,
+    })
+}
+
+pub struct AnalyticsData {
+    pub sessions: i64,
+    pub total: i64,
+    pub gold: i64,
+    pub items_value: i64,
+    pub seconds: i64,
+    pub per_hour: i64,
+    pub gold_per_hour: i64,
+    pub exp: i64,
+    pub exp_per_hour: i64,
+    pub kills: i64,
+    pub monsters: Vec<(String, i64)>,
+    pub locations: Vec<(String, i64, i64, i64, i64)>,
+    pub items: Vec<(String, i64, i64)>,
+    /// (подпись периода, итого, золото, секунды)
+    pub buckets: Vec<(String, i64, i64, i64)>,
+}
+
+#[derive(Default)]
+pub struct PanelState {
+    pub section: Section,
+    pub settings_tab: SettingsTab,
+    pub status: String,
+    pub error: String,
+    /// id команд, ожидающих ответа `result` (имя нужно для разбора ответа).
+    pub pending: Vec<(i64, String)>,
+    pub confirm: Option<Confirm>,
+
+    // Неизвестные.
+    pub sel_unknown: Option<String>,
+    pub unknown_target: TextEdit,
+    pub unknown_price: TextEdit,
+    /// История неизвестных по сохранённым сессиям (`get_unknowns`).
+    pub unknown_history: Vec<UnknownHistoryRow>,
+    /// Похожие предметы из базы цен (`get_price_suggestions`) для выбранного неизвестного.
+    pub unknown_suggestions: Vec<(String, i64)>,
+    // Цены.
+    pub price_query: TextEdit,
+    pub price_name: TextEdit,
+    pub price_value: TextEdit,
+    pub price_rows: Vec<(String, i64)>,
+    /// Сколько всего цен в базе и сколько показано в текущем ответе (`get_prices`).
+    pub price_total: i64,
+    pub price_shown: i64,
+    pub price_sort: PriceSort,
+    pub alias_rows: Vec<(String, String)>,
+    // История.
+    pub session_rows: Vec<SessionRow>,
+    /// Открытое модальное окно сессии (текущей или сохранённой).
+    pub session_view: Option<SessionDetail>,
+    // Аналитика.
+    pub analytics_days: TextEdit,
+    pub analytics_location: TextEdit,
+    pub analytics_group: String,
+    pub analytics_items: bool,
+    pub analytics_loc_pick: bool,
+    pub analytics_locations: Vec<String>,
+    pub analytics: Option<AnalyticsData>,
+    // Настройки.
+    pub cfg_interval: TextEdit,
+    pub cfg_autosave: TextEdit,
+    pub cfg_force_ocr: TextEdit,
+    pub cfg_loc_scan: TextEdit,
+    pub cfg_fuzzy: TextEdit,
+    /// Допуск Левенштейна `engine.fuzzy_max_distance` (0–2).
+    pub cfg_fuzzy_distance: TextEdit,
+    pub cfg_ocr_lang: TextEdit,
+    pub cfg_ocr_workers: TextEdit,
+    pub cfg_excluded: TextEdit,
+    pub cfg_card_sign_price: TextEdit,
+    pub cfg_volume: TextEdit,
+    pub cfg_fx_threshold: TextEdit,
+    pub cfg_fx_duration: TextEdit,
+    pub cfg_fx_intensity: TextEdit,
+    pub fx_monitor: usize,
+    pub fx_monitors: Vec<String>,
+    pub alert_tiers: Vec<(i64, String, String)>,
+    pub sounds: Vec<String>,
+    pub new_threshold: TextEdit,
+    pub new_sound: TextEdit,
+    pub new_animation: String,
+    /// Открытый модальный выбор: "sound" или "animation".
+    pub picker: Option<String>,
+    pub picker_filter: TextEdit,
+    /// Индекс редактируемого порога (None — добавление нового).
+    pub tier_edit: Option<usize>,
+    pub regions_text: String,
+    pub regions_check: String,
+    pub sound_preview: TextEdit,
+    /// Учёт опыта/убийств (`engine.exp_enabled`); по умолчанию включён.
+    pub cfg_exp_enabled: bool,
+    /// Показ строк опыта на HUD (`engine.exp_hud`); при выключенном учёте false.
+    pub cfg_exp_hud: bool,
+    /// Шаг мастера первого запуска; 0 — выключен.
+    pub wizard_step: u8,
+    pub wizard_done: bool,
+}
+
+fn num(v: &str) -> i64 {
+    let digits: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+    digits.parse().unwrap_or(0)
+}
+
+fn float_num(v: &str) -> f64 {
+    v.trim().parse().unwrap_or(0.0)
+}
+
+/// Форма слова для числа: 1 сессия, 2 сессии, 5 сессий.
+fn plural_form(n: i64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
+    let n = n.abs();
+    let tail = n % 100;
+    if (11..=14).contains(&tail) {
+        many
+    } else {
+        match n % 10 {
+            1 => one,
+            2..=4 => few,
+            _ => many,
+        }
+    }
+}
+
+/// Число с правильной формой слова: «1 сессия», «2 сессии», «5 сессий».
+fn plural(n: i64, one: &'static str, few: &'static str, many: &'static str) -> String {
+    format!("{n} {}", plural_form(n, one, few, many))
+}
+
+/// Допуск Левенштейна из поля настроек: 0–2; пусто/нечисло/вне диапазона → 2.
+fn fuzzy_distance_value(text: &str) -> i64 {
+    match text.trim().parse::<i64>() {
+        Ok(n) if (0..=2).contains(&n) => n,
+        _ => 2,
+    }
+}
+
+/// Список мирных локаций: через запятую, без пустых и повторов.
+/// Нормализует поле «Экземпляры OCR» в значение settings.json: `"auto"`
+/// (для пустого/некорректного/auto) или целое 1..5.
+fn ocr_workers_value(text: &str) -> Value {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return json!("auto");
+    }
+    match trimmed.parse::<i64>() {
+        Ok(n) if (1..=5).contains(&n) => json!(n),
+        _ => json!("auto"),
+    }
+}
+
+fn split_locations(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split(',') {
+        let name = part.trim();
+        let key = name.to_lowercase();
+        if !name.is_empty()
+            && !out
+                .iter()
+                .any(|existing: &String| existing.to_lowercase() == key)
+        {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Отправка команды движку; id запоминается для разбора ответа.
+pub fn request(s: &mut crate::hud::State, name: &str, data: Option<Value>) {
+    match crate::send_cmd(name, data) {
+        Some(id) => s.panel.pending.push((id, name.to_string())),
+        None => s.panel.error = "движок не запущен".to_string(),
+    }
+}
+
+/// Открывает панель с модальным окном «Текущая сессия» по последнему снимку
+/// `stats` (кнопка «Предметы» на HUD). Дальше окно обновляется на каждом `stats`.
+pub fn open_current(s: &mut crate::hud::State) {
+    s.panel.session_view = Some(SessionDetail::from_stats(&s.stats));
+    crate::open_panel();
+}
+
+/// Переключение раздела: заодно запрашиваем свежие данные, если они нужны.
+pub fn select(s: &mut crate::hud::State, section: Section) {
+    s.panel.section = section;
+    s.panel.error.clear();
+    s.panel.status.clear();
+    s.panel.confirm = None;
+    s.panel.session_view = None;
+    if section == Section::Settings {
+        s.panel.settings_tab = SettingsTab::Basic;
+    }
+    match section {
+        Section::Prices => {
+            let query = s.panel.price_query.text.clone();
+            // Вся база: в ней уже сотни трофеев, поиск сузит список.
+            request(s, "get_prices", Some(json!({ "query": query, "limit": 2000 })));
+        }
+        Section::History => {
+            request(s, "get_sessions", None);
+        }
+        Section::Analytics => {
+            let days = num(&s.panel.analytics_days.text);
+            let group = if s.panel.analytics_group.is_empty() {
+                "month".to_string()
+            } else {
+                s.panel.analytics_group.clone()
+            };
+            let location = s.panel.analytics_location.text.trim().to_string();
+            request(
+                s,
+                "get_analytics",
+                Some(json!({ "days": days, "group": group, "location": location })),
+            );
+        }
+        Section::Settings => {
+            request(s, "get_settings", None);
+            request(s, "get_regions", None);
+        }
+        Section::Unknown => {
+            request(s, "get_unknowns", None);
+        }
+    }
+}
+
+/// Разбор ответа `get_prices`: (строки, всего в базе, показано).
+fn parse_price_response(data: &Value) -> (Vec<(String, i64)>, i64, i64) {
+    let rows = data
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let row = row.as_array()?;
+                    let name = row.first()?.as_str()?;
+                    let price = row.get(1).and_then(Value::as_i64).unwrap_or(0);
+                    Some((name.to_string(), price))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let shown = data
+        .get("shown")
+        .and_then(Value::as_i64)
+        .unwrap_or(rows.len() as i64);
+    let total = data
+        .get("total")
+        .and_then(Value::as_i64)
+        .unwrap_or(shown)
+        .max(shown);
+    (rows, total, shown)
+}
+
+/// Разбор ответа `get_price_suggestions`.
+fn parse_price_suggestions(data: &Value) -> Vec<(String, i64)> {
+    data.get("items")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let row = row.as_array()?;
+                    let name = row.first()?.as_str()?;
+                    if name.is_empty() {
+                        return None;
+                    }
+                    let price = row.get(1).and_then(Value::as_i64).unwrap_or(0);
+                    Some((name.to_string(), price))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Сортировка списка цен для отображения (не меняет данные движка).
+fn sort_price_rows(rows: &[(String, i64)], sort: PriceSort) -> Vec<(String, i64)> {
+    let mut out = rows.to_vec();
+    match sort {
+        PriceSort::Default => {}
+        PriceSort::PriceDesc => out.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then(a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+                .then(a.0.cmp(&b.0))
+        }),
+        PriceSort::PriceAsc => out.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then(a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+                .then(a.0.cmp(&b.0))
+        }),
+        PriceSort::NameAsc => out.sort_by(|a, b| {
+            a.0.to_lowercase()
+                .cmp(&b.0.to_lowercase())
+                .then(b.1.cmp(&a.1))
+                .then(a.0.cmp(&b.0))
+        }),
+    }
+    out
+}
+
+fn parse_session_rows(data: &Value) -> Vec<SessionRow> {
+    data.get("history")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|entry| {
+                    let obj = entry.as_object()?;
+                    let field = |key: &str| obj.get(key).and_then(Value::as_i64).unwrap_or(0);
+                    let str_field = |key: &str| {
+                        obj.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+                    };
+                    Some(SessionRow {
+                        file: str_field("file"),
+                        date: str_field("date"),
+                        total: field("total"),
+                        gold: field("gold_picked"),
+                        items_value: field("items_value"),
+                        per_hour: field("per_hour"),
+                        seconds: field("duration_seconds"),
+                        location: str_field("location"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_unknown_history(data: &Value) -> Vec<UnknownHistoryRow> {
+    data.get("history")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let name = row.get("name").and_then(Value::as_str)?;
+                    if name.is_empty() {
+                        return None;
+                    }
+                    Some(UnknownHistoryRow {
+                        name: name.to_string(),
+                        qty: row.get("qty").and_then(Value::as_i64).unwrap_or(0),
+                        last_date: row
+                            .get("last_date")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        sessions: row.get("sessions").and_then(Value::as_i64).unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_analytics(data: &Value) -> AnalyticsData {
+    let field = |key: &str| data.get(key).and_then(Value::as_i64).unwrap_or(0);
+    let locations = data
+        .get("locations")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let obj = row.as_object()?;
+                    let num = |key: &str| obj.get(key).and_then(Value::as_i64).unwrap_or(0);
+                    Some((
+                        obj.get("location").and_then(Value::as_str).unwrap_or_default().to_string(),
+                        num("seconds"),
+                        num("total"),
+                        num("gold"),
+                        num("items_value"),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let items = data
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let row = row.as_array()?;
+                    let name = row.first()?.as_str()?;
+                    Some((
+                        name.to_string(),
+                        row.get(1).and_then(Value::as_i64).unwrap_or(0),
+                        row.get(2).and_then(Value::as_i64).unwrap_or(0),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let buckets = data
+        .get("buckets")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let obj = row.as_object()?;
+                    Some((
+                        obj.get("label").and_then(Value::as_str).unwrap_or_default().to_string(),
+                        obj.get("total").and_then(Value::as_i64).unwrap_or(0),
+                        obj.get("gold").and_then(Value::as_i64).unwrap_or(0),
+                        obj.get("seconds").and_then(Value::as_i64).unwrap_or(0),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let monsters = data
+        .get("monsters")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let row = row.as_array()?;
+                    let name = row.first()?.as_str()?;
+                    Some((name.to_string(), row.get(1).and_then(Value::as_i64).unwrap_or(0)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    AnalyticsData {
+        sessions: field("sessions"),
+        total: field("total"),
+        gold: field("gold"),
+        items_value: field("items_value"),
+        seconds: field("seconds"),
+        per_hour: field("per_hour"),
+        gold_per_hour: field("gold_per_hour"),
+        exp: field("exp"),
+        exp_per_hour: field("exp_per_hour"),
+        kills: field("kills"),
+        monsters,
+        locations,
+        items,
+        buckets,
+    }
+}
+
+/// Заполняет поля настроек из вложенного словаря `settings`.
+fn apply_settings_fields(p: &mut PanelState, settings: &Value) {
+    let engine = settings.get("engine");
+    let field = |key: &str| {
+        engine
+            .and_then(|e| e.get(key))
+            .and_then(Value::as_f64)
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    };
+    p.cfg_interval.text = field("interval");
+    p.cfg_autosave.text = field("autosave_seconds");
+    p.cfg_force_ocr.text = field("force_ocr_seconds");
+    p.cfg_loc_scan.text = field("location_scan_seconds");
+    p.cfg_fuzzy.text = field("fuzzy_threshold");
+    p.cfg_fuzzy_distance.text = engine
+        .and_then(|e| e.get("fuzzy_max_distance"))
+        .and_then(Value::as_i64)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "2".to_string());
+    p.cfg_ocr_lang.text = engine
+        .and_then(|e| e.get("ocr_lang"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    p.cfg_ocr_workers.text = match engine.and_then(|e| e.get("ocr_workers")) {
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Number(value)) => value.to_string(),
+        _ => "auto".to_string(),
+    };
+    p.cfg_excluded.text = engine
+        .and_then(|e| e.get("excluded_locations"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    p.cfg_card_sign_price.text = hud::money(
+        settings
+            .get("cards")
+            .and_then(|c| c.get("sign_price"))
+            .and_then(Value::as_i64)
+            .unwrap_or(50_000),
+    );
+    let volume = settings
+        .get("alerts")
+        .and_then(|a| a.get("volume"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.8);
+    p.cfg_volume.text = format!("{:.0}", volume * 100.0);
+    let fx = settings.get("fx");
+    let fx_num = |key: &str, default: f64| {
+        fx.and_then(|value| value.get(key))
+            .and_then(Value::as_f64)
+            .unwrap_or(default)
+    };
+    p.cfg_fx_threshold.text = hud::money(fx_num("threshold", 0.0) as i64);
+    p.cfg_fx_duration.text = format!("{:.1}", fx_num("duration_seconds", 2.2));
+    p.cfg_fx_intensity.text = format!("{:.0}", fx_num("intensity", 1.0) * 100.0);
+    p.fx_monitor = fx
+        .and_then(|value| value.get("monitor"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let exp_enabled = engine
+        .and_then(|e| e.get("exp_enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let exp_hud = engine
+        .and_then(|e| e.get("exp_hud"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    p.cfg_exp_enabled = exp_enabled;
+    p.cfg_exp_hud = exp_enabled && exp_hud;
+    p.fx_monitors = crate::monitor_labels();
+    p.wizard_done = settings
+        .get("wizard")
+        .and_then(|value| value.get("done"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    p.alert_tiers = settings
+        .get("alerts")
+        .and_then(|a| a.get("tiers"))
+        .and_then(Value::as_array)
+        .map(|tiers| {
+            tiers
+                .iter()
+                .map(|tier| {
+                    (
+                        tier.get("threshold").and_then(Value::as_i64).unwrap_or(0),
+                        tier.get("sound").and_then(Value::as_str).unwrap_or_default().to_string(),
+                        tier.get("animation").and_then(Value::as_str).unwrap_or("none").to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+}
+
+fn apply_regions(p: &mut PanelState, data: &Value) {
+    let title = data.get("window_title").and_then(Value::as_str).unwrap_or_default();
+    let size = data
+        .get("client_size")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|v| v.as_i64().unwrap_or(0).to_string())
+                .collect::<Vec<_>>()
+                .join("×")
+        })
+        .unwrap_or_default();
+    let rect = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| v.as_i64().unwrap_or(0).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_else(|| "не задана".to_string())
+    };
+    p.regions_text = format!(
+        "окно: {title}\nразмер: {size}\nчат: {}\nлокация: {}\nопыт: {}",
+        rect("chat"),
+        rect("location"),
+        rect("exp")
+    );
+    let has_chat = data.get("chat").map(|value| !value.is_null()).unwrap_or(false);
+    let has_location = data
+        .get("location")
+        .map(|value| !value.is_null())
+        .unwrap_or(false);
+    if (!has_chat || !has_location) && !p.wizard_done && p.wizard_step == 0 {
+        // Областей нет — ведём пользователя по шагам, но не блокируем игру.
+        p.wizard_step = 1;
+        p.settings_tab = SettingsTab::Basic;
+        p.section = Section::Settings;
+        crate::open_panel();
+    }
+}
+
+impl PanelState {
+    /// Разбор ответа `result`: ошибка в строку статуса, данные — в списки раздела.
+    pub fn apply_result(&mut self, id: i64, ok: bool, data: &Value, error: &str) {
+        let cmd = self
+            .pending
+            .iter()
+            .position(|(pid, _)| *pid == id)
+            .map(|i| self.pending.remove(i).1)
+            .unwrap_or_else(|| "команда".to_string());
+        if !ok {
+            self.status.clear();
+            self.error = format!("{}: {error}", display_cmd(&cmd));
+            return;
+        }
+        self.error.clear();
+        self.status = match cmd.as_str() {
+            "set_price" => "цена сохранена".to_string(),
+            "delete_price" => "цена удалена".to_string(),
+            "get_prices_after_set" => "цена сохранена".to_string(),
+            "get_prices_after_delete" => "цена удалена".to_string(),
+            "bind_price" => "цена привязана".to_string(),
+            "set_alias" => "синоним сохранён".to_string(),
+            "clear_aliases" => "синонимы очищены".to_string(),
+            "remove_unknown" => "трофей убран из неизвестных".to_string(),
+            "clear_unknown" => "неизвестные очищены".to_string(),
+            "set_settings" => "настройки сохранены".to_string(),
+            "reset_settings" => "настройки сброшены".to_string(),
+            _ => String::new(),
+        };
+        match cmd.as_str() {
+            "get_unknowns" => self.unknown_history = parse_unknown_history(data),
+            "get_price_suggestions" => self.unknown_suggestions = parse_price_suggestions(data),
+            "get_prices" | "get_prices_after_set" | "get_prices_after_delete" => {
+                let (rows, total, shown) = parse_price_response(data);
+                self.price_rows = rows;
+                self.price_total = total;
+                self.price_shown = shown;
+            }
+            "get_aliases" => {
+                self.alias_rows = data
+                    .get("aliases")
+                    .and_then(Value::as_object)
+                    .map(|obj| {
+                        obj.iter()
+                            .map(|(k, v)| {
+                                (k.clone(), v.as_str().unwrap_or_default().to_string())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+            "get_sessions" => self.session_rows = parse_session_rows(data),
+            "get_session" => {
+                self.session_view = data.get("session").and_then(session_detail_from_payload);
+            }
+            "get_analytics" => {
+                self.analytics_locations = data
+                    .get("locations")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(|row| {
+                                row.get("location")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.analytics = Some(parse_analytics(data));
+            }
+            "get_settings" => {
+                if let Some(sounds) = data.get("sounds").and_then(Value::as_array) {
+                    self.sounds = sounds
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                }
+                if let Some(settings) = data.get("settings") {
+                    apply_settings_fields(self, settings);
+                }
+            }
+            "get_regions" => apply_regions(self, data),
+            "pick_regions" => {
+                // Picker сохранил области: сразу подтягиваем их в мастер.
+                request_state(self, "get_regions");
+            }
+            "set_price" => {
+                if let Some(name) = data.get("name").and_then(Value::as_str) {
+                    let price = data.get("price").and_then(Value::as_i64).unwrap_or(0);
+                    if !self.price_query.text.trim().is_empty() {
+                        // Активный поиск: не вставляем строку вручную (она может не
+                        // соответствовать запросу) — перечитываем список и счётчики.
+                        self.queue_follow_up(
+                            "get_prices",
+                            "get_prices_after_set",
+                            Some(json!({ "query": self.price_query.text, "limit": 2000 })),
+                        );
+                    } else {
+                        let existed = self
+                            .price_rows
+                            .iter()
+                            .any(|(existing, _)| existing.eq_ignore_ascii_case(name));
+                        if let Some(row) = self
+                            .price_rows
+                            .iter_mut()
+                            .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+                        {
+                            row.1 = price;
+                        } else {
+                            self.price_rows.insert(0, (name.to_string(), price));
+                        }
+                        if existed {
+                            if self.price_total == 0 && self.price_shown > 0 {
+                                self.price_total = self.price_shown;
+                            }
+                        } else {
+                            self.price_total = self.price_total.max(0) + 1;
+                            self.price_shown = self.price_rows.len() as i64;
+                        }
+                    }
+                }
+            }
+            "delete_price" => {
+                if let Some(name) = data.get("deleted").and_then(Value::as_str) {
+                    let before = self.price_rows.len();
+                    self.price_rows.retain(|(existing, _)| existing != name);
+                    if self.price_rows.len() < before {
+                        self.price_shown = self.price_rows.len() as i64;
+                        self.price_total = (self.price_total - 1).max(0);
+                    }
+                    // Сверяем список и счётчики с движком после успешного удаления.
+                    self.queue_follow_up(
+                        "get_prices",
+                        "get_prices_after_delete",
+                        Some(json!({ "query": self.price_query.text, "limit": 2000 })),
+                    );
+                }
+            }
+            "delete_session" => {
+                if data.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
+                    // Список сессий обновляем только после успешного удаления.
+                    self.queue_follow_up("get_sessions", "get_sessions", None);
+                }
+            }
+            "clear_history" => {
+                self.queue_follow_up("get_sessions", "get_sessions", None);
+            }
+            "export_session" => {
+                let path = data.get("path").and_then(Value::as_str).unwrap_or("");
+                self.status = if path.is_empty() {
+                    "сессия экспортирована".to_string()
+                } else {
+                    format!("сессия экспортирована: {path}")
+                };
+            }
+            "check_regions" => {
+                let chat = data
+                    .get("chat")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    })
+                    .unwrap_or_default();
+                let location = data
+                    .get("location")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let exp = data
+                    .get("exp")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    })
+                    .unwrap_or_default();
+                self.regions_check = format!(
+                    "чат: {}\nлокация: {}\nопыт: {}",
+                    if chat.is_empty() { "пусто" } else { &chat },
+                    if location.is_empty() { "пусто" } else { &location },
+                    if exp.is_empty() { "пусто" } else { &exp }
+                );
+            }
+            "set_settings" | "reset_settings" => {
+                if let Some(settings) = data.get("settings") {
+                    apply_settings_fields(self, settings);
+                }
+                let threshold = num(&self.cfg_fx_threshold.text);
+                let duration = float_num(&self.cfg_fx_duration.text) as f32;
+                let intensity = (float_num(&self.cfg_fx_intensity.text) / 100.0) as f32;
+                crate::apply_fx_settings(threshold, duration, intensity, self.fx_monitor);
+                if !self.wizard_done && self.wizard_step == 0 {
+                    request_state(self, "get_regions");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Кнопка подтверждения модалки.
+    pub fn confirm_pressed(&mut self) {
+        apply_confirm_state(self);
+    }
+
+    /// Отложенная команда после успешной мутации (с именем для статуса).
+    /// Без движка молча пропускается: ошибка мутации/статус не затираются.
+    fn queue_follow_up(&mut self, cmd: &str, pending_name: &str, data: Option<Value>) {
+        if let Some(id) = crate::send_cmd(cmd, data) {
+            self.pending.push((id, pending_name.to_string()));
+        }
+    }
+}
+
+/// Настоящее имя команды для текста ошибки: служебные отложенные запросы
+/// `get_prices_after_*` — это та же команда `get_prices`.
+fn display_cmd(cmd: &str) -> &str {
+    match cmd {
+        "get_prices_after_set" | "get_prices_after_delete" => "get_prices",
+        other => other,
+    }
+}
+
+/// Команда и данные, которые отправляет подтверждение модалки.
+fn confirm_action_request(action: &ConfirmAction) -> (&'static str, Option<Value>) {
+    match action {
+        ConfirmAction::ClearUnknown => ("clear_unknown", None),
+        ConfirmAction::ClearAliases => ("clear_aliases", None),
+        ConfirmAction::ResetSettings => ("reset_settings", None),
+        ConfirmAction::DeletePrice(name) => ("delete_price", Some(json!({ "name": name }))),
+        ConfirmAction::DeleteSession(file) => ("delete_session", Some(json!({ "file": file }))),
+        ConfirmAction::ClearHistory => ("clear_history", None),
+        ConfirmAction::RemoveUnknown(name) => ("remove_unknown", Some(json!({ "name": name }))),
+    }
+}
+
+fn apply_confirm_state(p: &mut PanelState) {
+    let Some(action) = p.confirm.take().map(|c| c.action) else { return };
+    let (name, data) = confirm_action_request(&action);
+    // Обновление списков уходит только после успешного result мутации.
+    request_state_data(p, name, data);
+}
+
+fn request_state(p: &mut PanelState, name: &str) {
+    request_state_data(p, name, None);
+}
+
+fn request_state_data(p: &mut PanelState, name: &str, data: Option<Value>) {
+    if let Some(id) = crate::send_cmd(name, data) {
+        p.pending.push((id, name.to_string()));
+    } else {
+        p.error = "движок не запущен".to_string();
+    }
+}
+
+fn btn(key: &str, label: &str, color: Color) -> El {
+    el()
+        .key(key)
+        .label(label)
+        .help(label)
+        .role("button")
+        .focusable(true)
+        .h(28.0)
+        .padding(8.0)
+        .radius(9.0)
+        .fill(CARD).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.20 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.04 })
+        .hover(BTN_HOVER)
+        .child(text(label).font(SECTION).color(color))
+}
+
+fn field(key: &str, edit: &TextEdit, width: f32) -> El {
+    text_input(edit, BODY)
+        .key(key)
+        .single_line()
+        .w(width)
+        .h(30.0)
+        .fill(CARD).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
+        .radius(6.0)
+        .padding(6.0)
+}
+
+type State = crate::hud::State;
+
+fn section_title(title: &str) -> El {
+    text(title.to_string()).font(SECTION).color(DIM)
+}
+
+fn empty_state(message: &str) -> El {
+    col()
+        .w_full()
+        .padding(14.0)
+        .items_center()
+        .child(text(message.to_string()).font(BODY).color(DIM))
+}
+
+fn panel_card(key: &str, title: &str, children: Vec<El>) -> El {
+    let mut card = col()
+        .key(key)
+        .w_full()
+        .gap(8.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(CARD).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.05 })
+        .child(section_title(title));
+    for child in children {
+        card.push_child(child);
+    }
+    card
+}
+
+/// Шапка таблицы: `None` — колонка растягивается, `Some(w)` — фиксированная ширина.
+fn table_header(key: &str, cells: Vec<(&str, Option<f32>)>) -> El {
+    let mut header = row().key(key).w_full().gap(6.0).padding(4.0);
+    for (label, width) in cells {
+        let cell = text(label.to_string()).font(SECTION).color(DIM);
+        header.push_child(match width {
+            Some(w) => cell.w(w).justify_end(),
+            None => cell.grow(1.0),
+        });
+    }
+    header
+}
+
+fn small_btn(key: &str, label: &str, color: Color) -> El {
+    btn(key, label, color).h(24.0).padding(5.0)
+}
+
+/// Выбор неизвестного трофея: цель по умолчанию и запрос подсказок похожих
+/// предметов из базы цен.
+fn pick_unknown(s: &mut State, name: &str) {
+    s.panel.sel_unknown = Some(name.to_string());
+    if s.panel.unknown_target.text.trim().is_empty() {
+        s.panel.unknown_target.text = name.to_string();
+    }
+    s.panel.unknown_suggestions.clear();
+    request(s, "get_price_suggestions", Some(json!({ "name": name })));
+}
+
+fn unknown_view(s: &State) -> El {
+    let p = &s.panel;
+    let mut root = col().key("unknown-section").gap(8.0);
+    root.push_child(section_title("ТЕКУЩАЯ СЕССИЯ"));
+    root.push_child(
+        text(format!(
+            "Не опознано: {} шт · {}",
+            s.stats.unknown_count,
+            plural(s.stats.unknown_names, "наименование", "наименования", "наименований")
+        ))
+        .font(BODY)
+        .color(TEXT)
+        .key("unknown-current-count"),
+    );
+    if s.stats.unknown_map.is_empty() && p.sel_unknown.is_none() {
+        root.push_child(empty_state("Текущих неизвестных нет — все трофеи распознаны"));
+    }
+    for (name, qty) in &s.stats.unknown_map {
+        let name_pick = name.clone();
+        let name_del = name.clone();
+        let name_question = name.clone();
+        root.push_child(
+            row()
+                .key(format!("unknown-row-{name}"))
+                .w_full()
+                .gap(8.0)
+                .padding(4.0)
+                .items_center()
+                .child(text(format!("{name} ×{qty}")).font(BODY).color(TEXT).grow(1.0))
+                .child(
+                    small_btn(&format!("unknown-pick-{name}"), "Выбрать", DIM)
+                        .help("Открыть быструю привязку и подсказки похожих предметов")
+                        .on_press(move |s: &mut State| pick_unknown(s, &name_pick)),
+                )
+                .child(
+                    small_btn(&format!("unknown-del-{name}"), "Убрать", DANGER)
+                        .help("Убрать трофей из неизвестных текущей сессии (с подтверждением)")
+                        .on_press(move |s: &mut State| {
+                            s.panel.confirm = Some(Confirm {
+                                question: format!(
+                                    "Убрать «{name_question}» из неизвестных текущей сессии?"
+                                ),
+                                action: ConfirmAction::RemoveUnknown(name_del.clone()),
+                            });
+                        }),
+                ),
+        );
+    }
+    if let Some(sel) = p.sel_unknown.clone() {
+        let mut bind = col()
+            .key("unknown-bind")
+            .gap(8.0)
+            .padding(10.0)
+            .radius(10.0)
+            .fill(CARD).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
+            .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.18 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.04 })
+            .child(text(format!("Выбрано: {sel}")).font(SECTION).color(GOLD))
+            .child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(section_title("Цель"))
+                    .child(field("unknown-target", &p.unknown_target, 200.0).on_edit(|s: &mut State| &mut s.panel.unknown_target))
+                    .child(section_title("Цена"))
+                    .child(field("unknown-price", &p.unknown_price, 100.0).on_edit(|s: &mut State| {
+                        hud::format_money_input(&mut s.panel.unknown_price);
+                        &mut s.panel.unknown_price
+                    })),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        btn("unknown-bind-price", "Привязать цену", OK)
+                            .help("Назначить цену и превратить трофей в опознанный")
+                            .on_press({
+                                let sel = sel.clone();
+                                move |s: &mut State| {
+                                    let target = s.panel.unknown_target.text.trim();
+                                    // Пустая цель = привязать цену к самому трофею.
+                                    let canonical = if target.is_empty() {
+                                        sel.clone()
+                                    } else {
+                                        target.to_string()
+                                    };
+                                    request(
+                                        s,
+                                        "bind_price",
+                                        Some(json!({
+                                            "raw": sel.clone(),
+                                            "canonical": canonical,
+                                            "price": num(&s.panel.unknown_price.text),
+                                        })),
+                                    );
+                                }
+                            }),
+                    )
+                    .child(
+                        btn("unknown-alias", "Синоним в базу", OK)
+                            .help("Запомнить написание как синоним существующего предмета")
+                            .on_press({
+                                let sel = sel.clone();
+                                move |s: &mut State| {
+                                    request(
+                                        s,
+                                        "set_alias",
+                                        Some(json!({ "raw": sel, "target": s.panel.unknown_target.text.trim() })),
+                                    )
+                                }
+                            }),
+                    )
+                    .child(
+                        btn("unknown-unpick", "Снять выбор", DIM).on_press(|s: &mut State| {
+                            s.panel.sel_unknown = None;
+                            s.panel.unknown_suggestions.clear();
+                        }),
+                    ),
+            );
+        bind = bind.child(section_title("ПОХОЖИЕ В БАЗЕ ЦЕН"));
+        if p.unknown_suggestions.is_empty() {
+            bind = bind.child(
+                text("Похожих предметов не найдено — введите цель вручную")
+                    .font(SECTION)
+                    .color(DIM),
+            );
+        } else {
+            let mut list = col().key("unknown-suggestions").gap(4.0).w_full();
+            for (i, (name, price)) in p.unknown_suggestions.iter().enumerate() {
+                let name_click = name.clone();
+                let price_click = *price;
+                list.push_child(
+                    btn(
+                        &format!("unknown-suggest-{i}"),
+                        &format!("{name} — {}", hud::money(*price)),
+                        TEXT,
+                    )
+                    .help("Подставить имя и цену в форму привязки")
+                    .on_press(move |s: &mut State| {
+                        s.panel.unknown_target.text = name_click.clone();
+                        if price_click > 0 {
+                            s.panel.unknown_price.text = hud::money(price_click);
+                        }
+                    }),
+                );
+            }
+            bind = bind.child(list);
+        }
+        root.push_child(bind);
+    }
+    root.push_child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                btn("unknown-clear", "Очистить все", DANGER)
+                    .help("Убрать все неизвестные трофеи из текущей сессии")
+                    .on_press(|s: &mut State| {
+                        s.panel.confirm = Some(Confirm {
+                            question: "Убрать все неизвестные трофеи из текущей сессии?".to_string(),
+                            action: ConfirmAction::ClearUnknown,
+                        });
+                    }),
+            ),
+    );
+
+    // Исторические неизвестные по сохранённым сессиям — ниже текущих.
+    let history_qty: i64 = p.unknown_history.iter().map(|row| row.qty).sum();
+    let mut card = panel_card(
+        "unknown-history-card",
+        "ИСТОРИЯ НЕИЗВЕСТНЫХ",
+        vec![
+            text(format!(
+                "{} · {} шт",
+                plural(
+                    p.unknown_history.len() as i64,
+                    "наименование",
+                    "наименования",
+                    "наименований"
+                ),
+                history_qty
+            ))
+            .font(SECTION)
+            .color(DIM)
+            .key("unknown-history-title"),
+        ],
+    );
+    if p.unknown_history.is_empty() {
+        card.push_child(empty_state("Сохранённых неизвестных пока нет"));
+    }
+    for row_data in &p.unknown_history {
+        let name = row_data.name.clone();
+        let name_pick = row_data.name.clone();
+        let last = if row_data.last_date.is_empty() {
+            "—".to_string()
+        } else {
+            row_data.last_date.clone()
+        };
+        card.push_child(
+            row()
+                .key(format!("unknown-history-{name}"))
+                .w_full()
+                .gap(8.0)
+                .padding(4.0)
+                .items_center()
+                .child(text(format!("{name} ×{}", row_data.qty)).font(BODY).color(TEXT))
+                .child(
+                    text(format!(
+                        "{} · последняя: {last}",
+                        plural(row_data.sessions, "сессия", "сессии", "сессий")
+                    ))
+                    .font(SECTION)
+                    .color(DIM),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    small_btn(&format!("unknown-history-pick-{name}"), "Выбрать", DIM)
+                        .help("Выбрать для быстрой привязки")
+                        .on_press(move |s: &mut State| pick_unknown(s, &name_pick)),
+                ),
+        );
+    }
+    root.push_child(card);
+    root
+}
+
+fn prices_view(s: &State) -> El {
+    let p = &s.panel;
+    let rows = sort_price_rows(&p.price_rows, p.price_sort);
+    let query = p.price_query.text.trim().to_string();
+    let shown = p.price_shown.max(rows.len() as i64).max(0);
+    let total = p.price_total.max(shown);
+    let count_text = if total == 0 && query.is_empty() {
+        "База цен пуста".to_string()
+    } else if query.is_empty() {
+        format!("Найдено: {shown} из {total}")
+    } else {
+        format!("Найдено: {shown} из {total} по запросу «{query}»")
+    };
+    let mut root = col().key("prices-section").gap(8.0);
+    root.push_child(panel_card(
+        "prices-search-card",
+        "ПОИСК ПО ТРОФЕЯМ",
+        vec![
+            row()
+                .key("prices-search")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    field("price-query", &p.price_query, 260.0).on_edit(|s: &mut State| {
+                        // Поиск на лету: фильтруем по мере ввода.
+                        let query = s.panel.price_query.text.clone();
+                        request(
+                            s,
+                            "get_prices",
+                            Some(json!({ "query": query, "limit": 2000 })),
+                        );
+                        &mut s.panel.price_query
+                    }),
+                )
+                .child(
+                    btn("price-search", "Найти", DIM)
+                        .help("Найти трофеи по части названия")
+                        .on_press(|s: &mut State| {
+                            request(
+                                s,
+                                "get_prices",
+                                Some(json!({ "query": s.panel.price_query.text, "limit": 2000 })),
+                            )
+                        }),
+                )
+                .child(
+                    btn("price-search-clear", "Сбросить", DIM)
+                        .help("Очистить поиск и показать все цены")
+                        .on_press(|s: &mut State| {
+                            s.panel.price_query.text.clear();
+                            request(
+                                s,
+                                "get_prices",
+                                Some(json!({ "query": "", "limit": 2000 })),
+                            );
+                        }),
+                )
+                .child(
+                    btn("price-refresh", "Обновить", DIM)
+                        .help("Перечитать базу цен из движка с учётом текущего поиска")
+                        .on_press(|s: &mut State| {
+                            request(
+                                s,
+                                "get_prices",
+                                Some(json!({ "query": s.panel.price_query.text, "limit": 2000 })),
+                            )
+                        }),
+                ),
+            text(count_text)
+                .font(SECTION)
+                .color(DIM)
+                .key("prices-count"),
+        ],
+    ));
+    let sort_btn = |key: &str, label: &str, sort: PriceSort, hint: &str| {
+        let active = p.price_sort == sort;
+        btn(key, label, if active { GOLD } else { DIM })
+            .help(hint)
+            .on_press(move |s: &mut State| {
+                s.panel.price_sort = sort;
+            })
+    };
+    root.push_child(
+        row()
+            .key("prices-sort")
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(section_title("СОРТИРОВКА:"))
+            .child(sort_btn(
+                "price-sort-default",
+                "Как в движке",
+                PriceSort::Default,
+                "Порядок движка: цена по убыванию",
+            ))
+            .child(sort_btn(
+                "price-sort-price-desc",
+                "Цена ↓",
+                PriceSort::PriceDesc,
+                "Сначала дорогие трофеи",
+            ))
+            .child(sort_btn(
+                "price-sort-price-asc",
+                "Цена ↑",
+                PriceSort::PriceAsc,
+                "Сначала дешёвые трофеи",
+            ))
+            .child(sort_btn(
+                "price-sort-name",
+                "А–Я",
+                PriceSort::NameAsc,
+                "По названию по алфавиту",
+            )),
+    );
+    root.push_child(panel_card(
+        "price-add",
+        "ДОБАВИТЬ ИЛИ ОБНОВИТЬ ЦЕНУ",
+        vec![
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(section_title("ТРОФЕЙ"))
+                .child(field("price-name", &p.price_name, 220.0).on_edit(|s: &mut State| &mut s.panel.price_name))
+                .child(section_title("ЦЕНА"))
+                .child(field("price-value", &p.price_value, 100.0).on_edit(|s: &mut State| {
+                    hud::format_money_input(&mut s.panel.price_value);
+                    &mut s.panel.price_value
+                })),
+            row()
+                .gap(8.0)
+                .child(
+                    btn("price-add-btn", "Сохранить цену", OK)
+                        .help("Добавить новый трофей или обновить существующую цену")
+                        .on_press(|s: &mut State| {
+                            request(
+                                s,
+                                "set_price",
+                                Some(json!({
+                                    "name": s.panel.price_name.text.trim(),
+                                    "price": num(&s.panel.price_value.text),
+                                })),
+                            );
+                        }),
+                )
+                .child(
+                    btn("price-clear-form", "Очистить поля", DIM).on_press(|s: &mut State| {
+                        s.panel.price_name.text.clear();
+                        s.panel.price_value.text.clear();
+                    }),
+                ),
+            text("новое имя добавит трофей, существующее — обновит цену")
+                .font(SECTION)
+                .color(DIM),
+        ],
+    ));
+    if rows.is_empty() {
+        root.push_child(empty_state(if query.is_empty() {
+            "База цен пуста — добавьте первый трофей в форме выше"
+        } else {
+            "Ничего не найдено — измените запрос или нажмите «Сбросить»"
+        }));
+    } else {
+        let mut list = col().key("prices-list").w_full().gap(2.0);
+        for (name, price) in &rows {
+            let name_del = name.clone();
+            let name_edit = name.clone();
+            let price_edit = *price;
+            list.push_child(
+                row()
+                    .key(format!("price-row-{name}"))
+                    .w_full()
+                    .gap(8.0)
+                    .padding(4.0)
+                    .items_center()
+                    .child(
+                        text(name.clone())
+                            .font(BODY)
+                            .color(TEXT)
+                            .grow(1.0)
+                            .truncate()
+                            .help(name.clone()),
+                    )
+                    .child(text(hud::money(*price)).font(BODY).color(GOLD))
+                    .child(
+                        small_btn(&format!("price-edit-{name}"), "Изменить", GOLD)
+                            .help("Подставить имя и цену в форму редактирования")
+                            .on_press(move |s: &mut State| {
+                                s.panel.price_name.text = name_edit.clone();
+                                s.panel.price_value.text = hud::money(price_edit);
+                                s.panel.status = format!("редактирование: {name_edit}");
+                            }),
+                    )
+                    .child(
+                        small_btn(&format!("price-del-{name}"), "Удалить", DANGER)
+                            .help("Удалить цену (с подтверждением)")
+                            .on_press(move |s: &mut State| {
+                                s.panel.confirm = Some(Confirm {
+                                    question: format!("Удалить цену «{name_del}» из базы?"),
+                                    action: ConfirmAction::DeletePrice(name_del.clone()),
+                                });
+                            }),
+                    ),
+            );
+        }
+        root.push_child(panel_card(
+            "prices-list-card",
+            &format!(
+                "ТРОФЕИ И ЦЕНЫ · {}",
+                plural(rows.len() as i64, "позиция", "позиции", "позиций")
+            ),
+            vec![list],
+        ));
+    }
+    let mut aliases_children = vec![row()
+        .gap(8.0)
+        .child(
+            btn("aliases-show", "Показать синонимы", DIM)
+                .help("Загрузить список синонимов")
+                .on_press(|s: &mut State| request(s, "get_aliases", None)),
+        )
+        .child(
+            btn("aliases-clear", "Очистить синонимы", DANGER)
+                .help("Удалить все синонимы (с подтверждением)")
+                .on_press(|s: &mut State| {
+                    s.panel.confirm = Some(Confirm {
+                        question: "Удалить все записи синонимов?".to_string(),
+                        action: ConfirmAction::ClearAliases,
+                    });
+                }),
+        )];
+    if p.alias_rows.is_empty() {
+        aliases_children.push(text("синонимы не загружены или отсутствуют").font(SECTION).color(DIM));
+    } else {
+        let mut alias_list = col().key("aliases-list").w_full().gap(2.0);
+        for (raw, target) in &p.alias_rows {
+            alias_list.push_child(
+                text(format!("{raw} → {target}"))
+                    .font(SECTION)
+                    .color(DIM)
+                    .key(format!("alias-{raw}")),
+            );
+        }
+        aliases_children.push(alias_list);
+    }
+    root.push_child(panel_card("prices-aliases-card", "СИНОНИМЫ", aliases_children));
+    root
+}
+
+fn history_view(s: &State) -> El {
+    let p = &s.panel;
+    let mut root = col().key("history-section").gap(8.0);
+    root.push_child(
+        row()
+            .key("history-top")
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(section_title(&format!(
+                "СОХРАНЁННЫЕ СЕССИИ: {}",
+                p.session_rows.len()
+            )))
+            .child(el().grow(1.0))
+            .child(
+                btn("history-clear", "Очистить всё", DANGER)
+                    .help("Удалить все сохранённые сессии и историю (с подтверждением)")
+                    .on_press(|s: &mut State| {
+                        s.panel.confirm = Some(Confirm {
+                            question: "Удалить все сохранённые сессии и историю?".to_string(),
+                            action: ConfirmAction::ClearHistory,
+                        });
+                    }),
+            ),
+    );
+    if p.session_rows.is_empty() {
+        root.push_child(empty_state(
+            "Сохранённых сессий пока нет — завершите сессию и нажмите «Сбросить» в HUD",
+        ));
+        return root;
+    }
+    root.push_child(table_header(
+        "history-header",
+        vec![
+            ("Дата", Some(108.0)),
+            ("Локация", None),
+            ("Время", Some(64.0)),
+            ("Золото", Some(78.0)),
+            ("Трофеи", Some(78.0)),
+            ("Итог", Some(88.0)),
+            ("В час", Some(78.0)),
+            ("", Some(176.0)),
+        ],
+    ));
+    for row_data in &p.session_rows {
+        let file_view = row_data.file.clone();
+        let file_export = row_data.file.clone();
+        let file_del = row_data.file.clone();
+        let date_q = row_data.date.clone();
+        let loc_q = row_data.location.clone();
+        root.push_child(
+            row()
+                .key(format!("history-row-{}", row_data.file))
+                .w_full()
+                .gap(6.0)
+                .padding(4.0)
+                .items_center()
+                .child(text(row_data.date.clone()).font(SECTION).color(TEXT).w(108.0))
+                .child(
+                    text(row_data.location.clone())
+                        .font(BODY)
+                        .color(TEXT)
+                        .grow(1.0)
+                        .truncate()
+                        .help(row_data.location.clone()),
+                )
+                .child(
+                    text(hud::duration(row_data.seconds))
+                        .font(SECTION)
+                        .color(TEXT)
+                        .w(64.0)
+                        .justify_end(),
+                )
+                .child(
+                    text(hud::money(row_data.gold))
+                        .font(SECTION)
+                        .color(GOLD)
+                        .w(78.0)
+                        .justify_end(),
+                )
+                .child(
+                    text(hud::money(row_data.items_value))
+                        .font(SECTION)
+                        .color(TEXT)
+                        .w(78.0)
+                        .justify_end(),
+                )
+                .child(
+                    text(hud::money(row_data.total))
+                        .font(SECTION)
+                        .color(GOLD)
+                        .w(88.0)
+                        .justify_end(),
+                )
+                .child(
+                    text(hud::money(row_data.per_hour))
+                        .font(SECTION)
+                        .color(TEXT)
+                        .w(78.0)
+                        .justify_end(),
+                )
+                .child(
+                    row()
+                        .w(176.0)
+                        .gap(4.0)
+                        .items_center()
+                        .child(
+                            small_btn(&format!("history-open-{}", row_data.file), "Просмотр", DIM)
+                                .help("Открыть окно сессии с трофеями и монстрами")
+                                .on_press(move |s: &mut State| {
+                                    request(
+                                        s,
+                                        "get_session",
+                                        Some(json!({ "file": file_view.clone() })),
+                                    );
+                                }),
+                        )
+                        .child(
+                            small_btn(&format!("history-export-{}", row_data.file), "Экспорт", DIM)
+                                .help("Сохранить копию сессии в JSON рядом с базой")
+                                .on_press(move |s: &mut State| {
+                                    request(
+                                        s,
+                                        "export_session",
+                                        Some(json!({ "file": file_export.clone() })),
+                                    );
+                                }),
+                        )
+                        .child(
+                            small_btn(&format!("history-del-{}", row_data.file), "Удалить", DANGER)
+                                .help("Удалить сессию (с подтверждением)")
+                                .on_press(move |s: &mut State| {
+                                    s.panel.confirm = Some(Confirm {
+                                        question: format!("Удалить сессию {date_q} ({loc_q})?"),
+                                        action: ConfirmAction::DeleteSession(file_del.clone()),
+                                    });
+                                }),
+                        ),
+                ),
+        );
+    }
+    root
+}
+
+fn request_analytics(s: &mut State) {
+    let days = num(&s.panel.analytics_days.text);
+    let group = if s.panel.analytics_group.is_empty() {
+        "month".to_string()
+    } else {
+        s.panel.analytics_group.clone()
+    };
+    let location = s.panel.analytics_location.text.trim().to_string();
+    request(
+        s,
+        "get_analytics",
+        Some(json!({ "days": days, "group": group, "location": location })),
+    );
+}
+
+fn analytics_view(s: &State) -> El {
+    let p = &s.panel;
+    let group_button = |key: &str, label: &str, group: &str| {
+        let group = group.to_string();
+        let current = if p.analytics_group.is_empty() {
+            "month"
+        } else {
+            p.analytics_group.as_str()
+        };
+        let active = current == group;
+        btn(key, label, if active { GOLD } else { DIM }).on_press(move |s: &mut State| {
+            s.panel.analytics_group = group.clone();
+            request_analytics(s);
+        })
+    };
+    let location_label = {
+        let current = p.analytics_location.text.trim();
+        if current.is_empty() {
+            "Локация: все".to_string()
+        } else {
+            format!("Локация: {current}")
+        }
+    };
+    let mut root = col()
+        .key("analytics-section")
+        .gap(8.0)
+        .child(
+            btn("open-analytics-window-inline", "Открыть окно «Аналитика и история»", GOLD)
+                .help("Отдельное немодальное окно: обзор, сессии, трофеи, монстры, локации и экспорт CSV/JSON")
+                .on_press(|_: &mut State| crate::open_analytics_window()),
+        )
+        .child(
+            row()
+                .key("analytics-filter")
+                .gap(8.0)
+                .items_center()
+                .child(text("Период:").font(SECTION).color(DIM))
+                .child(
+                    btn("period-7", "7 дн", DIM).on_press(|s: &mut State| {
+                        s.panel.analytics_days.text = "7".to_string();
+                        request_analytics(s);
+                    }),
+                )
+                .child(
+                    btn("period-30", "30 дн", DIM).on_press(|s: &mut State| {
+                        s.panel.analytics_days.text = "30".to_string();
+                        request_analytics(s);
+                    }),
+                )
+                .child(
+                    btn("period-90", "90 дн", DIM).on_press(|s: &mut State| {
+                        s.panel.analytics_days.text = "90".to_string();
+                        request_analytics(s);
+                    }),
+                )
+                .child(
+                    btn("period-365", "Год", DIM).on_press(|s: &mut State| {
+                        s.panel.analytics_days.text = "365".to_string();
+                        request_analytics(s);
+                    }),
+                )
+                .child(
+                    btn("period-all", "Всё", DIM).on_press(|s: &mut State| {
+                        s.panel.analytics_days.text = "0".to_string();
+                        request_analytics(s);
+                    }),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    btn("analytics-loc-btn", &location_label, DIM).on_press(|s: &mut State| {
+                        s.panel.analytics_loc_pick = !s.panel.analytics_loc_pick;
+                    }),
+                )
+                .child(
+                    btn(
+                        "analytics-items-btn",
+                        "Трофеи",
+                        if p.analytics_items { GOLD } else { DIM },
+                    )
+                    .on_press(|s: &mut State| {
+                        s.panel.analytics_items = !s.panel.analytics_items;
+                        request_analytics(s);
+                    }),
+                ),
+        )
+        .child(
+            row()
+                .key("analytics-group")
+                .gap(6.0)
+                .child(group_button("group-day", "День", "day"))
+                .child(group_button("group-week", "Неделя", "week"))
+                .child(group_button("group-month", "Месяц", "month"))
+                .child(group_button("group-year", "Год", "year")),
+        );
+    if p.analytics_loc_pick {
+        let mut picker = col()
+            .key("analytics-loc-picker")
+            .w_full()
+            .gap(4.0)
+            .padding(10.0)
+            .radius(8.0)
+            .fill(CARD).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
+            .child(text("Фильтр по локации").font(SECTION).color(DIM))
+            .child(
+                btn("loc-all", "Все локации", DIM).on_press(|s: &mut State| {
+                    s.panel.analytics_location.text.clear();
+                    s.panel.analytics_loc_pick = false;
+                    request_analytics(s);
+                }),
+            );
+        for name in p.analytics_locations.iter().take(40) {
+            let pick = name.clone();
+            picker.push_child(
+                btn(&format!("loc-{name}"), name, GOLD).on_press(move |s: &mut State| {
+                    s.panel.analytics_location.text = pick.clone();
+                    s.panel.analytics_loc_pick = false;
+                    request_analytics(s);
+                }),
+            );
+        }
+        root.push_child(picker);
+    }
+    if p.analytics_items {
+        return items_view(s);
+    }
+    if let Some(data) = &p.analytics {
+        let mut summary_rows = vec![
+            text(format!(
+                "{} · всего {} · Золото {}",
+                plural(data.sessions, "сессия", "сессии", "сессий"),
+                hud::money(data.total),
+                hud::money(data.gold)
+            ))
+            .font(BODY)
+            .color(TEXT),
+            text(format!(
+                "трофеи {}  · в час {}  · золото/час {} ",
+                hud::money(data.items_value),
+                hud::money(data.per_hour),
+                hud::money(data.gold_per_hour)
+            ))
+            .font(BODY)
+            .color(TEXT),
+        ];
+        if s.stats.exp_enabled {
+            summary_rows.push(
+                text(format!(
+                    "опыт {} · опыт/час {} · убито монстров {}",
+                    hud::money(data.exp),
+                    hud::money(data.exp_per_hour),
+                    hud::money(data.kills)
+                ))
+                .font(BODY)
+                .color(TEXT),
+            );
+        }
+        summary_rows.push(text(format!("время {}", hud::duration(data.seconds))).font(SECTION).color(DIM));
+        root.push_child(settings_card("analytics-summary", "ИТОГО ЗА ПЕРИОД", summary_rows));
+        if !data.buckets.is_empty() {
+            root.push_child(text("По периодам").font(SECTION).color(DIM));
+            let max_total = data.buckets.iter().map(|b| b.1).max().unwrap_or(1).max(1);
+            let bar_max = (WIDTH - 60.0).max(100.0);
+            for (label, total, gold, seconds) in &data.buckets {
+                let width = bar_max * (*total as f32 / max_total as f32).clamp(0.0, 1.0);
+                root.push_child(
+                    col()
+                        .key(format!("bucket-{label}"))
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .child(text(label.clone()).font(SECTION).color(TEXT))
+                                .child(el().grow(1.0))
+                                .child(text(format!("{} ", hud::money(*total))).font(SECTION).color(GOLD))
+                                .child(text(format!(" ({} , {})", hud::money(*gold), hud::duration(*seconds))).font(SECTION).color(DIM)),
+                        )
+                        .child(
+                            el()
+                                .w_full()
+                                .h(6.0)
+                                .radius(3.0)
+                                .fill(TRACK)
+                                .child(
+                                    el()
+                                        .h(6.0)
+                                        .w(width)
+                                        .radius(3.0)
+                                        .fill(GOLD),
+                                ),
+                        ),
+                );
+            }
+        }
+        root.push_child(text("По локациям").font(SECTION).color(DIM));
+        for (location, seconds, total, gold, items_value) in &data.locations {
+            root.push_child(
+                text(format!(
+                    "{location}: {}  · золото {} · трофеи {} · {}",
+                    hud::money(*total),
+                    hud::money(*gold),
+                    hud::money(*items_value),
+                    hud::duration(*seconds)
+                ))
+                .font(BODY)
+                .color(TEXT)
+                .key(format!("analytics-loc-{location}")),
+            );
+        }
+        root.push_child(text("Топ трофеев").font(SECTION).color(DIM));
+        for (name, qty, value) in &data.items {
+            root.push_child(
+                text(format!("{name} ×{qty} — {}", hud::money(*value)))
+                    .font(BODY)
+                    .color(TEXT)
+                    .key(format!("analytics-item-{name}")),
+            );
+        }
+        if s.stats.exp_enabled && !data.monsters.is_empty() {
+            root.push_child(text("Убитые монстры").font(SECTION).color(DIM));
+            for (name, qty) in &data.monsters {
+                root.push_child(
+                    text(format!("{name} ×{qty}"))
+                        .font(BODY)
+                        .color(TEXT)
+                        .key(format!("analytics-monster-{name}")),
+                );
+            }
+        }
+    }
+    root
+}
+
+fn items_view(s: &State) -> El {
+    let p = &s.panel;
+    let mut root = col().key("items-section").gap(8.0).child(
+        row()
+            .gap(6.0)
+            .items_center()
+            .child(text("Период:").font(SECTION).color(DIM))
+            .child(btn("items-7", "7 дн", DIM).on_press(|s: &mut State| {
+                s.panel.analytics_days.text = "7".to_string();
+                request_analytics(s);
+            }))
+            .child(btn("items-30", "30 дн", DIM).on_press(|s: &mut State| {
+                s.panel.analytics_days.text = "30".to_string();
+                request_analytics(s);
+            }))
+            .child(btn("items-90", "90 дн", DIM).on_press(|s: &mut State| {
+                s.panel.analytics_days.text = "90".to_string();
+                request_analytics(s);
+            }))
+            .child(btn("items-year", "Год", DIM).on_press(|s: &mut State| {
+                s.panel.analytics_days.text = "365".to_string();
+                request_analytics(s);
+            }))
+            .child(btn("items-all", "Всё", DIM).on_press(|s: &mut State| {
+                s.panel.analytics_days.text = "0".to_string();
+                request_analytics(s);
+            }))
+            .child(el().grow(1.0))
+            .child(
+                btn("items-back", "← К локациям", GOLD).on_press(|s: &mut State| {
+                    s.panel.analytics_items = false;
+                    request_analytics(s);
+                }),
+            ),
+    );
+    if let Some(data) = &p.analytics {
+        let total_qty: i64 = data.items.iter().map(|(_, qty, _)| *qty).sum();
+        let unique = data.items.len() as i64;
+        // Ответ аналитики отдаёт только топ-50 трофеев; полная стоимость — в items_value.
+        let top_note = if data.items.len() >= 50 { "топ-50: " } else { "" };
+        root.push_child(settings_card(
+            "items-summary",
+            "ИТОГО ПО ТРОФЕЯМ",
+            vec![
+                text(format!(
+                    "{}{} · {} шт · стоимость {}",
+                    top_note,
+                    plural(unique, "вид", "вида", "видов"),
+                    total_qty,
+                    hud::money(data.items_value)
+                ))
+                .font(BODY)
+                .color(TEXT),
+                text("локация не учитывается: в сессиях хранятся только общие итоги по трофеям")
+                    .font(SECTION)
+                    .color(DIM),
+            ],
+        ));
+        if data.items.is_empty() {
+            root.push_child(text("за период нет поднятых трофеев").font(SECTION).color(DIM));
+        }
+        let max_value = data.items.iter().map(|(_, _, v)| *v).max().unwrap_or(1).max(1);
+        let bar_max = (WIDTH - 60.0).max(100.0);
+        for (name, qty, value) in data.items.iter().take(40) {
+            let width = bar_max * (*value as f32 / max_value as f32).clamp(0.0, 1.0);
+            root.push_child(
+                col()
+                    .key(format!("item-{name}"))
+                    .gap(2.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .child(text(name.clone()).font(BODY).color(TEXT))
+                            .child(el().grow(1.0))
+                            .child(
+                                text(format!("×{qty} — {}", hud::money(*value)))
+                                    .font(BODY)
+                                    .color(GOLD),
+                            ),
+                    )
+                    .child(
+                        el()
+                            .w_full()
+                            .h(6.0)
+                            .radius(3.0)
+                            .fill(TRACK)
+                            .child(el().h(6.0).w(width).radius(3.0).fill(GOLD)),
+                    ),
+            );
+        }
+    }
+    root
+}
+
+fn threshold_field(edit: &TextEdit, width: f32) -> El {
+    field("tier-threshold", edit, width).on_edit(|s: &mut State| {
+        hud::format_money_input(&mut s.panel.new_threshold);
+        &mut s.panel.new_threshold
+    })
+}
+
+fn settings_card(key: &str, title: &str, rows: Vec<El>) -> El {
+    panel_card(key, title, rows)
+}
+
+fn setting_line(label: &str, key: &str, edit: &TextEdit, width: f32, hint: &str) -> El {
+    let key_name = key.to_string();
+    col()
+        .key(key)
+        .w_full()
+        .gap(2.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(text(label).font(BODY).color(TEXT))
+                .child(el().grow(1.0))
+                .child(
+                    field(&format!("{key}-input"), edit, width).on_edit(move |s: &mut State| {
+                        match key_name.as_str() {
+                            "cfg-fx-threshold" => &mut s.panel.cfg_fx_threshold,
+                            "cfg-fx-duration" => &mut s.panel.cfg_fx_duration,
+                            "cfg-fx-intensity" => &mut s.panel.cfg_fx_intensity,
+                            "cfg-interval" => &mut s.panel.cfg_interval,
+                            "cfg-force-ocr" => &mut s.panel.cfg_force_ocr,
+                            "cfg-loc-scan" => &mut s.panel.cfg_loc_scan,
+                            "cfg-ocr-lang" => &mut s.panel.cfg_ocr_lang,
+                            "cfg-ocr-workers" => &mut s.panel.cfg_ocr_workers,
+                            "cfg-excluded" => &mut s.panel.cfg_excluded,
+                            "cfg-autosave" => &mut s.panel.cfg_autosave,
+                            "cfg-fuzzy" => &mut s.panel.cfg_fuzzy,
+                            "cfg-fuzzy-distance" => &mut s.panel.cfg_fuzzy_distance,
+                            "cfg-volume" => &mut s.panel.cfg_volume,
+                            other => unreachable!("unknown setting field: {other}"),
+                        }
+                    }),
+                ),
+        )
+        .child(text(hint).font(SECTION).color(DIM))
+}
+
+fn send_tiers(s: &mut State, tiers: &[(i64, String, String)]) {
+    let rows: Vec<Value> = tiers
+        .iter()
+        .map(|(threshold, sound, animation)| {
+            json!({ "threshold": threshold, "sound": sound, "animation": animation })
+        })
+        .collect();
+    request(
+        s,
+        "set_settings",
+        Some(json!({ "values": { "alerts": { "tiers": rows } } })),
+    );
+}
+
+fn anim_label(kind: &str) -> &'static str {
+    match kind {
+        "cards" => "карты",
+        "coins" => "монеты",
+        "rings" | "sparks" | "cards2" => "кольца",
+        _ => "нет",
+    }
+}
+
+fn preview_fx(s: &mut State, kind: &str) {
+    let kind = if kind.is_empty() || kind == "none" { "rings" } else { kind };
+    let duration = s.fx.trigger_preview("Предпросмотр", 1_600_000, kind);
+    if duration > 0 {
+        crate::show_fx(duration);
+    }
+}
+
+/// Блоки прокручиваемого списка окна сессии (порядок важен и проверяется тестом).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionBlock {
+    Unknown,
+    ItemsHeader,
+    Items,
+    Kills,
+}
+
+/// Порядок блоков окна сессии: неизвестные выше опознанных трофеев.
+fn session_block_order(detail: &SessionDetail, exp_enabled: bool) -> Vec<SessionBlock> {
+    let mut blocks = Vec::new();
+    if !detail.unknown.is_empty() {
+        blocks.push(SessionBlock::Unknown);
+    }
+    blocks.push(SessionBlock::ItemsHeader);
+    blocks.push(SessionBlock::Items);
+    if exp_enabled && detail.kills.as_ref().is_some_and(|kills| !kills.is_empty()) {
+        blocks.push(SessionBlock::Kills);
+    }
+    blocks
+}
+
+/// Подпись трофеев в итогах сессии: «Трофеи: 1 трофей · 100»,
+/// «Трофеи: 2 трофея · 200», «Трофеи: 5 трофеев · 500».
+fn trophies_summary(detail: &SessionDetail) -> String {
+    let qty: i64 = detail.items.iter().map(|item| item.qty).sum();
+    format!(
+        "Трофеи: {} · {}",
+        plural(qty, "трофей", "трофея", "трофеев"),
+        hud::money(detail.items_value)
+    )
+}
+
+/// Модальное окно «Текущая сессия» / «Сохранённая сессия»: итоги и список,
+/// где сначала идут неопознанные трофеи («Не опознано: N шт»), затем таблица
+/// «Предмет | Кол-во | Цена | Сумма» и убитые монстры.
+fn session_modal(s: &State) -> El {
+    let Some(detail) = s.panel.session_view.as_ref() else {
+        return el().key("session-empty");
+    };
+    let dash = || "—".to_string();
+    let money_or_dash = |value: Option<i64>| value.map(hud::money).unwrap_or_else(dash);
+    let mut list = col()
+        .key("session-items")
+        .w_full()
+        .gap(2.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    for block in session_block_order(detail, s.stats.exp_enabled) {
+        match block {
+            SessionBlock::Unknown => {
+                let unknown_qty: i64 = detail.unknown.iter().map(|(_, qty)| *qty).sum();
+                list.push_child(
+                    row()
+                        .key("session-unknown-title")
+                        .w_full()
+                        .padding(4.0)
+                        .child(
+                            text(format!("Не опознано: {unknown_qty} шт"))
+                                .font(SECTION)
+                                .color(GOLD),
+                        ),
+                );
+                for (i, (name, qty)) in detail.unknown.iter().enumerate() {
+                    list.push_child(
+                        row()
+                            .key(format!("session-unknown-{i}"))
+                            .w_full()
+                            .gap(8.0)
+                            .padding(4.0)
+                            .items_center()
+                            .child(text(name.clone()).font(BODY).color(TEXT).grow(1.0))
+                            .child(
+                                text(qty.to_string())
+                                    .font(BODY)
+                                    .color(TEXT)
+                                    .w(64.0)
+                                    .justify_end(),
+                            )
+                            .child(text("—").font(BODY).color(DIM).w(110.0).justify_end())
+                            .child(text("—").font(BODY).color(DIM).w(120.0).justify_end()),
+                    );
+                }
+            }
+            SessionBlock::ItemsHeader => {
+                list.push_child(
+                    row()
+                        .key("session-items-header")
+                        .w_full()
+                        .gap(8.0)
+                        .padding(4.0)
+                        .child(text("Предмет").font(SECTION).color(DIM).grow(1.0))
+                        .child(text("Кол-во").font(SECTION).color(DIM).w(64.0).justify_end())
+                        .child(text("Цена").font(SECTION).color(DIM).w(110.0).justify_end())
+                        .child(text("Сумма").font(SECTION).color(DIM).w(120.0).justify_end()),
+                );
+            }
+            SessionBlock::Items => {
+                if detail.items.is_empty() && detail.unknown.is_empty() {
+                    list.push_child(
+                        text("Пока нет предметов").font(BODY).color(DIM).padding(6.0),
+                    );
+                }
+                for (i, item) in detail.items.iter().enumerate() {
+                    let price = money_or_dash(item.price);
+                    let total = money_or_dash(item.total);
+                    list.push_child(
+                        row()
+                            .key(format!("session-item-{i}"))
+                            .w_full()
+                            .gap(8.0)
+                            .padding(4.0)
+                            .items_center()
+                            .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 })
+                            .child(text(item.name.clone()).font(BODY).color(TEXT).grow(1.0))
+                            .child(
+                                text(item.qty.to_string())
+                                    .font(BODY)
+                                    .color(TEXT)
+                                    .w(64.0)
+                                    .justify_end(),
+                            )
+                            .child(
+                                text(price)
+                                    .font(BODY)
+                                    .color(if item.price.is_some() { TEXT } else { DIM })
+                                    .w(110.0)
+                                    .justify_end(),
+                            )
+                            .child(
+                                text(total)
+                                    .font(BODY)
+                                    .color(if item.total.is_some() { GOLD } else { DIM })
+                                    .w(120.0)
+                                    .justify_end(),
+                            ),
+                    );
+                }
+            }
+            SessionBlock::Kills => {
+                if let Some(kills) = &detail.kills {
+                    list.push_child(
+                        row()
+                            .key("session-kills-title")
+                            .w_full()
+                            .padding(4.0)
+                            .child(text("Убитые монстры").font(SECTION).color(GOLD)),
+                    );
+                    for (i, (name, qty)) in kills.iter().enumerate() {
+                        list.push_child(
+                            row()
+                                .key(format!("session-kill-{i}"))
+                                .w_full()
+                                .gap(8.0)
+                                .padding(4.0)
+                                .items_center()
+                                .child(text(name.clone()).font(BODY).color(TEXT).grow(1.0))
+                                .child(
+                                    text(format!("×{qty}"))
+                                        .font(BODY)
+                                        .color(TEXT)
+                                        .w(64.0)
+                                        .justify_end(),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let location = if detail.location.trim().is_empty() {
+        "неизвестно"
+    } else {
+        detail.location.trim()
+    };
+    let subtitle = format!(
+        "Локация: {location} · Время: {}",
+        hud::duration(detail.seconds)
+    );
+    let total = format!("Итого: {}", hud::money(detail.total));
+    let gold = format!("Золото: {}", hud::money(detail.gold));
+    let items_value = trophies_summary(detail);
+    let opt_money = |value: Option<i64>| value.map(hud::money).unwrap_or_else(|| "—".to_string());
+    let kills_total: Option<i64> = detail
+        .kills
+        .as_ref()
+        .map(|rows| rows.iter().map(|(_, qty)| *qty).sum::<i64>());
+    let exp_total = format!("Опыт: {}", opt_money(detail.exp));
+    let exp_rate = format!("Опыт в час: {}", opt_money(detail.exp_per_hour));
+    let kills_text = format!("Убито монстров: {}", opt_money(kills_total));
+    let mut card = col()
+        .key("session-card")
+        .w(680.0)
+        .max_h(500.0)
+        .gap(8.0)
+        .padding(12.0)
+        .radius(10.0)
+        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.05 })
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(text(detail.title.clone()).font(BODY).color(TEXT))
+                .child(el().grow(1.0))
+                .child(
+                    btn("session-close", "×", DIM)
+                        .help("Закрыть окно сессии")
+                        .on_press(|s: &mut State| {
+                            s.panel.session_view = None;
+                        }),
+                ),
+        )
+        .child(text(subtitle).font(SECTION).color(DIM))
+        .child(
+            row()
+                .key("session-totals")
+                .w_full()
+                .gap(16.0)
+                .items_center()
+                .child(text(total).font(BODY).color(GOLD))
+                .child(text(gold).font(BODY).color(TEXT))
+                .child(text(items_value).font(BODY).color(TEXT)),
+        );
+    if s.stats.exp_enabled {
+        card = card.child(
+            row()
+                .key("session-exp-totals")
+                .w_full()
+                .gap(16.0)
+                .items_center()
+                .child(text(exp_total).font(BODY).color(TEXT))
+                .child(text(exp_rate).font(BODY).color(TEXT))
+                .child(text(kills_text).font(BODY).color(TEXT)),
+        );
+    }
+    let card = card.child(list.max_h(320.0));
+    col()
+        .key("session-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+        .child(card)
+}
+
+/// Доступ к модалке сессии для unit-тестов (проверка сборки view без Cx).
+#[cfg(test)]
+pub(crate) fn session_modal_for_test(s: &crate::hud::State) -> El {
+    session_modal(s)
+}
+
+fn picker_modal(s: &State) -> El {
+    let p = &s.panel;
+    let kind = p.picker.clone().unwrap_or_default();
+    let query = p.picker_filter.text.trim().to_lowercase();
+    let mut list = col()
+        .key("picker-list")
+        .w_full()
+        .gap(4.0)
+        .max_h(320.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    if kind == "sound" {
+        for name in p
+            .sounds
+            .iter()
+            .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+            .take(200)
+        {
+            let pick = name.clone();
+            let play = name.clone();
+            list.push_child(
+                row()
+                    .key(format!("pick-sound-{name}"))
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(text(name.clone()).font(SECTION).color(TEXT))
+                    .child(el().grow(1.0))
+                    .child(
+                        btn(&format!("pick-sound-play-{name}"), "▶", OK).on_press(move |s: &mut State| {
+                            request(s, "preview_sound", Some(json!({ "name": play.clone() })));
+                        }),
+                    )
+                    .child(
+                        btn(&format!("pick-sound-take-{name}"), "Выбрать", GOLD).on_press(move |s: &mut State| {
+                            s.panel.new_sound.text = pick.clone();
+                            s.panel.picker = None;
+                            request(s, "preview_sound", Some(json!({ "name": pick.clone() })));
+                        }),
+                    ),
+            );
+        }
+    } else {
+        for (kind, label) in [
+            ("none", "Нет"),
+            ("rings", "Кольца"),
+            ("cards", "Карты"),
+            ("coins", "Монеты"),
+        ] {
+            if !query.is_empty() && !label.to_lowercase().contains(&query) {
+                continue;
+            }
+            let kind_value = kind.to_string();
+            list.push_child(
+                row()
+                    .key(format!("pick-anim-{kind}"))
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(text(label.to_string()).font(BODY).color(TEXT))
+                    .child(el().grow(1.0))
+                    .child(
+                        btn(&format!("pick-anim-take-{kind}"), "Посмотреть и выбрать", GOLD).on_press(move |s: &mut State| {
+                            s.panel.new_animation = kind_value.clone();
+                            s.panel.picker = None;
+                            preview_fx(s, &kind_value);
+                        }),
+                    ),
+            );
+        }
+    }
+    let title = if kind == "sound" {
+        "Выбор звука"
+    } else {
+        "Выбор анимации"
+    };
+    col()
+        .key("picker-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+        .child(
+            col()
+                .key("picker-card")
+                .w(480.0)
+                .max_h(430.0)
+                .gap(8.0)
+                .padding(12.0)
+                .radius(10.0)
+                .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+                .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.05 })
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .child(text(title).font(BODY).color(TEXT))
+                        .child(el().grow(1.0))
+                        .child(
+                            btn("picker-close", "×", DIM).on_press(|s: &mut State| {
+                                s.panel.picker = None;
+                            }),
+                        ),
+                )
+                .child(
+                    field("picker-search", &p.picker_filter, 440.0).on_edit(|s: &mut State| &mut s.panel.picker_filter),
+                )
+                .child(list),
+        )
+}
+
+fn finish_wizard(s: &mut State) {
+    s.panel.wizard_step = 0;
+    s.panel.wizard_done = true;
+    request(
+        s,
+        "set_settings",
+        Some(json!({ "values": { "wizard": { "done": true } } })),
+    );
+}
+
+fn apply_scale(s: &mut State, scale: f32) {
+    let scale = crate::hud::clamp_scale(scale);
+    s.scale = scale;
+    crate::save_hud_scale(scale);
+    crate::set_hud_size(s.collapsed, scale, s.exp_hud);
+    crate::set_panel_scale(scale);
+}
+
+fn change_scale(s: &mut State, delta: f32) {
+    apply_scale(s, s.scale + delta);
+}
+
+fn wizard_card(p: &PanelState, window_found: bool) -> El {
+    let mut rows: Vec<El> = vec![
+        text(format!("Шаг {} из 3", p.wizard_step))
+            .font(SECTION)
+            .color(GOLD),
+    ];
+    match p.wizard_step {
+        1 => {
+            rows.push(
+                text(if window_found {
+                    "Окно игры найдено."
+                } else {
+                    "Окно игры не найдено — запустите игру в оконном режиме."
+                })
+                .font(BODY)
+                .color(if window_found { OK } else { DANGER }),
+            );
+            rows.push(text(p.regions_text.clone()).font(SECTION).color(DIM));
+            rows.push(
+                row()
+                    .gap(8.0)
+                    .child(
+                        btn("wizard-check-window", "Проверить окно", DIM)
+                            .on_press(|s: &mut State| request(s, "get_regions", None)),
+                    )
+                    .child(btn("wizard-next-1", "Дальше", OK).on_press(|s: &mut State| {
+                        s.panel.wizard_step = 2;
+                    }))
+                    .child(btn("wizard-skip-1", "Пропустить", DIM).on_press(finish_wizard)),
+            );
+        }
+        2 => {
+            rows.push(
+                text("Выделите на экране область чата, затем область названия локации.")
+                    .font(BODY)
+                    .color(TEXT),
+            );
+            rows.push(
+                text("Экран игры застынет — это окно выбора; подождите несколько секунд.")
+                    .font(SECTION)
+                    .color(DIM),
+            );
+            rows.push(text(p.regions_text.clone()).font(SECTION).color(DIM));
+            rows.push(
+                row()
+                    .gap(8.0)
+                    .child(
+                        btn("wizard-pick", "Выделить области", GOLD).on_press(|s: &mut State| {
+                            s.panel.status = "открываю окно выбора…".to_string();
+                            request(s, "pick_regions", None);
+                        }),
+                    )
+                    .child(btn("wizard-back-2", "Назад", DIM).on_press(|s: &mut State| {
+                        s.panel.wizard_step = 1;
+                    }))
+                    .child(btn("wizard-next-2", "Дальше", OK).on_press(|s: &mut State| {
+                        s.panel.wizard_step = 3;
+                    }))
+                    .child(btn("wizard-skip-2", "Пропустить", DIM).on_press(finish_wizard)),
+            );
+        }
+        _ => {
+            rows.push(
+                text("Проверим, что OCR видит чат и локацию. Если пусто — выделите области заново.")
+                    .font(BODY)
+                    .color(TEXT),
+            );
+            rows.push(text(p.regions_check.clone()).font(SECTION).color(TEXT));
+            rows.push(
+                row()
+                    .gap(8.0)
+                    .child(
+                        btn("wizard-check-ocr", "Проверить OCR", GOLD)
+                            .on_press(|s: &mut State| request(s, "check_regions", None)),
+                    )
+                    .child(btn("wizard-back-3", "Назад", DIM).on_press(|s: &mut State| {
+                        s.panel.wizard_step = 2;
+                    }))
+                    .child(btn("wizard-done", "Готово", OK).on_press(finish_wizard))
+                    .child(btn("wizard-skip-3", "Пропустить", DIM).on_press(finish_wizard)),
+            );
+        }
+    }
+    settings_card("wizard-card", "ПЕРВЫЙ ЗАПУСК", rows)
+}
+
+/// Значения `set_settings` из формы настроек: уходят все поля независимо от
+/// выбранной вкладки («Основные»/«Расширенные»).
+fn settings_save_values(p: &PanelState) -> Value {
+    let threshold = num(&p.cfg_fx_threshold.text);
+    let duration = float_num(&p.cfg_fx_duration.text).clamp(0.5, 10.0);
+    let intensity = (float_num(&p.cfg_fx_intensity.text) / 100.0).clamp(0.5, 2.0);
+    json!({
+        "values": {
+            "engine": {
+                "interval": float_num(&p.cfg_interval.text),
+                "autosave_seconds": num(&p.cfg_autosave.text),
+                "force_ocr_seconds": float_num(&p.cfg_force_ocr.text),
+                "location_scan_seconds": num(&p.cfg_loc_scan.text),
+                "fuzzy_threshold": float_num(&p.cfg_fuzzy.text),
+                "fuzzy_max_distance": fuzzy_distance_value(&p.cfg_fuzzy_distance.text),
+                "ocr_lang": p.cfg_ocr_lang.text.trim().to_string(),
+                "ocr_workers": ocr_workers_value(&p.cfg_ocr_workers.text),
+                "excluded_locations": split_locations(&p.cfg_excluded.text),
+                "exp_enabled": p.cfg_exp_enabled,
+                "exp_hud": p.cfg_exp_hud,
+            },
+            "alerts": {
+                "volume": (float_num(&p.cfg_volume.text) / 100.0).clamp(0.0, 1.0),
+            },
+            "fx": {
+                "threshold": threshold,
+                "duration_seconds": duration,
+                "intensity": intensity,
+                "monitor": p.fx_monitor,
+            },
+            "cards": {
+                "sign_price": num(&p.cfg_card_sign_price.text),
+            }
+        }
+    })
+}
+
+fn settings_view(s: &State) -> El {
+    let p = &s.panel;
+    let mut tier_rows: Vec<El> = Vec::new();
+    for (index, (threshold, sound, animation)) in p.alert_tiers.iter().enumerate() {
+        let play_name = sound.clone();
+        let animation_preview = animation.clone();
+        let edit_threshold = *threshold;
+        let edit_sound = sound.clone();
+        let edit_animation = animation.clone();
+        tier_rows.push(
+            row()
+                .key(format!("tier-{index}"))
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(text(hud::money(*threshold)).font(BODY).color(TEXT))
+                .child(el().grow(1.0))
+                .child(text(sound.clone()).font(SECTION).color(DIM))
+                .child(text(anim_label(animation)).font(SECTION).color(GOLD))
+                .child(
+                    btn(&format!("tier-fx-{index}"), "▶ FX", DIM)
+                        .help("Показать выбранный эффект")
+                        .on_press(move |s: &mut State| {
+                            preview_fx(s, &animation_preview);
+                        }),
+                )
+                .child(
+                    btn(&format!("tier-edit-{index}"), "Изменить", GOLD)
+                        .help("Подставить порог, звук и анимацию в форму")
+                        .on_press(move |s: &mut State| {
+                            s.panel.tier_edit = Some(index);
+                            s.panel.new_threshold.text = hud::money(edit_threshold);
+                            s.panel.new_sound.text = edit_sound.clone();
+                            s.panel.new_animation = edit_animation.clone();
+                            s.panel.status = format!("редактирование порога {}", hud::money(edit_threshold));
+                        }),
+                )
+                .child(
+                    btn(&format!("tier-play-{index}"), "▶", OK)
+                        .help("Прослушать звук")
+                        .on_press(move |s: &mut State| {
+                            request(s, "preview_sound", Some(json!({ "name": play_name.clone() })));
+                        }),
+                )
+                .child(
+                    btn(&format!("tier-del-{index}"), "Удалить", DANGER)
+                        .help("Удалить порог")
+                        .on_press(move |s: &mut State| {
+                            let mut tiers = s.panel.alert_tiers.clone();
+                            if index < tiers.len() {
+                                tiers.remove(index);
+                            }
+                            s.panel.tier_edit = None;
+                            send_tiers(s, &tiers);
+                        }),
+                ),
+        );
+    }
+    let sounds_hint = if p.sounds.is_empty() {
+        "звуки не загружены".to_string()
+    } else {
+        format!("доступные звуки: {}", p.sounds.iter().take(8).cloned().collect::<Vec<_>>().join(", "))
+    };
+    let mut tier_card_rows = tier_rows;
+    tier_card_rows.push(
+        row()
+            .key("tier-add")
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(text("Порог").font(SECTION).color(DIM))
+            .child(threshold_field(&p.new_threshold, 80.0))
+            .child(field("tier-sound", &p.new_sound, 150.0).on_edit(|s: &mut State| &mut s.panel.new_sound))
+            .child(
+                btn("tier-pick", "Выбрать звук", GOLD).on_press(|s: &mut State| {
+                    s.panel.picker = Some("sound".to_string());
+                    s.panel.picker_filter.text.clear();
+                }),
+            )
+            .child(
+                btn("tier-anim-pick", "Выбрать анимацию", GOLD).on_press(|s: &mut State| {
+                    s.panel.picker = Some("animation".to_string());
+                    s.panel.picker_filter.text.clear();
+                }),
+            )
+            .child(text(anim_label(&p.new_animation)).font(SECTION).color(DIM))
+            .child(
+                btn("tier-add-btn", if p.tier_edit.is_some() { "Сохранить" } else { "Добавить" }, OK).on_press(|s: &mut State| {
+                    let threshold = num(&s.panel.new_threshold.text);
+                    let sound = s.panel.new_sound.text.trim().to_string();
+                    let animation = if s.panel.new_animation.is_empty() {
+                        "none".to_string()
+                    } else {
+                        s.panel.new_animation.clone()
+                    };
+                    if threshold <= 0 {
+                        s.panel.error = "порог должен быть больше нуля".to_string();
+                        return;
+                    }
+                    let mut tiers = s.panel.alert_tiers.clone();
+                    match s.panel.tier_edit {
+                        Some(index) if index < tiers.len() => {
+                            tiers[index] = (threshold, sound, animation);
+                        }
+                        _ => tiers.push((threshold, sound, animation)),
+                    }
+                    tiers.sort_by_key(|(t, _, _)| std::cmp::Reverse(*t));
+                    s.panel.tier_edit = None;
+                    send_tiers(s, &tiers);
+                }),
+            )
+            .child(
+                btn("tier-clear", "Очистить", DIM).on_press(|s: &mut State| {
+                    s.panel.tier_edit = None;
+                    s.panel.new_threshold.text.clear();
+                    s.panel.new_sound.text.clear();
+                    s.panel.new_animation.clear();
+                }),
+            ),
+    );
+    tier_card_rows.push(
+        text("порог — сумма в голде, звук — файл из sounds, анимация — эффект на весь экран")
+            .font(SECTION)
+            .color(DIM),
+    );
+    tier_card_rows.push(
+        row()
+            .gap(8.0)
+            .child(
+                btn("tiers-save", "Сохранить пороги", OK)
+                    .help("Применить список порогов сразу")
+                    .on_press(|s: &mut State| {
+                        let tiers = s.panel.alert_tiers.clone();
+                        send_tiers(s, &tiers);
+                    }),
+            )
+            .child(
+                btn("tier-preview", "Прослушать", DIM).on_press(|s: &mut State| {
+                    request(
+                        s,
+                        "preview_sound",
+                        Some(json!({ "name": s.panel.new_sound.text.trim() })),
+                    )
+                }),
+            ),
+    );
+    tier_card_rows.push(text(sounds_hint).font(SECTION).color(DIM));
+
+    let mut fx_rows: Vec<El> = vec![
+        setting_line(
+            "Порог эффекта",
+            "cfg-fx-threshold",
+            &p.cfg_fx_threshold,
+            110.0,
+            "0 — показывать все дропы с выбранной анимацией",
+        ),
+        setting_line(
+            "Длительность, с",
+            "cfg-fx-duration",
+            &p.cfg_fx_duration,
+            90.0,
+            "обычный дроп; дорогой — на 2 с дольше",
+        ),
+        setting_line(
+            "Интенсивность, %",
+            "cfg-fx-intensity",
+            &p.cfg_fx_intensity,
+            90.0,
+            "50–200: сколько карт/монет рисовать",
+        ),
+    ];
+    if p.fx_monitors.len() > 1 {
+        let mut monitor_row = row()
+            .key("fx-monitors")
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(text("Монитор").font(SECTION).color(DIM));
+        for (index, label) in p.fx_monitors.iter().enumerate() {
+            let active = p.fx_monitor == index;
+            monitor_row = monitor_row.child(
+                btn(
+                    &format!("fx-monitor-{index}"),
+                    label.as_str(),
+                    if active { GOLD } else { DIM },
+                )
+                .on_press(move |s: &mut State| {
+                    s.panel.fx_monitor = index;
+                    crate::apply_fx_monitor(index);
+                    request(
+                        s,
+                        "set_settings",
+                        Some(json!({ "values": { "fx": { "monitor": index } } })),
+                    );
+                }),
+            );
+        }
+        fx_rows.push(monitor_row);
+    } else {
+        fx_rows.push(text("Монитор: основной (других нет)").font(SECTION).color(DIM));
+    }
+    let fx_card = settings_card("card-fx", "ЭФФЕКТ ДРОПА", fx_rows);
+
+    let scale_percent = (s.scale * 100.0).round() as i32;
+    let scale_row = row()
+        .key("scale-row")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(text("Масштаб интерфейса").font(SECTION).color(DIM))
+        .child(
+            btn("scale-minus", "−10%", GOLD)
+                .help("Уменьшить масштаб HUD и панели")
+                .on_press(|s: &mut State| change_scale(s, -0.1)),
+        )
+        .child(
+            text(format!("{scale_percent}%"))
+                .key("scale-value")
+                .font(BODY)
+                .color(TEXT),
+        )
+        .child(
+            btn("scale-plus", "+10%", GOLD)
+                .help("Увеличить масштаб HUD и панели")
+                .on_press(|s: &mut State| change_scale(s, 0.1)),
+        )
+        .child(
+            btn("scale-100", "100%", DIM)
+                .help("Вернуть масштаб 100%")
+                .on_press(|s: &mut State| apply_scale(s, 1.0)),
+        );
+    let scale_card = settings_card(
+        "card-interface",
+        "ИНТЕРФЕЙС",
+        vec![
+            scale_row,
+            text("Масштаб 50–150% с шагом 10%; действует на HUD, панель и окно аналитики")
+                .font(SECTION)
+                .color(DIM),
+        ],
+    );
+    let theme_card = settings_card(
+        "card-theme",
+        "ОФОРМЛЕНИЕ HUD",
+        vec![
+            row()
+                .key("theme-row")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(text("Тема").font(SECTION).color(DIM))
+                .child(
+                    btn(
+                        "theme-glass",
+                        "Стекло",
+                        if s.theme == Theme::Glass { GOLD } else { DIM },
+                    )
+                    .help("Стеклянный HUD (по умолчанию)")
+                    .on_press(|s: &mut State| {
+                        s.theme = Theme::Glass;
+                        crate::save_hud_theme("glass");
+                    }),
+                )
+                .child(
+                    btn(
+                        "theme-royal",
+                        "Royal Quest",
+                        if s.theme == Theme::Royal { GOLD } else { DIM },
+                    )
+                    .help("Пергаментная таблица, глянцевые кнопки, стальная рамка")
+                    .on_press(|s: &mut State| {
+                        s.theme = Theme::Royal;
+                        crate::save_hud_theme("royal");
+                    }),
+                ),
+            text("Стекло — полупрозрачный HUD (по умолчанию).")
+                .font(SECTION)
+                .color(DIM),
+            text("Royal Quest — пергаментная таблица, крупные иконки, красная «Пауза» и зелёная «Продолжить»")
+                .font(SECTION)
+                .color(DIM),
+        ],
+    );
+
+    let exp_card = settings_card(
+        "card-engine",
+        "ОПЫТ И УБИЙСТВА",
+        vec![
+            row()
+                .key("engine-exp-row")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    btn(
+                        "engine-exp-toggle",
+                        "Опыт: вкл",
+                        if p.cfg_exp_enabled && p.cfg_exp_hud { GOLD } else { DIM },
+                    )
+                    .help("Считывать опыт и убийства и показывать строки опыта на HUD")
+                    .on_press(|s: &mut State| {
+                        s.panel.cfg_exp_enabled = true;
+                        s.panel.cfg_exp_hud = true;
+                        request(
+                            s,
+                            "set_settings",
+                            Some(json!({ "values": { "engine": {
+                                "exp_enabled": true, "exp_hud": true
+                            } } })),
+                        );
+                    }),
+                )
+                .child(
+                    btn(
+                        "engine-exp-hud-toggle",
+                        "Скрыть из худа",
+                        if p.cfg_exp_enabled && !p.cfg_exp_hud { GOLD } else { DIM },
+                    )
+                    .help("Считывать опыт и убийства и сохранять в историю сессии, но не показывать на HUD")
+                    .on_press(|s: &mut State| {
+                        s.panel.cfg_exp_enabled = true;
+                        s.panel.cfg_exp_hud = false;
+                        request(
+                            s,
+                            "set_settings",
+                            Some(json!({ "values": { "engine": {
+                                "exp_enabled": true, "exp_hud": false
+                            } } })),
+                        );
+                    }),
+                )
+                .child(
+                    btn(
+                        "engine-exp-off",
+                        "Полностью выключить",
+                        if !p.cfg_exp_enabled { GOLD } else { DIM },
+                    )
+                    .help("Не читать и не считать опыт и убийства; HUD без строк опыта")
+                    .on_press(|s: &mut State| {
+                        s.panel.cfg_exp_enabled = false;
+                        s.panel.cfg_exp_hud = false;
+                        request(
+                            s,
+                            "set_settings",
+                            Some(json!({ "values": { "engine": {
+                                "exp_enabled": false, "exp_hud": false
+                            } } })),
+                        );
+                    }),
+                ),
+            text("вкл — считать и показывать на HUD · скрыть — считать и сохранять в историю без строк на HUD · выкл — не читать и не считать")
+                .font(SECTION)
+                .color(DIM),
+        ],
+    );
+
+    let regions_card = settings_card(
+        "regions-card",
+        "ОБЛАСТИ ЗАХВАТА",
+        vec![
+            if p.regions_text.is_empty() {
+                text("данные не запрошены").font(SECTION).color(DIM)
+            } else {
+                text(p.regions_text.clone()).font(SECTION).color(TEXT)
+            },
+            row()
+                .gap(8.0)
+                .child(
+                    btn("regions-pick", "Выбрать области", GOLD)
+                        .help("Выделить чат, локацию и (при желании) журнал боя")
+                        .on_press(|s: &mut State| {
+                            s.panel.status = "открываю окно выбора…".to_string();
+                            request(s, "pick_regions", None);
+                        }),
+                )
+                .child(
+                    btn("regions-check", "Проверить OCR", DIM)
+                        .help("Прочитать области и показать, что видит OCR")
+                        .on_press(|s: &mut State| request(s, "check_regions", None)),
+                ),
+            if p.regions_check.is_empty() {
+                text("").h(0.0)
+            } else {
+                text(p.regions_check.clone()).font(SECTION).color(TEXT)
+            },
+        ],
+    );
+
+    let cards_card = settings_card(
+        "card-cards",
+        "КАРТЫ",
+        vec![
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(text("Цена знака").font(BODY).color(TEXT))
+                .child(el().grow(1.0))
+                .child(
+                    field("card-sign-price", &p.cfg_card_sign_price, 130.0).on_edit(|s: &mut State| {
+                        hud::format_money_input(&mut s.panel.cfg_card_sign_price);
+                        &mut s.panel.cfg_card_sign_price
+                    }),
+                )
+                .child(
+                    btn("card-sign-save", "Сохранить", OK)
+                        .help("Сохранить цену знака для расчёта стоимости карт")
+                        .on_press(|s: &mut State| {
+                            request(
+                                s,
+                                "set_settings",
+                                Some(json!({
+                                    "values": {
+                                        "cards": {
+                                            "sign_price": num(&s.panel.cfg_card_sign_price.text),
+                                        }
+                                    }
+                                })),
+                            );
+                        }),
+                ),
+            text("цена карты = знаки × цена знака; цена карты в списке выше расчётной — используется она")
+                .font(SECTION)
+                .color(DIM),
+        ],
+    );
+
+    let sound_card = settings_card(
+        "card-sound",
+        "ЗВУК ОПОВЕЩЕНИЯ",
+        vec![
+            setting_line("Громкость, %", "cfg-volume", &p.cfg_volume, 90.0, "0–100; применяется к звукам порогов"),
+            text("имя файла из папки sounds").font(SECTION).color(DIM),
+            row()
+                .gap(8.0)
+                .child(field("sound-preview", &p.sound_preview, 240.0).on_edit(|s: &mut State| &mut s.panel.sound_preview))
+                .child(
+                    btn("sound-play", "Прослушать", DIM)
+                        .help("Проиграть указанный звук")
+                        .on_press(|s: &mut State| {
+                            request(s, "preview_sound", Some(json!({ "name": s.panel.sound_preview.text.trim() })))
+                        }),
+                ),
+            row().gap(8.0).child(
+                btn("sound-open-dir", "Открыть папку со звуками", DIM)
+                    .help("Открыть папку sounds рядом с программой (можно добавлять свои mp3 и wav)")
+                    .on_press(|_: &mut State| crate::open_sounds_dir()),
+            ),
+        ],
+    );
+
+    let ocr_card = settings_card(
+        "card-engine-ocr",
+        "ОБРАБОТКА ЧАТА И OCR",
+        vec![
+            setting_line("Интервал, с", "cfg-interval", &p.cfg_interval, 90.0, "как часто движок смотрит чат"),
+            setting_line("Принудительный OCR, с", "cfg-force-ocr", &p.cfg_force_ocr, 90.0, "страховка, если картинка долго не меняется"),
+            setting_line("Скан локаций, с", "cfg-loc-scan", &p.cfg_loc_scan, 90.0, "как часто перечитывать название локации"),
+            setting_line("Языки OCR", "cfg-ocr-lang", &p.cfg_ocr_lang, 140.0, "например rus+eng"),
+            setting_line(
+                "Экземпляры OCR",
+                "cfg-ocr-workers",
+                &p.cfg_ocr_workers,
+                90.0,
+                "auto — 1, до 5 при нагрузке; или 1..5",
+            ),
+            setting_line(
+                "Мирные локации",
+                "cfg-excluded",
+                &p.cfg_excluded,
+                430.0,
+                "через запятую; там чат не читается и время стоит",
+            ),
+            text(if s.stats.paused {
+                "OCR: пауза".to_string()
+            } else if s.stats.ocr_lag >= 10 {
+                format!("OCR отстаёт: {} с", s.stats.ocr_lag)
+            } else {
+                "OCR: в норме".to_string()
+            })
+            .font(SECTION)
+            .color(if s.stats.ocr_lag >= 10 && !s.stats.paused { WARN } else { DIM }),
+        ],
+    );
+
+    let session_card = settings_card(
+        "card-session",
+        "СЕССИИ И ПОИСК",
+        vec![
+            setting_line("Автосохранение, с", "cfg-autosave", &p.cfg_autosave, 90.0, "как часто сохранять текущую сессию"),
+            setting_line("Порог нечёткого поиска", "cfg-fuzzy", &p.cfg_fuzzy, 90.0, "0.82 — баланс точности и совпадений"),
+            setting_line(
+                "Допуск опечаток (0–2 буквы)",
+                "cfg-fuzzy-distance",
+                &p.cfg_fuzzy_distance,
+                90.0,
+                "Левенштейн по имени: 0 — выкл, 1–2 правки (по умолчанию 2)",
+            ),
+        ],
+    );
+
+    let service_card = settings_card(
+        "card-service",
+        "СЕРВИС",
+        vec![row()
+            .gap(8.0)
+            .child(
+                btn("open-data", "Открыть папку данных", DIM)
+                    .help("Настройки, база loottrack.db, сессии и логи")
+                    .on_press(|_: &mut State| crate::open_data_dir()),
+            )
+            .child(
+                btn("open-log", "Открыть лог", DIM)
+                    .help("loottrack.log — диагностика")
+                    .on_press(|_: &mut State| crate::open_log_file()),
+            )
+            .child(
+                btn("open-trace", "Открыть trace", DIM)
+                    .help("trace.log — трассировка OCR")
+                    .on_press(|_: &mut State| crate::open_trace_file()),
+            )],
+    );
+
+    let mut tabs = row().key("settings-tabs").w_full().gap(6.0);
+    for tab in SettingsTab::ALL {
+        let active = p.settings_tab == tab;
+        let hint = match tab {
+            SettingsTab::Basic => "Основные: интерфейс, тема, захват, опыт, карты, звук",
+            SettingsTab::Advanced => "Расширенные: OCR, сессии и поиск, эффект дропа, сервис",
+        };
+        tabs.push_child(
+            btn(&format!("settings-tab-{}", tab.key()), tab.label(), if active { GOLD } else { DIM })
+                .help(hint)
+                .on_press(move |s: &mut State| {
+                    s.panel.settings_tab = tab;
+                }),
+        );
+    }
+
+    let mut root = col().key("settings-section").gap(8.0);
+    if p.wizard_step > 0 {
+        root.push_child(wizard_card(p, s.stats.window_found));
+    }
+    root.push_child(tabs);
+    root.push_child(
+        row()
+            .key("settings-actions")
+            .w_full()
+            .gap(8.0)
+            .child(
+                btn("settings-save", "Сохранить настройки", OK)
+                    .help("Отправить движку все изменения настроек (с любой вкладки)")
+                    .on_press(|s: &mut State| {
+                        let threshold = num(&s.panel.cfg_fx_threshold.text);
+                        let duration = float_num(&s.panel.cfg_fx_duration.text).clamp(0.5, 10.0);
+                        let intensity = (float_num(&s.panel.cfg_fx_intensity.text) / 100.0).clamp(0.5, 2.0);
+                        let monitor = s.panel.fx_monitor;
+                        let payload = settings_save_values(&s.panel);
+                        request(s, "set_settings", Some(payload));
+                        crate::apply_fx_settings(threshold, duration as f32, intensity as f32, monitor);
+                    }),
+            )
+            .child(
+                btn("settings-reset", "Сбросить всё", DANGER)
+                    .help("Вернуть все настройки к значениям по умолчанию (с подтверждением)")
+                    .on_press(|s: &mut State| {
+                        s.panel.confirm = Some(Confirm {
+                            question: "Вернуть все настройки к значениям по умолчанию?".to_string(),
+                            action: ConfirmAction::ResetSettings,
+                        });
+                    }),
+            ),
+    );
+    match p.settings_tab {
+        SettingsTab::Basic => {
+            root.push_child(scale_card);
+            root.push_child(theme_card);
+            root.push_child(exp_card);
+            root.push_child(regions_card);
+            root.push_child(cards_card);
+            root.push_child(settings_card("card-tiers", "СРАБАТЫВАНИЯ (ПОРОГ · ЗВУК)", tier_card_rows));
+            root.push_child(sound_card);
+        }
+        SettingsTab::Advanced => {
+            root.push_child(ocr_card);
+            root.push_child(session_card);
+            root.push_child(fx_card);
+            root.push_child(service_card);
+        }
+    }
+    root
+}
+
+/// Полное окно панели: заголовок, навигация, статус, раздел, модалка.
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    cx.zoom(s.scale);
+    let p = &s.panel;
+    let nav = Section::ALL
+        .into_iter()
+        .map(|section| {
+            let active = p.section == section;
+            btn(
+                &format!("nav-{}", section.label()),
+                section.label(),
+                if active { GOLD } else { DIM },
+            )
+            .help(format!("Открыть раздел «{}»", section.label()))
+            .on_press(move |s: &mut State| select(s, section))
+        })
+        .collect::<Vec<_>>();
+
+    let status_color = if p.error.is_empty() { DIM } else { DANGER };
+    let status_text = if p.error.is_empty() { p.status.clone() } else { p.error.clone() };
+
+    let mut root = col()
+        .key("panel-root")
+        .w_full()
+        .h_full()
+        .padding(14.0)
+        .gap(10.0)
+        .radius(18.0)
+        .fill(BG).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }), (0.25, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 })])
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.38 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 })
+        .on_drag(|_: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::drag_panel(*d))
+        .child(
+            row()
+                .key("panel-header")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(text("LOOTTRACK").font(TITLE).color(GOLD))
+                .child(el().grow(1.0))
+                .child(text(if status_text.is_empty() { "панель" } else { &status_text }).font(SECTION).color(status_color))
+                .child(
+                    small_btn("open-analytics-window", "Аналитика", GOLD)
+                        .help("Открыть отдельное окно «Аналитика и история»")
+                        .on_press(|_: &mut State| crate::open_analytics_window()),
+                )
+                .child(
+                    btn("panel-close", "×", DIM)
+                        .help("Закрыть панель")
+                        .on_press(|_: &mut State, tx: &mut Tx| {
+                            tx.close_window();
+                        }),
+                ),
+        );
+    let mut nav_row = row().key("panel-nav").gap(6.0).w_full();
+    for button in nav {
+        nav_row.push_child(button);
+    }
+    root.push_child(nav_row);
+
+    let content = match p.section {
+        Section::Unknown => unknown_view(s),
+        Section::Prices => prices_view(s),
+        Section::History => history_view(s),
+        Section::Analytics => analytics_view(s),
+        Section::Settings => settings_view(s),
+    };
+    // Содержимое разделов бывает длинным (500+ цен, история): прокручиваем,
+    // чтобы окно не растягивалось под список.
+    let mut body = col()
+        .key("panel-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    body.push_child(content);
+    root.push_child(body);
+    // Подтверждение — фиксированное внизу, а не в прокручиваемом списке.
+    if let Some(confirm) = &p.confirm {
+        root.push_child(
+            col()
+                .key("confirm-card")
+                .gap(8.0)
+                .padding(12.0)
+                .radius(8.0)
+                .fill(Color { r: 0.2, g: 0.16, b: 0.08, a: 1.0 })
+                .child(text(confirm.question.clone()).font(BODY).color(TEXT))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            btn("confirm-yes", "Да", OK).on_press(|s: &mut State| {
+                                s.panel.confirm_pressed();
+                            }),
+                        )
+                        .child(
+                            btn("confirm-no", "Отмена", DIM).on_press(|s: &mut State| {
+                                s.panel.confirm = None;
+                            }),
+                        ),
+                ),
+        );
+    }
+    if p.picker.is_some() {
+        root.push_child(picker_modal(s));
+    }
+    if p.session_view.is_some() {
+        root.push_child(session_modal(s));
+    }
+    root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        State::default()
+    }
+
+    #[test]
+    fn apply_result_errors_and_success() {
+        let mut s = state();
+        s.panel.pending.push((5, "get_prices".to_string()));
+        s.panel.apply_result(5, false, &json!(null), "нет базы");
+        assert_eq!(s.panel.error, "get_prices: нет базы");
+        assert!(s.panel.status.is_empty());
+
+        s.panel.pending.push((6, "get_prices".to_string()));
+        s.panel.apply_result(6, true, &json!({"items": [["Морион", 9900]]}), "");
+        assert_eq!(s.panel.price_rows, vec![("Морион".to_string(), 9900)]);
+        assert!(s.panel.status.is_empty(), "после get_* статус пустой: {:?}", s.panel.status);
+        assert!(s.panel.pending.is_empty());
+    }
+
+    #[test]
+    fn apply_result_unknown_id_is_tolerated() {
+        let mut s = state();
+        s.panel.apply_result(99, true, &json!({}), "");
+        assert!(s.panel.status.is_empty());
+    }
+
+    #[test]
+    fn apply_result_mutations_set_short_status() {
+        let cases = [
+            ("set_price", "цена сохранена"),
+            ("delete_price", "цена удалена"),
+            ("bind_price", "цена привязана"),
+            ("set_alias", "синоним сохранён"),
+            ("clear_aliases", "синонимы очищены"),
+            ("remove_unknown", "трофей убран из неизвестных"),
+            ("clear_unknown", "неизвестные очищены"),
+            ("set_settings", "настройки сохранены"),
+            ("reset_settings", "настройки сброшены"),
+        ];
+        for (cmd, expected) in cases {
+            let mut s = state();
+            s.panel.wizard_done = true;
+            s.panel.status = "старое".to_string();
+            s.panel.pending.push((1, cmd.to_string()));
+            s.panel.apply_result(1, true, &json!({}), "");
+            assert_eq!(s.panel.status, expected, "{cmd}");
+            assert!(s.panel.error.is_empty(), "{cmd}: {:?}", s.panel.error);
+        }
+        // Ошибка мутации: статус очищается, текст ошибки с именем команды.
+        let mut s = state();
+        s.panel.pending.push((2, "set_price".to_string()));
+        s.panel.apply_result(2, false, &json!(null), "нет цены");
+        assert!(s.panel.status.is_empty());
+        assert_eq!(s.panel.error, "set_price: нет цены");
+    }
+
+    #[test]
+    fn select_clears_status() {
+        let mut s = state();
+        s.panel.status = "цена сохранена".to_string();
+        select(&mut s, Section::Unknown);
+        assert!(s.panel.status.is_empty());
+    }
+
+    #[test]
+    fn plural_forms_for_sessions_and_trophies() {
+        assert_eq!(plural(1, "сессия", "сессии", "сессий"), "1 сессия");
+        assert_eq!(plural(2, "сессия", "сессии", "сессий"), "2 сессии");
+        assert_eq!(plural(5, "сессия", "сессии", "сессий"), "5 сессий");
+        assert_eq!(plural(11, "сессия", "сессии", "сессий"), "11 сессий");
+        assert_eq!(plural(21, "сессия", "сессии", "сессий"), "21 сессия");
+        assert_eq!(plural(0, "вид", "вида", "видов"), "0 видов");
+        assert_eq!(plural(1, "вид", "вида", "видов"), "1 вид");
+        assert_eq!(plural(3, "вид", "вида", "видов"), "3 вида");
+        assert_eq!(plural(1, "трофей", "трофея", "трофеев"), "1 трофей");
+        assert_eq!(plural(2, "трофей", "трофея", "трофеев"), "2 трофея");
+        assert_eq!(plural(5, "трофей", "трофея", "трофеев"), "5 трофеев");
+        assert_eq!(plural(11, "трофей", "трофея", "трофеев"), "11 трофеев");
+        assert_eq!(plural(12, "трофей", "трофея", "трофеев"), "12 трофеев");
+        assert_eq!(plural(21, "трофей", "трофея", "трофеев"), "21 трофей");
+        assert_eq!(plural(22, "трофей", "трофея", "трофеев"), "22 трофея");
+        assert_eq!(
+            plural(1, "наименование", "наименования", "наименований"),
+            "1 наименование"
+        );
+        assert_eq!(
+            plural(4, "наименование", "наименования", "наименований"),
+            "4 наименования"
+        );
+    }
+
+    #[test]
+    fn session_blocks_put_unknown_above_items() {
+        let detail = SessionDetail {
+            title: "Текущая сессия".to_string(),
+            current: true,
+            location: "Пещеры".to_string(),
+            seconds: 10,
+            total: 100,
+            gold: 0,
+            items_value: 100,
+            items: vec![SessionItem {
+                name: "Морион".into(),
+                qty: 1,
+                price: Some(100),
+                total: Some(100),
+            }],
+            unknown: vec![("Шкура".to_string(), 2)],
+            exp: None,
+            exp_per_hour: None,
+            kills: Some(vec![("Кабан".to_string(), 1)]),
+        };
+        assert_eq!(
+            session_block_order(&detail, true),
+            vec![
+                SessionBlock::Unknown,
+                SessionBlock::ItemsHeader,
+                SessionBlock::Items,
+                SessionBlock::Kills
+            ]
+        );
+        // Без опыта/убийств и без неизвестных — только таблица трофеев.
+        let mut plain = detail.clone();
+        plain.unknown.clear();
+        plain.kills = None;
+        assert_eq!(
+            session_block_order(&plain, true),
+            vec![SessionBlock::ItemsHeader, SessionBlock::Items]
+        );
+        // При выключенном учёте убийства скрыты.
+        assert_eq!(
+            session_block_order(&detail, false),
+            vec![
+                SessionBlock::Unknown,
+                SessionBlock::ItemsHeader,
+                SessionBlock::Items
+            ]
+        );
+    }
+
+    #[test]
+    fn session_trophies_summary_uses_money_and_forms() {
+        let mut detail = SessionDetail {
+            title: "Текущая сессия".to_string(),
+            current: true,
+            location: "Пещеры".to_string(),
+            seconds: 10,
+            total: 1234,
+            gold: 0,
+            items_value: 1234,
+            items: vec![SessionItem {
+                name: "Морион".into(),
+                qty: 1,
+                price: Some(1234),
+                total: Some(1234),
+            }],
+            unknown: vec![],
+            exp: None,
+            exp_per_hour: None,
+            kills: None,
+        };
+        assert_eq!(trophies_summary(&detail), "Трофеи: 1 трофей · 1 234");
+        detail.items.push(SessionItem {
+            name: "Клык".into(),
+            qty: 1,
+            price: Some(0),
+            total: Some(0),
+        });
+        assert_eq!(trophies_summary(&detail), "Трофеи: 2 трофея · 1 234");
+        detail.items.push(SessionItem {
+            name: "Шкура".into(),
+            qty: 3,
+            price: Some(0),
+            total: Some(0),
+        });
+        assert_eq!(trophies_summary(&detail), "Трофеи: 5 трофеев · 1 234");
+        detail.items.push(SessionItem {
+            name: "Кость".into(),
+            qty: 16,
+            price: Some(0),
+            total: Some(0),
+        });
+        assert_eq!(trophies_summary(&detail), "Трофеи: 21 трофей · 1 234");
+    }
+
+    #[test]
+    fn apply_result_sessions_and_analytics() {
+        let mut s = state();
+        s.panel.pending.push((1, "get_sessions".to_string()));
+        s.panel.apply_result(
+            1,
+            true,
+            &json!({"history": [{"file": "a.json", "date": "2026-12-12 10:00", "total": 5000,
+                "gold_picked": 4000, "items_value": 1000, "duration_seconds": 600,
+                "location": "Пещеры"}]}),
+            "",
+        );
+        assert_eq!(s.panel.session_rows.len(), 1);
+        assert_eq!(s.panel.session_rows[0].total, 5000);
+
+        s.panel.pending.push((2, "get_analytics".to_string()));
+        s.panel.apply_result(
+            2,
+            true,
+            &json!({"sessions": 1, "total": 5000, "gold": 4000, "items_value": 1000,
+                "seconds": 600, "per_hour": 30000,
+                "locations": [{"location": "Пещеры", "seconds": 600, "total": 5000, "gold": 4000, "items_value": 1000}],
+                "items": [["Морион", 2, 19800]]}),
+            "",
+        );
+        let data = s.panel.analytics.expect("analytics");
+        assert_eq!(data.sessions, 1);
+        assert_eq!(data.locations[0].0, "Пещеры");
+        assert_eq!(data.items[0], ("Морион".to_string(), 2, 19800));
+    }
+
+    #[test]
+    fn ocr_workers_field_parse_and_load() {
+        assert_eq!(ocr_workers_value("auto"), json!("auto"));
+        assert_eq!(ocr_workers_value(" AUTO "), json!("auto"));
+        assert_eq!(ocr_workers_value(""), json!("auto"));
+        assert_eq!(ocr_workers_value("0"), json!("auto"));
+        assert_eq!(ocr_workers_value("6"), json!("auto"));
+        assert_eq!(ocr_workers_value("abc"), json!("auto"));
+        assert_eq!(ocr_workers_value("1"), json!(1));
+        assert_eq!(ocr_workers_value("5"), json!(5));
+
+        let mut p = PanelState::default();
+        apply_settings_fields(
+            &mut p,
+            &json!({"engine": {"ocr_workers": "auto", "ocr_lang": "rus+eng"}}),
+        );
+        assert_eq!(p.cfg_ocr_workers.text, "auto");
+        apply_settings_fields(&mut p, &json!({"engine": {"ocr_workers": 3}}));
+        assert_eq!(p.cfg_ocr_workers.text, "3");
+        apply_settings_fields(&mut p, &json!({"engine": {}}));
+        assert_eq!(p.cfg_ocr_workers.text, "auto");
+    }
+
+    #[test]
+    fn excluded_locations_parse() {
+        assert_eq!(
+            split_locations(" Столица Варлон, Аранта ,, Башня Ксеноса, аранта "),
+            vec![
+                "Столица Варлон".to_string(),
+                "Аранта".to_string(),
+                "Башня Ксеноса".to_string()
+            ]
+        );
+        assert!(split_locations("   ").is_empty());
+    }
+
+    #[test]
+    fn select_sends_fetches_when_engine_absent() {
+        let mut s = state();
+        // Движок не запущен: ошибка вместо тишины, раздел переключается.
+        select(&mut s, Section::Prices);
+        assert_eq!(s.panel.section, Section::Prices);
+        assert_eq!(s.panel.error, "движок не запущен");
+    }
+
+    #[test]
+    fn session_detail_from_payload_builds_items_prices_and_unknown() {
+        let payload = json!({
+            "saved_at": "2026-12-12T13:54:05",
+            "location": "Пещеры",
+            "elapsed_seconds": 222,
+            "total": 32974,
+            "gold_picked": 16040,
+            "items_value": 16934,
+            "items": {"Клык": 2, "Морион": 3, "Без журнала": 1},
+            "unknown": {"Шкура": 1, "Клык волка": 2},
+            "event_log": [
+                {"type": "item", "name": "Морион", "quantity": 3, "total": 29700},
+                {"type": "item", "name": "Клык", "quantity": 2, "total": 300},
+                {"type": "item", "name": "Только в журнале", "quantity": 1, "total": 50},
+                {"type": "item_unknown", "name": "Шкура", "quantity": 1, "total": 0},
+                {"type": "item_unknown", "name": "Кость", "quantity": 2, "total": 0},
+                {"type": "gold", "amount": 500}
+            ]
+        });
+        let detail = session_detail_from_payload(&payload).expect("session");
+        assert_eq!(detail.title, "Сохранённая сессия · 2026-12-12 13:54");
+        assert!(!detail.current);
+        assert_eq!(detail.location, "Пещеры");
+        assert_eq!(detail.seconds, 222);
+        assert_eq!(detail.total, 32974);
+        assert_eq!(detail.gold, 16040);
+        assert_eq!(detail.items_value, 16934);
+        let names: Vec<&str> = detail.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Морион", "Клык", "Только в журнале", "Без журнала"]
+        );
+        assert_eq!(
+            detail.items[0],
+            SessionItem {
+                name: "Морион".into(),
+                qty: 3,
+                price: Some(9900),
+                total: Some(29700),
+            }
+        );
+        assert_eq!(
+            detail.items[1],
+            SessionItem {
+                name: "Клык".into(),
+                qty: 2,
+                price: Some(150),
+                total: Some(300),
+            }
+        );
+        assert_eq!(
+            detail.items[2],
+            SessionItem {
+                name: "Только в журнале".into(),
+                qty: 1,
+                price: Some(50),
+                total: Some(50),
+            }
+        );
+        assert_eq!(
+            detail.items[3],
+            SessionItem {
+                name: "Без журнала".into(),
+                qty: 1,
+                price: None,
+                total: None,
+            }
+        );
+        assert_eq!(
+            detail.unknown,
+            vec![
+                ("Клык волка".to_string(), 2),
+                ("Кость".to_string(), 2),
+                ("Шкура".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_detail_without_event_log_shows_positions_without_price() {
+        let payload = json!({
+            "location": "Старая локация",
+            "elapsed_seconds": 30,
+            "total": 500,
+            "gold_picked": 500,
+            "items_value": 0,
+            "items": {"Морион": 2},
+            "unknown": {"Клык": 1}
+        });
+        let detail = session_detail_from_payload(&payload).expect("session");
+        assert_eq!(detail.title, "Сохранённая сессия");
+        assert_eq!(detail.location, "Старая локация");
+        assert_eq!(
+            detail.items,
+            vec![SessionItem {
+                name: "Морион".into(),
+                qty: 2,
+                price: None,
+                total: None,
+            }]
+        );
+        assert_eq!(detail.unknown, vec![("Клык".to_string(), 1)]);
+        assert!(session_detail_from_payload(&json!(null)).is_none());
+    }
+
+    #[test]
+    fn session_detail_uses_items_count_and_log_total_on_mismatch() {
+        let payload = json!({
+            "location": "Пещеры",
+            "items": {"Морион": 10},
+            "event_log": [{"type": "item", "name": "Морион", "quantity": 3, "total": 3000}]
+        });
+        let detail = session_detail_from_payload(&payload).expect("session");
+        assert_eq!(
+            detail.items,
+            vec![SessionItem {
+                name: "Морион".into(),
+                qty: 10,
+                price: Some(1000),
+                total: Some(3000),
+            }]
+        );
+
+        // Совсем без локации — нейтральная подпись.
+        let bare = session_detail_from_payload(&json!({"items": {}})).expect("session");
+        assert_eq!(bare.location, "неизвестно");
+        assert!(bare.items.is_empty());
+    }
+
+    #[test]
+    fn current_session_detail_from_stats() {
+        let stats = crate::protocol::Stats {
+            total: 40000,
+            gold: 10000,
+            items_value: 30000,
+            elapsed: 90,
+            location: "Пещеры".to_string(),
+            items_map: vec![
+                ("Морион".to_string(), 3),
+                ("Клык".to_string(), 2),
+                ("Без цены".to_string(), 1),
+            ],
+            item_values_map: vec![("Морион".to_string(), 29700), ("Клык".to_string(), 300)],
+            unknown_map: vec![("Шкура".to_string(), 1), ("Клык волка".to_string(), 2)],
+            ..Default::default()
+        };
+        let detail = SessionDetail::from_stats(&stats);
+        assert!(detail.current);
+        assert_eq!(detail.title, "Текущая сессия");
+        assert_eq!(detail.location, "Пещеры");
+        assert_eq!(detail.seconds, 90);
+        assert_eq!(detail.total, 40000);
+        assert_eq!(detail.gold, 10000);
+        assert_eq!(detail.items_value, 30000);
+        let names: Vec<&str> = detail.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["Морион", "Клык", "Без цены"]);
+        assert_eq!(detail.items[0].price, Some(9900));
+        assert_eq!(detail.items[0].total, Some(29700));
+        assert_eq!(detail.items[1].price, Some(150));
+        assert_eq!(detail.items[1].total, Some(300));
+        assert_eq!(detail.items[2].price, None);
+        assert_eq!(detail.items[2].total, None);
+        assert_eq!(
+            detail.unknown,
+            vec![("Клык волка".to_string(), 2), ("Шкура".to_string(), 1)]
+        );
+
+        // Старый движок без item_values: позиции есть, цены — прочерк.
+        let old = crate::protocol::Stats {
+            items_map: vec![("Морион".to_string(), 2)],
+            ..Default::default()
+        };
+        let detail = SessionDetail::from_stats(&old);
+        assert_eq!(
+            detail.items,
+            vec![SessionItem {
+                name: "Морион".into(),
+                qty: 2,
+                price: None,
+                total: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn apply_result_get_session_opens_saved_session_view() {
+        let mut s = state();
+        s.panel.pending.push((7, "get_session".to_string()));
+        s.panel.apply_result(
+            7,
+            true,
+            &json!({"session": {
+                "saved_at": "2026-12-12T13:54:05",
+                "location": "Пещеры",
+                "elapsed_seconds": 60,
+                "total": 9900,
+                "gold_picked": 0,
+                "items_value": 9900,
+                "items": {"Морион": 1},
+                "event_log": [{"type": "item", "name": "Морион", "quantity": 1, "total": 9900}]
+            }}),
+            "",
+        );
+        let view = s.panel.session_view.as_ref().expect("session_view");
+        assert!(!view.current);
+        assert_eq!(view.title, "Сохранённая сессия · 2026-12-12 13:54");
+        assert_eq!(view.items[0].price, Some(9900));
+
+        // Переключение раздела закрывает окно сессии.
+        select(&mut s, Section::Unknown);
+        assert!(s.panel.session_view.is_none());
+    }
+
+    #[test]
+    fn session_detail_parses_exp_and_kills() {
+        let payload = json!({
+            "location": "Пещеры",
+            "elapsed_seconds": 60,
+            "exp": 1234,
+            "exp_per_hour": 74040,
+            "kills": {"Кабан": 2, "Жук Носорог": 1},
+            "items": {}
+        });
+        let detail = session_detail_from_payload(&payload).expect("session");
+        assert_eq!(detail.exp, Some(1234));
+        assert_eq!(detail.exp_per_hour, Some(74040));
+        assert_eq!(
+            detail.kills,
+            Some(vec![("Кабан".to_string(), 2), ("Жук Носорог".to_string(), 1)])
+        );
+
+        // Старая сессия без полей опыта/убийств: прочерки, а не нули.
+        let old = session_detail_from_payload(&json!({"items": {}, "elapsed_seconds": 60}))
+            .expect("old session");
+        assert_eq!(old.exp, None);
+        assert_eq!(old.exp_per_hour, None);
+        assert_eq!(old.kills, None);
+
+        // Если exp есть, а exp_per_hour нет — считаем по времени сессии.
+        let partial = session_detail_from_payload(
+            &json!({"items": {}, "elapsed_seconds": 10, "exp": 100}),
+        )
+        .expect("partial");
+        assert_eq!(partial.exp_per_hour, Some(36000));
+    }
+
+    #[test]
+    fn current_session_detail_includes_exp_and_kills() {
+        let stats = crate::protocol::Stats {
+            total: 100,
+            elapsed: 10,
+            location: "Пещеры".to_string(),
+            exp: 500,
+            exp_rate: 300,
+            kills: vec![("Кабан".to_string(), 2), ("Жук Носорог".to_string(), 1)],
+            ..Default::default()
+        };
+        let detail = SessionDetail::from_stats(&stats);
+        assert_eq!(detail.exp, Some(500));
+        assert_eq!(detail.exp_per_hour, Some(300));
+        assert_eq!(
+            detail.kills,
+            Some(vec![("Кабан".to_string(), 2), ("Жук Носорог".to_string(), 1)])
+        );
+    }
+
+    #[test]
+    fn analytics_parses_exp_and_monsters() {
+        let mut s = state();
+        s.panel.pending.push((3, "get_analytics".to_string()));
+        s.panel.apply_result(
+            3,
+            true,
+            &json!({"sessions": 1, "total": 10, "seconds": 60, "exp": 500,
+                "exp_per_hour": 30000, "kills": 4,
+                "monsters": [["Кабан", 3], ["Луговая Жужа", 1]]}),
+            "",
+        );
+        let data = s.panel.analytics.expect("analytics");
+        assert_eq!(data.exp, 500);
+        assert_eq!(data.exp_per_hour, 30000);
+        assert_eq!(data.kills, 4);
+        assert_eq!(
+            data.monsters,
+            vec![("Кабан".to_string(), 3), ("Луговая Жужа".to_string(), 1)]
+        );
+    }
+
+    #[test]
+    fn exp_settings_parse_three_modes() {
+        let mut p = PanelState::default();
+        // По умолчанию: опыт включён и показывается на HUD.
+        apply_settings_fields(&mut p, &json!({"engine": {}}));
+        assert!(p.cfg_exp_enabled);
+        assert!(p.cfg_exp_hud);
+        // Старый конфиг без exp_hud: exp_enabled=false — полное выключение.
+        apply_settings_fields(&mut p, &json!({"engine": {"exp_enabled": false}}));
+        assert!(!p.cfg_exp_enabled);
+        assert!(!p.cfg_exp_hud);
+        // «Скрыть из худа»: считаем и сохраняем, но строки на HUD скрыты.
+        apply_settings_fields(&mut p, &json!({"engine": {"exp_enabled": true, "exp_hud": false}}));
+        assert!(p.cfg_exp_enabled);
+        assert!(!p.cfg_exp_hud);
+        // Несогласованное состояние: при выключенном учёте HUD без опыта.
+        apply_settings_fields(&mut p, &json!({"engine": {"exp_enabled": false, "exp_hud": true}}));
+        assert!(!p.cfg_exp_enabled);
+        assert!(!p.cfg_exp_hud);
+        // Полное включение.
+        apply_settings_fields(&mut p, &json!({"engine": {"exp_enabled": true, "exp_hud": true}}));
+        assert!(p.cfg_exp_enabled);
+        assert!(p.cfg_exp_hud);
+    }
+
+    #[test]
+    fn fuzzy_distance_setting_parses_and_defaults_to_two() {
+        assert_eq!(fuzzy_distance_value("2"), 2);
+        assert_eq!(fuzzy_distance_value(" 1 "), 1);
+        assert_eq!(fuzzy_distance_value("0"), 0);
+        assert_eq!(fuzzy_distance_value(""), 2);
+        assert_eq!(fuzzy_distance_value("auto"), 2);
+        assert_eq!(fuzzy_distance_value("3"), 2);
+        assert_eq!(fuzzy_distance_value("-1"), 2);
+
+        let mut p = PanelState::default();
+        apply_settings_fields(&mut p, &json!({"engine": {}}));
+        assert_eq!(p.cfg_fuzzy_distance.text, "2");
+        apply_settings_fields(&mut p, &json!({"engine": {"fuzzy_max_distance": 1}}));
+        assert_eq!(p.cfg_fuzzy_distance.text, "1");
+        apply_settings_fields(&mut p, &json!({"engine": {"fuzzy_max_distance": 0}}));
+        assert_eq!(p.cfg_fuzzy_distance.text, "0");
+    }
+
+    #[test]
+    fn parse_unknown_history_and_apply_result() {
+        let mut s = state();
+        assert!(s.panel.unknown_history.is_empty());
+        s.panel.pending.push((11, "get_unknowns".to_string()));
+        s.panel.apply_result(
+            11,
+            true,
+            &json!({
+                "current": [["Кость", 4], ["Шкура", 2]],
+                "history": [
+                    {"name": "Шкура", "qty": 5, "last_date": "2026-12-10 10:00", "sessions": 2},
+                    {"name": "Кость", "qty": 1, "last_date": "2026-12-01 10:00", "sessions": 1}
+                ]
+            }),
+            "",
+        );
+        assert!(s.panel.status.is_empty());
+        assert_eq!(
+            s.panel.unknown_history,
+            vec![
+                UnknownHistoryRow {
+                    name: "Шкура".to_string(),
+                    qty: 5,
+                    last_date: "2026-12-10 10:00".to_string(),
+                    sessions: 2
+                },
+                UnknownHistoryRow {
+                    name: "Кость".to_string(),
+                    qty: 1,
+                    last_date: "2026-12-01 10:00".to_string(),
+                    sessions: 1
+                }
+            ]
+        );
+        // Битая форма не роняет разбор.
+        assert!(parse_unknown_history(&json!({"history": "bad"})).is_empty());
+        assert!(parse_unknown_history(&json!({})).is_empty());
+        let _ = unknown_view(&s);
+    }
+
+    #[test]
+    fn unknown_view_renders_history_below_current() {
+        let mut s = state();
+        s.panel.section = Section::Unknown;
+        select(&mut s, Section::Unknown);
+        // Без движка запрос get_unknowns даёт ошибку, а не тишину.
+        assert_eq!(s.panel.error, "движок не запущен");
+        s.panel.error.clear();
+        s.stats.unknown_count = 2;
+        s.stats.unknown_names = 1;
+        s.stats.unknown_map = vec![("Шкура".to_string(), 2)];
+        s.panel.unknown_history = vec![UnknownHistoryRow {
+            name: "Шкура".to_string(),
+            qty: 5,
+            last_date: "2026-12-10 10:00".to_string(),
+            sessions: 2,
+        }];
+        let view = unknown_view(&s);
+        assert_eq!(view.key_ref(), Some("unknown-section"));
+        let empty = unknown_view(&state());
+        assert_eq!(empty.key_ref(), Some("unknown-section"));
+    }
+
+    #[test]
+    fn price_sort_orders_rows_by_mode() {
+        let rows = vec![
+            ("Морион".to_string(), 9_900),
+            ("Клык орка".to_string(), 1_500),
+            ("Зеленый мох".to_string(), 60),
+            ("Ключ Каменный".to_string(), 9_900),
+            ("Агат".to_string(), 100),
+        ];
+        let names = |v: Vec<(String, i64)>| v.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(sort_price_rows(&rows, PriceSort::Default), rows);
+        assert_eq!(
+            names(sort_price_rows(&rows, PriceSort::PriceDesc)),
+            vec!["Ключ Каменный", "Морион", "Клык орка", "Агат", "Зеленый мох"]
+        );
+        assert_eq!(
+            names(sort_price_rows(&rows, PriceSort::PriceAsc)),
+            vec!["Зеленый мох", "Агат", "Клык орка", "Ключ Каменный", "Морион"]
+        );
+        assert_eq!(
+            names(sort_price_rows(&rows, PriceSort::NameAsc)),
+            vec!["Агат", "Зеленый мох", "Клык орка", "Ключ Каменный", "Морион"]
+        );
+    }
+
+    #[test]
+    fn prices_result_counters_and_statuses() {
+        let mut s = state();
+        s.panel.pending.push((1, "get_prices".to_string()));
+        s.panel.apply_result(
+            1,
+            true,
+            &json!({"items": [["Морион", 9900], ["Клык орка", 1500]], "total": 1837, "shown": 2}),
+            "",
+        );
+        assert_eq!(s.panel.price_rows.len(), 2);
+        assert_eq!(s.panel.price_total, 1837);
+        assert_eq!(s.panel.price_shown, 2);
+        // Старый движок без total/shown: считаем по числу строк.
+        s.panel.pending.push((2, "get_prices".to_string()));
+        s.panel.apply_result(2, true, &json!({"items": [["Морион", 9900]]}), "");
+        assert_eq!(s.panel.price_total, 1);
+        assert_eq!(s.panel.price_shown, 1);
+        // Новая цена увеличивает счётчик, существующая — нет; удаление уменьшает.
+        s.panel.pending.push((3, "set_price".to_string()));
+        s.panel.apply_result(3, true, &json!({"name": "Агат", "price": 100}), "");
+        assert_eq!(s.panel.price_total, 2);
+        assert_eq!(s.panel.price_rows.len(), 2);
+        s.panel.pending.push((4, "set_price".to_string()));
+        s.panel.apply_result(4, true, &json!({"name": "Агат", "price": 200}), "");
+        assert_eq!(s.panel.price_total, 2);
+        s.panel.pending.push((5, "delete_price".to_string()));
+        s.panel.apply_result(5, true, &json!({"deleted": "Агат"}), "");
+        assert_eq!(s.panel.price_shown, 1);
+        assert_eq!(s.panel.price_total, 1);
+        // Экспорт сессии показывает путь в статусе.
+        s.panel.pending.push((6, "export_session".to_string()));
+        s.panel.apply_result(6, true, &json!({"path": "C:\\data\\sessions\\session_x_export.json"}), "");
+        assert_eq!(s.panel.status, "сессия экспортирована: C:\\data\\sessions\\session_x_export.json");
+    }
+
+    #[test]
+    fn active_search_mutations_refresh_and_errors_are_not_masked() {
+        let mut s = state();
+        s.panel.price_query.text = "мор".to_string();
+        s.panel.price_rows = vec![("Морион".to_string(), 9_900)];
+        s.panel.price_total = 1;
+        s.panel.price_shown = 1;
+        // set_price при активном поиске не вставляет строку локально и сохраняет статус.
+        s.panel.pending.push((1, "set_price".to_string()));
+        s.panel.apply_result(1, true, &json!({"name": "Клык орка", "price": 1500}), "");
+        assert_eq!(s.panel.status, "цена сохранена");
+        assert_eq!(s.panel.price_rows, vec![("Морион".to_string(), 9_900)]);
+        assert_eq!(s.panel.price_total, 1);
+        assert_eq!(s.panel.price_shown, 1);
+        // Отложенный get_prices_after_set обновляет список и оставляет статус.
+        s.panel.pending.push((2, "get_prices_after_set".to_string()));
+        s.panel.apply_result(
+            2,
+            true,
+            &json!({"items": [["Морион", 9_900], ["Морион-элита", 99_000]], "total": 2, "shown": 2}),
+            "",
+        );
+        assert_eq!(s.panel.status, "цена сохранена");
+        assert_eq!(s.panel.price_rows.len(), 2);
+        assert_eq!(s.panel.price_total, 2);
+        assert_eq!(s.panel.price_shown, 2);
+        // delete_price: локальное удаление и счётчики, статус сохраняется после refresh.
+        s.panel.pending.push((3, "delete_price".to_string()));
+        s.panel.apply_result(3, true, &json!({"deleted": "Морион"}), "");
+        assert_eq!(s.panel.status, "цена удалена");
+        assert_eq!(s.panel.price_rows, vec![("Морион-элита".to_string(), 99_000)]);
+        assert_eq!(s.panel.price_total, 1);
+        assert_eq!(s.panel.price_shown, 1);
+        s.panel.pending.push((4, "get_prices_after_delete".to_string()));
+        s.panel.apply_result(4, true, &json!({"items": [["Морион-элита", 99_000]], "total": 1, "shown": 1}), "");
+        assert_eq!(s.panel.status, "цена удалена");
+        assert_eq!(s.panel.price_rows.len(), 1);
+
+        // Ошибка удаления сессии не затирается автообновлением и не ставит get_sessions в очередь.
+        s.panel.pending.push((5, "delete_session".to_string()));
+        s.panel.apply_result(5, false, &json!(null), "сессия не найдена");
+        assert_eq!(s.panel.error, "delete_session: сессия не найдена");
+        assert!(s.panel.status.is_empty());
+        assert!(s.panel.pending.is_empty(), "после ошибки нет отложенного get_sessions");
+        // Успешное удаление без движка не падает; ошибка очищается.
+        s.panel.pending.push((6, "delete_session".to_string()));
+        s.panel.apply_result(6, true, &json!({"deleted": true, "file": "session_x.json", "reset": false}), "");
+        assert!(s.panel.error.is_empty());
+        assert!(s.panel.pending.is_empty());
+
+        // Успешное удаление цены при пустом поиске локально обновляет строку/счётчик.
+        s.panel.price_query.text.clear();
+        s.panel.price_rows = vec![("Морион".to_string(), 9_900), ("Клык орка".to_string(), 1_500)];
+        s.panel.price_total = 2;
+        s.panel.price_shown = 2;
+        s.panel.pending.push((7, "delete_price".to_string()));
+        s.panel.apply_result(7, true, &json!({"deleted": "Морион"}), "");
+        assert_eq!(s.panel.price_rows, vec![("Клык орка".to_string(), 1_500)]);
+        assert_eq!(s.panel.price_total, 1);
+        assert_eq!(s.panel.price_shown, 1);
+        assert_eq!(s.panel.status, "цена удалена");
+        // Ошибка отложенного запроса показывает реальное имя команды get_prices.
+        s.panel.pending.push((8, "get_prices_after_set".to_string()));
+        s.panel.apply_result(8, false, &json!(null), "нет базы");
+        assert_eq!(s.panel.error, "get_prices: нет базы");
+        assert!(s.panel.status.is_empty());
+    }
+
+    #[test]
+    fn price_suggestions_and_confirm_requests() {
+        assert_eq!(
+            parse_price_suggestions(&json!({"items": [["Клык орка", 1500], ["Клык", 900]]})),
+            vec![("Клык орка".to_string(), 1500), ("Клык".to_string(), 900)]
+        );
+        assert!(parse_price_suggestions(&json!({})).is_empty());
+        assert_eq!(
+            parse_price_suggestions(&json!({"items": [["", 1], ["x"]]})),
+            vec![("x".to_string(), 0)]
+        );
+
+        let mut s = state();
+        s.panel.unknown_suggestions = vec![("Старое".to_string(), 1)];
+        pick_unknown(&mut s, "Клык волка");
+        assert_eq!(s.panel.sel_unknown.as_deref(), Some("Клык волка"));
+        assert_eq!(s.panel.unknown_target.text, "Клык волка");
+        assert!(s.panel.unknown_suggestions.is_empty(), "старые подсказки очищены");
+        assert_eq!(s.panel.error, "движок не запущен");
+        // Имя цели не перезаписывается, если пользователь уже ввёл своё.
+        s.panel.unknown_target.text = "Своё имя".to_string();
+        pick_unknown(&mut s, "Шкура");
+        assert_eq!(s.panel.unknown_target.text, "Своё имя");
+
+        assert_eq!(
+            confirm_action_request(&ConfirmAction::DeletePrice("Морион".into())),
+            ("delete_price", Some(json!({"name": "Морион"})))
+        );
+        assert_eq!(
+            confirm_action_request(&ConfirmAction::DeleteSession("session_x.json".into())),
+            ("delete_session", Some(json!({"file": "session_x.json"})))
+        );
+        assert_eq!(confirm_action_request(&ConfirmAction::ClearHistory), ("clear_history", None));
+        assert_eq!(
+            confirm_action_request(&ConfirmAction::RemoveUnknown("Шкура".into())),
+            ("remove_unknown", Some(json!({"name": "Шкура"})))
+        );
+        assert_eq!(confirm_action_request(&ConfirmAction::ClearUnknown), ("clear_unknown", None));
+        assert_eq!(confirm_action_request(&ConfirmAction::ClearAliases), ("clear_aliases", None));
+        assert_eq!(confirm_action_request(&ConfirmAction::ResetSettings), ("reset_settings", None));
+
+        let mut p = PanelState::default();
+        p.confirm = Some(Confirm {
+            question: "Удалить?".to_string(),
+            action: ConfirmAction::DeleteSession("session_x.json".into()),
+        });
+        apply_confirm_state(&mut p);
+        assert!(p.confirm.is_none());
+        assert_eq!(p.error, "движок не запущен");
+        assert!(p.pending.is_empty(), "get_sessions не шлётся до успешного удаления");
+    }
+
+    #[test]
+    fn session_rows_parse_per_hour() {
+        let rows = parse_session_rows(&json!({"history": [{
+            "file": "session_x.json", "date": "2026-12-12 10:00", "total": 5000,
+            "gold_picked": 4000, "items_value": 1000, "duration_seconds": 600,
+            "per_hour": 30000, "location": "Пещеры"
+        }]}));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].per_hour, 30_000);
+        assert_eq!(rows[0].gold, 4_000);
+        assert_eq!(rows[0].items_value, 1_000);
+        assert_eq!(rows[0].seconds, 600);
+    }
+
+    #[test]
+    fn catalog_views_build_with_data_and_empty_states() {
+        assert_eq!(Section::History.label(), "Сессии");
+        let mut s = state();
+        // Цены: пустое состояние.
+        assert_eq!(prices_view(&s).key_ref(), Some("prices-section"));
+        s.panel.price_rows = vec![
+            ("Морион".to_string(), 9_900),
+            ("Клык орка".to_string(), 1_500),
+            ("Агат".to_string(), 100),
+        ];
+        s.panel.price_total = 1_837;
+        s.panel.price_shown = 3;
+        s.panel.alias_rows = vec![("морионк".to_string(), "Морион".to_string())];
+        for sort in [PriceSort::Default, PriceSort::PriceDesc, PriceSort::PriceAsc, PriceSort::NameAsc] {
+            s.panel.price_sort = sort;
+            assert_eq!(prices_view(&s).key_ref(), Some("prices-section"));
+        }
+        // Поиск без результатов.
+        s.panel.price_query.text = "редкий зверь".to_string();
+        s.panel.price_rows.clear();
+        s.panel.price_total = 0;
+        s.panel.price_shown = 0;
+        assert_eq!(prices_view(&s).key_ref(), Some("prices-section"));
+
+        // Сессии: пусто и с таблицей.
+        assert_eq!(history_view(&s).key_ref(), Some("history-section"));
+        s.panel.session_rows = vec![
+            SessionRow {
+                file: "session_a.json".to_string(),
+                date: "2026-12-12 10:00".to_string(),
+                total: 1_284_500,
+                gold: 428_166,
+                items_value: 856_334,
+                per_hour: 184_500,
+                seconds: 870,
+                location: "Пещеры гоблинов".to_string(),
+            },
+            SessionRow {
+                file: "session_b.json".to_string(),
+                date: "2026-12-10 20:45".to_string(),
+                total: 640_000,
+                gold: 210_000,
+                items_value: 430_000,
+                per_hour: 128_000,
+                seconds: 1800,
+                location: "Шахты Аранты".to_string(),
+            },
+        ];
+        assert_eq!(history_view(&s).key_ref(), Some("history-section"));
+
+        // Неизвестные: пусто, затем с выбранным трофеем и подсказками.
+        assert_eq!(unknown_view(&s).key_ref(), Some("unknown-section"));
+        s.stats.unknown_names = 1;
+        s.stats.unknown_count = 2;
+        s.stats.unknown_map = vec![("Шкура".to_string(), 2)];
+        s.panel.sel_unknown = Some("Шкура".to_string());
+        s.panel.unknown_suggestions = vec![("Шкура волка".to_string(), 1_200), ("Клык".to_string(), 0)];
+        s.panel.unknown_history = vec![UnknownHistoryRow {
+            name: "Клык волка".to_string(),
+            qty: 7,
+            last_date: "2026-12-21 23:10".to_string(),
+            sessions: 4,
+        }];
+        assert_eq!(unknown_view(&s).key_ref(), Some("unknown-section"));
+
+        // Настройки: карточка цены знака перенесена сюда, вид собирается.
+        s.panel.section = Section::Settings;
+        s.panel.fx_monitors = vec!["Монитор 1".to_string()];
+        s.panel.cfg_fuzzy_distance.text = "2".to_string();
+        s.panel.cfg_card_sign_price.text = "50 000".to_string();
+        assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
+    }
+
+    #[test]
+    fn settings_tabs_and_views_build_for_both_tabs_with_and_without_wizard() {
+        assert_eq!(SettingsTab::default(), SettingsTab::Basic);
+        assert_eq!(SettingsTab::ALL, [SettingsTab::Basic, SettingsTab::Advanced]);
+        assert_eq!(SettingsTab::Basic.label(), "Основные");
+        assert_eq!(SettingsTab::Advanced.label(), "Расширенные");
+        assert_eq!(SettingsTab::Basic.key(), "basic");
+        assert_eq!(SettingsTab::Advanced.key(), "advanced");
+
+        let mut s = state();
+        s.panel.section = Section::Settings;
+        s.panel.fx_monitors = vec!["Монитор 1".to_string()];
+        for wizard_step in [0u8, 1, 2, 3] {
+            s.panel.wizard_step = wizard_step;
+            for tab in SettingsTab::ALL {
+                s.panel.settings_tab = tab;
+                let root = settings_view(&s);
+                assert_eq!(root.key_ref(), Some("settings-section"), "{tab:?} wizard={wizard_step}");
+            }
+        }
+        // Выбор раздела «Настройки» сбрасывает вкладку на «Основные».
+        s.panel.settings_tab = SettingsTab::Advanced;
+        s.panel.wizard_step = 0;
+        select(&mut s, Section::Settings);
+        assert_eq!(s.panel.settings_tab, SettingsTab::Basic);
+        assert_eq!(s.panel.section, Section::Settings);
+    }
+
+    #[test]
+    fn settings_save_includes_all_fields_visible_on_either_tab() {
+        let mut s = state();
+        s.panel.settings_tab = SettingsTab::Advanced;
+        s.panel.cfg_interval.text = "0.25".into();
+        s.panel.cfg_autosave.text = "300".into();
+        s.panel.cfg_force_ocr.text = "6".into();
+        s.panel.cfg_loc_scan.text = "15".into();
+        s.panel.cfg_fuzzy.text = "0.82".into();
+        s.panel.cfg_fuzzy_distance.text = "1".into();
+        s.panel.cfg_ocr_lang.text = "rus+eng".into();
+        s.panel.cfg_ocr_workers.text = "auto".into();
+        s.panel.cfg_excluded.text = "Столица, Таверна, столица".into();
+        s.panel.cfg_card_sign_price.text = "50 000".into();
+        s.panel.cfg_volume.text = "80".into();
+        s.panel.cfg_fx_threshold.text = "5 000".into();
+        s.panel.cfg_fx_duration.text = "1.5".into();
+        s.panel.cfg_fx_intensity.text = "100".into();
+        s.panel.fx_monitor = 1;
+        s.panel.cfg_exp_enabled = true;
+        s.panel.cfg_exp_hud = false;
+
+        // Поля «Основных» (карты, опыт, громкость) уходят и при открытой вкладке «Расширенные».
+        let payload = settings_save_values(&s.panel);
+        let v = &payload["values"];
+        assert_eq!(v["engine"]["interval"], json!(0.25));
+        assert_eq!(v["engine"]["autosave_seconds"], json!(300));
+        assert_eq!(v["engine"]["force_ocr_seconds"], json!(6.0));
+        assert_eq!(v["engine"]["location_scan_seconds"], json!(15));
+        assert_eq!(v["engine"]["fuzzy_threshold"], json!(0.82));
+        assert_eq!(v["engine"]["fuzzy_max_distance"], json!(1));
+        assert_eq!(v["engine"]["ocr_lang"], json!("rus+eng"));
+        assert_eq!(v["engine"]["ocr_workers"], json!("auto"));
+        assert_eq!(v["engine"]["excluded_locations"], json!(["Столица", "Таверна"]));
+        assert_eq!(v["engine"]["exp_enabled"], json!(true));
+        assert_eq!(v["engine"]["exp_hud"], json!(false));
+        assert_eq!(v["alerts"]["volume"], json!(0.8));
+        assert_eq!(v["fx"]["threshold"], json!(5000));
+        assert_eq!(v["fx"]["duration_seconds"], json!(1.5));
+        assert_eq!(v["fx"]["intensity"], json!(1.0));
+        assert_eq!(v["fx"]["monitor"], json!(1));
+        assert_eq!(v["cards"]["sign_price"], json!(50000));
+
+        // И на «Основных» все поля, включая поля «Расширенных».
+        s.panel.settings_tab = SettingsTab::Basic;
+        s.panel.cfg_ocr_workers.text = "3".into();
+        let payload = settings_save_values(&s.panel);
+        assert_eq!(payload["values"]["engine"]["ocr_workers"], json!(3));
+        assert_eq!(payload["values"]["cards"]["sign_price"], json!(50000));
+
+        // clamp_scale: проверочный диапазон 80–150%, границы 50–150%, шаг 10%.
+        assert_eq!(hud::clamp_scale(0.8), 0.8);
+        assert_eq!(hud::clamp_scale(1.0), 1.0);
+        assert_eq!(hud::clamp_scale(1.25), 1.3);
+        assert_eq!(hud::clamp_scale(1.3), 1.3);
+        assert_eq!(hud::clamp_scale(1.5), 1.5);
+        assert_eq!(hud::clamp_scale(0.5), 0.5);
+        assert_eq!(hud::clamp_scale(1.8), 1.5);
+        assert_eq!(hud::clamp_scale(0.1), 0.5);
+    }
+}
+

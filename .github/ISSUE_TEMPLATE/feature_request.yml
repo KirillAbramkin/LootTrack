@@ -1,0 +1,27 @@
+name: Идея или улучшение
+description: Предложи новую возможность или улучшение LootTrack
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Что хочется улучшить и зачем
+      description: Опиши ситуацию: что сейчас неудобно или чего не хватает
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Предлагаемое решение
+      description: Как это могло бы выглядеть в HUD, панели или настройках
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Альтернативы
+      description: Есть ли обходные пути или другие варианты
+  - type: textarea
+    id: extra
+    attributes:
+      label: Дополнительно
+      description: Скриншоты, примеры, ссылки (без личных данных)

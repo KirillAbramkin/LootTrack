@@ -1,0 +1,46 @@
+# Пользовательские данные и состояние (создаются приложением, не коммитим)
+/loottrack.db
+/loottrack.db-*
+/loottrack.db.*
+/settings.json
+/config.json
+/config.json.bak
+/aliases.json
+/sessions/
+*.log
+*.log.diag*
+*.bak
+debug_capture.png
+trace.log
+
+# Артефакты сборки и кэши
+target/
+/dist/
+/build/
+.venv/
+__pycache__/
+*.py[cod]
+.idea/
+.vscode/
+
+# Внешние бинарники, звуки и рабочие скриншоты (не входят в репозиторий)
+/Tesseract-OCR/
+/sounds/
+/screenshots/
+ui-rune/--scene
+
+# Внутренние материалы разработки
+/.pipeline/
+/specs/
+/evidence/
+/progress.md
+/analysis/
+/_backup_new_ui/
+*.zip
+
+# Секреты и локальные файлы окружения
+.env
+.env.*
+*.secret
+*.pem
+*.key

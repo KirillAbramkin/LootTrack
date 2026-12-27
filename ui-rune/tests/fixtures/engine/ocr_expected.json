@@ -1,0 +1,248 @@
+{
+ "chat_expected": [
+  "12:34:56 Получен предмет: Морион (1 шт.}",
+  "12:34:57 Поднято 1 250 золота",
+  "12:35:10 Получен предмет: Клык орка (2 шт.}",
+  "12:35:12 Получен предмет: Неизвестный артефакт (1 wi.)"
+ ],
+ "location_expected": "Пещеры голбинов",
+ "workers": {
+  "normalize": [
+   {
+    "input": "auto",
+    "expected": "auto"
+   },
+   {
+    "input": "AUTO",
+    "expected": "auto"
+   },
+   {
+    "input": " 3 ",
+    "expected": 3
+   },
+   {
+    "input": "2",
+    "expected": 2
+   },
+   {
+    "input": 1,
+    "expected": 1
+   },
+   {
+    "input": 5,
+    "expected": 5
+   },
+   {
+    "input": 0,
+    "expected": "auto"
+   },
+   {
+    "input": 6,
+    "expected": "auto"
+   },
+   {
+    "input": -1,
+    "expected": "auto"
+   },
+   {
+    "input": true,
+    "expected": "auto"
+   },
+   {
+    "input": false,
+    "expected": "auto"
+   },
+   {
+    "input": 2.0,
+    "expected": 2
+   },
+   {
+    "input": 2.5,
+    "expected": "auto"
+   },
+   {
+    "input": "abc",
+    "expected": "auto"
+   },
+   {
+    "input": null,
+    "expected": "auto"
+   }
+  ],
+  "select": [
+   {
+    "setting": "auto",
+    "current": 1,
+    "bands": 3,
+    "last_chat_ms": 150,
+    "drops": 0,
+    "expected": [
+     3,
+     "медленно 150 мс"
+    ]
+   },
+   {
+    "setting": "auto",
+    "current": 1,
+    "bands": 1,
+    "last_chat_ms": 150,
+    "drops": 5,
+    "expected": [
+     1,
+     ""
+    ]
+   },
+   {
+    "setting": "auto",
+    "current": 1,
+    "bands": 5,
+    "last_chat_ms": 50,
+    "drops": 3,
+    "expected": [
+     5,
+     "дропы 3/5 с"
+    ]
+   },
+   {
+    "setting": "auto",
+    "current": 3,
+    "bands": 5,
+    "last_chat_ms": 50,
+    "drops": 0,
+    "expected": [
+     3,
+     ""
+    ]
+   },
+   {
+    "setting": "auto",
+    "current": 3,
+    "bands": 5,
+    "last_chat_ms": 150,
+    "drops": 0,
+    "expected": [
+     5,
+     "медленно 150 мс"
+    ]
+   },
+   {
+    "setting": "auto",
+    "current": 2,
+    "bands": 1,
+    "last_chat_ms": 200,
+    "drops": 9,
+    "expected": [
+     2,
+     ""
+    ]
+   },
+   {
+    "setting": "auto",
+    "current": 5,
+    "bands": 5,
+    "last_chat_ms": 200,
+    "drops": 9,
+    "expected": [
+     5,
+     "медленно 200 мс"
+    ]
+   },
+   {
+    "setting": 2,
+    "current": 1,
+    "bands": 5,
+    "last_chat_ms": 200,
+    "drops": 9,
+    "expected": [
+     2,
+     ""
+    ]
+   },
+   {
+    "setting": "auto",
+    "current": 1,
+    "bands": 4,
+    "last_chat_ms": 100,
+    "drops": 0,
+    "expected": [
+     1,
+     ""
+    ]
+   }
+  ]
+ },
+ "split_bands": [
+  {
+   "parts": 1,
+   "image": "ocr_chat.png",
+   "scale": 2,
+   "expected": [
+    [
+     0,
+     240
+    ]
+   ]
+  },
+  {
+   "parts": 2,
+   "image": "ocr_chat.png",
+   "scale": 2,
+   "expected": [
+    [
+     0,
+     114
+    ],
+    [
+     114,
+     240
+    ]
+   ]
+  },
+  {
+   "parts": 3,
+   "image": "ocr_chat.png",
+   "scale": 2,
+   "expected": [
+    [
+     0,
+     60
+    ],
+    [
+     60,
+     168
+    ],
+    [
+     168,
+     240
+    ]
+   ]
+  },
+  {
+   "parts": 5,
+   "image": "ocr_chat.png",
+   "scale": 2,
+   "expected": [
+    [
+     0,
+     60
+    ],
+    [
+     60,
+     114
+    ],
+    [
+     114,
+     168
+    ],
+    [
+     168,
+     240
+    ]
+   ]
+  }
+ ],
+ "chat_preprocessed_size": [
+  1400,
+  240
+ ]
+}

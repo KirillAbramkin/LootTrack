@@ -1,0 +1,5 @@
+customtkinter==5.2.2
+pillow==12.1.1
+pywin32==311
+pytesseract==0.3.13
+pygame==2.6.1

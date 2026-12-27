@@ -1,0 +1,158 @@
+{
+ "tiers_raw": [
+  {
+   "threshold": 5000,
+   "sound": "game.mp3",
+   "animation": "none"
+  },
+  {
+   "threshold": 10000,
+   "sound": "win.wav",
+   "animation": "coins"
+  },
+  {
+   "threshold": 100000,
+   "sound": "Без звука",
+   "animation": "fireworks"
+  },
+  {
+   "threshold": 0,
+   "sound": "game.mp3",
+   "animation": "none"
+  },
+  {
+   "threshold": "bad",
+   "sound": "game.mp3",
+   "animation": "none"
+  }
+ ],
+ "available_sounds": [
+  "game.mp3",
+  "note.ogg",
+  "win.wav"
+ ],
+ "checks": [
+  {
+   "total": 0,
+   "tier": null
+  },
+  {
+   "total": 100,
+   "tier": null
+  },
+  {
+   "total": 4999,
+   "tier": null
+  },
+  {
+   "total": 5000,
+   "tier": {
+    "threshold": 5000,
+    "sound": "game.mp3",
+    "animation": "none",
+    "has_sound": true,
+    "has_animation": false
+   }
+  },
+  {
+   "total": 9999,
+   "tier": {
+    "threshold": 5000,
+    "sound": "game.mp3",
+    "animation": "none",
+    "has_sound": true,
+    "has_animation": false
+   }
+  },
+  {
+   "total": 10000,
+   "tier": {
+    "threshold": 10000,
+    "sound": "win.wav",
+    "animation": "coins",
+    "has_sound": true,
+    "has_animation": true
+   }
+  },
+  {
+   "total": 99999,
+   "tier": {
+    "threshold": 10000,
+    "sound": "win.wav",
+    "animation": "coins",
+    "has_sound": true,
+    "has_animation": true
+   }
+  },
+  {
+   "total": 100000,
+   "tier": {
+    "threshold": 100000,
+    "sound": "Без звука",
+    "animation": "fireworks",
+    "has_sound": false,
+    "has_animation": true
+   }
+  },
+  {
+   "total": 1000000,
+   "tier": {
+    "threshold": 100000,
+    "sound": "Без звука",
+    "animation": "fireworks",
+    "has_sound": false,
+    "has_animation": true
+   }
+  }
+ ],
+ "checks_disabled": [
+  {
+   "total": 5000,
+   "tier": null
+  },
+  {
+   "total": 1000000,
+   "tier": null
+  }
+ ],
+ "sound_paths": [
+  {
+   "name": "game.mp3",
+   "file": "game.mp3"
+  },
+  {
+   "name": "game",
+   "file": "game.mp3"
+  },
+  {
+   "name": "win",
+   "file": "win.wav"
+  },
+  {
+   "name": "win.wav",
+   "file": "win.wav"
+  },
+  {
+   "name": "missing",
+   "file": null
+  },
+  {
+   "name": "Без звука",
+   "file": null
+  },
+  {
+   "name": "",
+   "file": null
+  }
+ ],
+ "animations": [
+  "none",
+  "sparks",
+  "coins",
+  "fireworks",
+  "meteors",
+  "lightning",
+  "cards"
+ ],
+ "no_sound": "Без звука"
+}

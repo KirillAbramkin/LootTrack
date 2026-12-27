@@ -1,0 +1,69 @@
+name: Сообщение об ошибке
+description: Что-то работает неправильно — опиши, как воспроизвести
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за сообщение! Пожалуйста, не прикладывай личные данные,
+        содержимое `loottrack.db`, `sessions/` и логи игрового чата.
+  - type: input
+    id: version
+    attributes:
+      label: Версия LootTrack
+      description: Из названия релиза на GitHub Releases (например, 1.0.0)
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Версия Windows
+      options:
+        - Windows 11 x64
+        - Windows 10 x64
+        - Другая (укажи в описании)
+    validations:
+      required: true
+  - type: dropdown
+    id: theme
+    attributes:
+      label: Тема HUD
+      options:
+        - Стекло (по умолчанию)
+        - Royal Quest
+        - Не важно / не знаю
+  - type: textarea
+    id: what
+    attributes:
+      label: Что произошло
+      description: Кратко опиши проблему и что ты ожидал увидеть
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      placeholder: |
+        1. Запустить LootTrack.vbs
+        2. Открыть панель (F11)
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: resolution
+    attributes:
+      label: Разрешение и режим игры
+      placeholder: "например, 1920x1080, оконный без рамки, масштаб Windows 100%"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Фрагмент loottrack.log (если есть)
+      description: Строки рядом с моментом ошибки; убери ники и личные данные
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Дополнительно
+      description: Скриншоты интерфейса (без личных данных), настройки масштаба и т.п.
