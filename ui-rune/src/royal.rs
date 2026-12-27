@@ -226,8 +226,8 @@ fn menu_items(tile: f32, isz: f32) -> El {
 
 fn menu_analytics(tile: f32, isz: f32) -> El {
     menu_tile("hud-analytics", "Аналитика и история", assets::analytics(), tile, isz).on_press(
-        |_: &mut State| {
-            crate::open_analytics_window();
+        |s: &mut State| {
+            crate::panel::open_analytics(s);
         },
     )
 }
@@ -595,8 +595,8 @@ fn v_compact(s: &State) -> El {
                                 24.0,
                                 16.0,
                             )
-                            .on_press(|_: &mut State| {
-                                crate::open_analytics_window();
+                            .on_press(|s: &mut State| {
+                                crate::panel::open_analytics(s);
                             }),
                         )
                         .child(
