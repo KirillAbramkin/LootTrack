@@ -47,14 +47,14 @@ Python-тесты:
 ```powershell
 cargo run -- --list-scenes
 cargo run -- --snap hud.png --scene demo --size 360x570
-cargo run -- --snap panel_prices.png --scene prices --size 860x600
-cargo run -- --snap analytics.png --scene analytics-window --size 1000x680
-cargo run -- --snap settings.png --scene settings --size 860x600
+cargo run -- --snap panel_prices.png --scene prices --size 1000x700
+cargo run -- --snap analytics.png --scene analytics-window --size 1160x780
+cargo run -- --snap settings.png --scene settings --size 1000x700
 ```
 
-Сцены HUD: `demo`, `reset`, `status-long`, `fx`. Сцены панели (860×600):
+Сцены HUD: `demo`, `reset`, `status-long`, `fx`. Сцены панели (1000×700):
 `unknown`, `prices`, `history`, `session-modal`, `current`, `analytics`, `items`,
-`settings`, `settings-advanced`. Сцены окна аналитики (1000×680):
+`settings`, `settings-advanced`. Сцены окна аналитики (1160×780):
 `analytics-window`, `analytics-sessions`, `analytics-trophies`,
 `analytics-monsters`, `analytics-locations`, `analytics-location-picker`.
 

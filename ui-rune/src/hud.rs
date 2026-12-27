@@ -16,10 +16,11 @@ pub const HEIGHT: f32 = 570.0;
 pub const EXP_HEIGHT: f32 = 640.0;
 /// Компактный вертикальный режим: узкая вертикальная полоса (внешний размер окна).
 pub const COMPACT_WIDTH: f32 = 88.0;
-/// Компактный Glass без строки статуса «ONLINE» и с ровной сеткой кнопок 3×2.
-pub const COMPACT_HEIGHT: f32 = 400.0;
-/// Высота компактного HUD при включённых строках опыта.
-pub const COMPACT_EXP_HEIGHT: f32 = 464.0;
+/// Компактный Glass без строки статуса «ONLINE» и с ровной сеткой кнопок 3×2
+/// (расчётная высота содержимого 401 px + 1 px запаса).
+pub const COMPACT_HEIGHT: f32 = 402.0;
+/// Высота компактного HUD при включённых строках опыта (465 px + 1 px запаса).
+pub const COMPACT_EXP_HEIGHT: f32 = 466.0;
 
 const BG: Color = Color { r: 0.05, g: 0.055, b: 0.07, a: 0.62 };
 const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 };
@@ -942,41 +943,7 @@ fn stat_cell(label: &str, value: i64, icon: &'static rune::Pixels) -> El {
         .child(text(money_short(value)).font(STAT_VALUE).color(TEXT))
 }
 
-fn strip_status(s: &State) -> El {
-    let theme = s.theme;
-    if s.stats.paused {
-        // Пауза — просто точка без подписи и плашки.
-        let size = 10.0;
-        return row()
-            .key("strip-status")
-            .h(30.0)
-            .items_center()
-            .justify_center()
-            .child(el().w(size).h(size).radius(size / 2.0).fill(c_warn(theme)));
-    }
-    let (label, color) = if s.stats.window_found {
-        ("ONLINE", c_ok(theme))
-    } else {
-        ("OFFLINE", c_danger(theme))
-    };
-    let base = row()
-        .key("strip-status")
-        .h(30.0)
-        .items_center()
-        .gap(4.0)
-        .padding(7.0)
-        .radius(9.0);
-    let base = base.fill(CARD)
-        .border_gradient(
-            1.0,
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.12 },
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 },
-        );
-    base.child(el().w(6.0).h(6.0).radius(3.0).fill(color))
-        .child(text(label).font(theme::tiny(theme)).color(color))
-}
-
-/// Вертикальный компактный режим: узкая колонка — «Всего», категории, статус, кнопки и пауза.
+/// Вертикальный компактный режим: узкая колонка — «Всего», категории, кнопки и пауза.
 fn vstrip_base(_theme: Theme, summary: bool) -> El {
     let base = row()
         .w_full()
@@ -1135,7 +1102,7 @@ fn strip_view_vertical(s: &State) -> El {
                 .items_center()
                 .gap(4.0)
                 // Сетка 3×2: все шесть кнопок одного размера 26×26 и с иконками
-                // одного масштаба (16 px растровые, 13–14 px SVG).
+                // одного масштаба (16 px растровые, 14 px SVG).
                 .child(
                     row()
                         .key("vstrip-controls-top")
@@ -1161,7 +1128,7 @@ fn strip_view_vertical(s: &State) -> El {
                                 }),
                         )
                         .child(
-                            icon_btn("hud-collapse", "Развернуть", &ICONS.chevron_down, c_dim(theme), 13.0, theme)
+                            icon_btn("hud-collapse", "Развернуть", &ICONS.chevron_down, c_dim(theme), 14.0, theme)
                                 .w(26.0)
                                 .h(26.0)
                                 .padding(4.0)

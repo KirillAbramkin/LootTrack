@@ -273,20 +273,25 @@ pub fn toggle_hud() {
 }
 
 /// Спека отдельного немодального окна «Аналитика и история».
+/// Логический размер окна «Аналитика и история» (один источник для создания
+/// окна и для смены масштаба в `set_panel_scale`).
+const ANALYTICS_SIZE: (f32, f32) = (1160.0, 780.0);
+const ANALYTICS_MIN_SIZE: (f32, f32) = (860.0, 560.0);
+
 fn analytics_spec() -> SharedWindowSpec<State> {
     let (screen_w, screen_h) = primary_screen_size();
     let scale = PANEL_SCALE
         .lock()
         .map(|g| hud::clamp_scale(*g))
         .unwrap_or(1.0);
-    let (w, h) = (1160.0f32 * scale, 780.0f32 * scale);
+    let (w, h) = (ANALYTICS_SIZE.0 * scale, ANALYTICS_SIZE.1 * scale);
     SharedWindowSpec::new(
         "analytics-window",
         "LootTrack — Аналитика и история",
         (w, h),
         analytics_window::view,
     )
-    .min_size((860.0 * scale, 560.0 * scale))
+    .min_size((ANALYTICS_MIN_SIZE.0 * scale, ANALYTICS_MIN_SIZE.1 * scale))
     .options(
         WindowOptions::default()
             .visible(true)
@@ -598,13 +603,13 @@ pub fn set_panel_scale(scale: f32) {
             let mut resized_native = false;
             #[cfg(windows)]
             {
-                if resize_window_title("LootTrack — Аналитика и история", 1000.0, 680.0, scale) {
+                if resize_window_title("LootTrack — Аналитика и история", ANALYTICS_SIZE.0, ANALYTICS_SIZE.1, scale) {
                     center_window_title("LootTrack — Аналитика и история");
                     resized_native = true;
                 }
             }
             if !resized_native {
-                window.resize_instant((1000.0 * scale, 680.0 * scale));
+                window.resize_instant((ANALYTICS_SIZE.0 * scale, ANALYTICS_SIZE.1 * scale));
             }
         }
     }
@@ -2581,9 +2586,9 @@ mod tests {
         assert_eq!(hud_base_size(false, false), (hud::WIDTH, hud::HEIGHT));
         assert_eq!(hud_base_size(true, false), (hud::COMPACT_WIDTH, hud::COMPACT_HEIGHT));
         assert_eq!(hud_base_size(false, false), (360.0, 570.0));
-        assert_eq!(hud_base_size(true, false), (88.0, 400.0));
+        assert_eq!(hud_base_size(true, false), (88.0, 402.0));
         assert_eq!(hud_base_size(false, true), (360.0, 640.0));
-        assert_eq!(hud_base_size(true, true), (88.0, 464.0));
+        assert_eq!(hud_base_size(true, true), (88.0, 466.0));
     }
 
     #[test]
