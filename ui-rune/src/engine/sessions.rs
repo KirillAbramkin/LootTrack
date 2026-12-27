@@ -366,6 +366,7 @@ impl SessionStore {
             return guard.clear_unknown_history().map_err(|e| e.to_string());
         }
         let mut removed = 0i64;
+        let mut cleaned: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
         let mut files: Vec<String> = self
             .history
             .iter()
@@ -420,10 +421,17 @@ impl SessionStore {
                 events.retain(|e| e.get("type").and_then(Value::as_str) != Some("item_unknown"));
             }
             write_json(&path, &payload);
+            cleaned.insert(name, known_qty);
         }
         for entry in self.history.iter_mut() {
             if let Some(obj) = entry.as_object_mut() {
-                obj.insert("unknown_items".to_string(), json!(0));
+                let file = obj.get("file").and_then(Value::as_str).unwrap_or("").to_string();
+                if let Some(qty) = cleaned.get(&file) {
+                    // items_count — только известные предметы: сессия только из
+                    // неизвестных становится пустой и скрывается из истории/аналитики.
+                    obj.insert("unknown_items".to_string(), json!(0));
+                    obj.insert("items_count".to_string(), json!(*qty));
+                }
             }
         }
         let _ = write_json(&self.dir.join("history.json"), &Value::Array(self.history.clone()));
@@ -743,17 +751,44 @@ mod tests {
         let export_1 = store_dir.join("session_20261201_100000_export_1.json");
         fs::write(&export, payload.to_string()).unwrap();
         fs::write(&export_1, payload.to_string()).unwrap();
-        let history = json!([{
-            "file": "session_20261201_100000.json", "date": "2026-12-01 10:00",
-            "duration_seconds": 60, "gold_picked": 10, "items_value": 0, "total": 10,
-            "per_hour": 600, "items_count": 3, "unknown_items": 2, "location": "Пещеры"
-        }]);
+        // Сессия только из неизвестных: после очистки должна исчезнуть из истории/аналитики.
+        let only_unknown = json!({
+            "saved_at": "2026-11-30T10:00:00", "elapsed_seconds": 60,
+            "gold_picked": 0, "items_value": 0, "total": 0, "per_hour": 0,
+            "items_count": 1, "unknown_items": 1, "unknown_count": 1,
+            "location": "Пещеры", "items": {}, "unknown": {"Кость": 1},
+            "event_log": [
+                {"type": "item_unknown", "name": "Кость", "quantity": 1, "price": null, "total": 0}
+            ]
+        });
+        let only = store_dir.join("session_20261130_100000.json");
+        fs::write(&only, only_unknown.to_string()).unwrap();
+        let history = json!([
+            {
+                "file": "session_20261201_100000.json", "date": "2026-12-01 10:00",
+                "duration_seconds": 60, "gold_picked": 10, "items_value": 0, "total": 10,
+                "per_hour": 600, "items_count": 3, "unknown_items": 2, "location": "Пещеры"
+            },
+            {
+                "file": "session_20261130_100000.json", "date": "2026-11-30 10:00",
+                "duration_seconds": 60, "gold_picked": 0, "items_value": 0, "total": 0,
+                "per_hour": 0, "items_count": 1, "unknown_items": 1, "location": "Пещеры"
+            }
+        ]);
         fs::write(store_dir.join("history.json"), history.to_string()).unwrap();
         let mut store = SessionStore::new(store_dir.clone(), None);
+        assert_eq!(store.history(10).len(), 2, "до очистки в истории 2 сессии");
         assert_eq!(store.unknown_history().len(), 2, "история из JSON-фолбэка до очистки");
         let removed = store.clear_unknown_history().expect("JSON-фолбэк очистки");
-        assert_eq!(removed, 2);
+        assert_eq!(removed, 3, "2 имени в первой сессии + 1 в сессии только с неизвестными");
         assert!(store.unknown_history().is_empty());
+        // Сессия только из неизвестных стала пустой и скрыта из истории/аналитики.
+        let hist = store.history(10);
+        assert_eq!(hist.len(), 1, "в истории осталась только сессия с золотом/предметом: {hist:?}");
+        assert_eq!(hist[0]["file"], json!("session_20261201_100000.json"));
+        let analytics = store.analytics_sessions();
+        assert_eq!(analytics.len(), 1);
+        assert_eq!(analytics[0].file, "session_20261201_100000.json");
         let cleaned: Value = serde_json::from_str(&fs::read_to_string(&src).unwrap()).unwrap();
         assert_eq!(cleaned["unknown"], json!({}));
         assert_eq!(cleaned["unknown_items"], json!(0));
@@ -764,6 +799,19 @@ mod tests {
             .unwrap()
             .iter()
             .all(|e| e.get("type").and_then(Value::as_str) != Some("item_unknown")));
+        let cleaned_only: Value = serde_json::from_str(&fs::read_to_string(&only).unwrap()).unwrap();
+        assert_eq!(cleaned_only["unknown"], json!({}));
+        assert_eq!(cleaned_only["items_count"], json!(0));
+        let saved_history: Value =
+            serde_json::from_str(&fs::read_to_string(store_dir.join("history.json")).unwrap()).unwrap();
+        let entry_only = saved_history
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["file"] == json!("session_20261130_100000.json"))
+            .expect("запись истории");
+        assert_eq!(entry_only["items_count"], json!(0));
+        assert_eq!(entry_only["unknown_items"], json!(0));
         // Экспортные копии (`*_export.json`, `*_export_1.json`) не изменены.
         for path in [&export, &export_1] {
             let copy: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();

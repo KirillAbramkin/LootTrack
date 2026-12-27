@@ -1118,6 +1118,7 @@ pub fn embedded_view(s: &State) -> El {
     let mut filters = row().key("aw-filters").w_full().gap(6.0).items_center();
     filters.push_child(section_title("ПЕРИОД:"));
     for (label, days, key) in [
+        ("Сутки", 1i64, "aw-period-1"),
         ("7 дн", 7i64, "aw-period-7"),
         ("30 дн", 30, "aw-period-30"),
         ("90 дн", 90, "aw-period-90"),
@@ -1509,6 +1510,21 @@ mod tests {
         assert_eq!(AnalyticsTab::Trophies.export_table(), "items");
         assert_eq!(AnalyticsTab::Monsters.export_table(), "monsters");
         assert_eq!(AnalyticsTab::Locations.export_table(), "locations");
+    }
+
+    #[test]
+    fn day_period_queries_last_24_hours() {
+        // Кнопка «Сутки» ставит days = 1 (последние 24 часа), как остальные периоды.
+        let mut w = AnalyticsWindowState::default();
+        w.days.text = "1".to_string();
+        let params = query_params(&w);
+        assert_eq!(params["days"], json!(1));
+        assert_eq!(params["group"], json!("month"));
+        let mut s = State::default();
+        s.analytics_win.days.text = "1".to_string();
+        s.analytics_win.data = Some(sample());
+        s.analytics_win.tab = AnalyticsTab::Overview;
+        assert_eq!(embedded_view(&s).key_ref(), Some("analytics-section"));
     }
 
     #[test]
