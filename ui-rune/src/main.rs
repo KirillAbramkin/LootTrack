@@ -279,14 +279,14 @@ fn analytics_spec() -> SharedWindowSpec<State> {
         .lock()
         .map(|g| hud::clamp_scale(*g))
         .unwrap_or(1.0);
-    let (w, h) = (1000.0f32 * scale, 680.0f32 * scale);
+    let (w, h) = (1160.0f32 * scale, 780.0f32 * scale);
     SharedWindowSpec::new(
         "analytics-window",
         "LootTrack — Аналитика и история",
         (w, h),
         analytics_window::view,
     )
-    .min_size((720.0 * scale, 480.0 * scale))
+    .min_size((860.0 * scale, 560.0 * scale))
     .options(
         WindowOptions::default()
             .visible(true)
@@ -408,11 +408,10 @@ pub fn save_hud_ui(pinned: bool, collapsed: bool) {
     let _ = send_cmd("set_settings", Some(json!({ "values": values })));
 }
 
-/// Сохраняет тему оформления HUD (glass/royal/opencode).
+/// Сохраняет тему оформления HUD (glass/royal).
 pub fn save_hud_theme(theme: &str) {
     let theme = match theme {
         "royal" => "royal",
-        "opencode" => "opencode",
         _ => "glass",
     };
     let _ = send_cmd(
@@ -627,7 +626,7 @@ fn load_hud_flags(project: &str, data_dir: Option<&str>) -> (bool, bool) {    le
     (flag("pinned"), flag("collapsed"))
 }
 
-/// Тема HUD из settings.json (glass/royal/opencode; старое «fantasy» → Glass).
+/// Тема HUD из settings.json (glass/royal; старое «fantasy» → Glass).
 fn load_hud_theme(project: &str, data_dir: Option<&str>) -> theme::Theme {
     let dir = data_dir.unwrap_or(project);
     let path = std::path::Path::new(dir).join("settings.json");
@@ -667,7 +666,7 @@ fn panel_spec() -> SharedWindowSpec<State> {
         (panel::WIDTH * scale, panel::HEIGHT * scale),
         panel::view,
     )
-    .min_size((460.0 * scale, 360.0 * scale))
+    .min_size((680.0 * scale, 480.0 * scale))
     .options(
         WindowOptions::default()
             .visible(true)
@@ -2582,9 +2581,9 @@ mod tests {
         assert_eq!(hud_base_size(false, false), (hud::WIDTH, hud::HEIGHT));
         assert_eq!(hud_base_size(true, false), (hud::COMPACT_WIDTH, hud::COMPACT_HEIGHT));
         assert_eq!(hud_base_size(false, false), (360.0, 570.0));
-        assert_eq!(hud_base_size(true, false), (88.0, 446.0));
+        assert_eq!(hud_base_size(true, false), (88.0, 400.0));
         assert_eq!(hud_base_size(false, true), (360.0, 640.0));
-        assert_eq!(hud_base_size(true, true), (88.0, 510.0));
+        assert_eq!(hud_base_size(true, true), (88.0, 464.0));
     }
 
     #[test]

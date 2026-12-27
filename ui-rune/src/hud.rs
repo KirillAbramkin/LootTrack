@@ -16,9 +16,10 @@ pub const HEIGHT: f32 = 570.0;
 pub const EXP_HEIGHT: f32 = 640.0;
 /// Компактный вертикальный режим: узкая вертикальная полоса (внешний размер окна).
 pub const COMPACT_WIDTH: f32 = 88.0;
-pub const COMPACT_HEIGHT: f32 = 446.0;
+/// Компактный Glass без строки статуса «ONLINE» и с ровной сеткой кнопок 3×2.
+pub const COMPACT_HEIGHT: f32 = 400.0;
 /// Высота компактного HUD при включённых строках опыта.
-pub const COMPACT_EXP_HEIGHT: f32 = 510.0;
+pub const COMPACT_EXP_HEIGHT: f32 = 464.0;
 
 const BG: Color = Color { r: 0.05, g: 0.055, b: 0.07, a: 0.62 };
 const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 };
@@ -29,21 +30,6 @@ const GOLD: Color = Color { r: 0.91, g: 0.76, b: 0.35, a: 1.0 };
 const OK: Color = Color { r: 0.37, g: 0.82, b: 0.54, a: 1.0 };
 const WARN: Color = Color { r: 0.88, g: 0.64, b: 0.23, a: 1.0 };
 const DANGER: Color = Color { r: 0.86, g: 0.36, b: 0.36, a: 1.0 };
-// Тема HUD «OpenCode»: тёмный плоский фон чуть полупрозрачный, нейтральные
-// карточки и голубой акцент вместо золота.
-const OPENCODE_BG: Color = Color { r: 0.055, g: 0.055, b: 0.063, a: 0.88 };
-const OPENCODE_ACCENT: Color = Color { r: 0.478, g: 0.635, b: 0.969, a: 1.0 };
-const OPENCODE_TEXT: Color = Color { r: 0.93, g: 0.93, b: 0.94, a: 1.0 };
-const OPENCODE_DIM: Color = Color { r: 0.56, g: 0.56, b: 0.59, a: 1.0 };
-
-fn is_opencode(theme: Theme) -> bool {
-    theme == Theme::OpenCode
-}
-
-/// Фон корневого окна HUD: у Glass — «стекло», у OpenCode — тёмный плоский.
-fn hud_bg(theme: Theme) -> Color {
-    if is_opencode(theme) { OPENCODE_BG } else { BG }
-}
 
 const TITLE: TextStyle = TextStyle::new(11.0, 700.0).tracking(0.4);
 const LABEL: TextStyle = TextStyle::new(9.5, 600.0).tracking(0.3);
@@ -66,14 +52,14 @@ fn level_color(level: Level, theme: Theme) -> Color {
     }
 }
 
-fn c_text(theme: Theme) -> Color {
-    if is_opencode(theme) { OPENCODE_TEXT } else { TEXT }
+fn c_text(_theme: Theme) -> Color {
+    TEXT
 }
-fn c_dim(theme: Theme) -> Color {
-    if is_opencode(theme) { OPENCODE_DIM } else { DIM }
+fn c_dim(_theme: Theme) -> Color {
+    DIM
 }
-fn c_gold(theme: Theme) -> Color {
-    if is_opencode(theme) { OPENCODE_ACCENT } else { GOLD }
+fn c_gold(_theme: Theme) -> Color {
+    GOLD
 }
 fn c_ok(_theme: Theme) -> Color {
     OK
@@ -87,7 +73,7 @@ fn c_danger(_theme: Theme) -> Color {
 fn c_hover(_theme: Theme) -> Color {
     BTN_HOVER
 }
-/// Стилизует плитку/карточку в стиле Glass/OpenCode.
+/// Стилизует плитку/карточку в стиле «Стекло».
 fn plate_style(el: El, _theme: Theme) -> El {
     el.fill(CARD)
         .linear_gradient(
@@ -131,7 +117,7 @@ pub struct State {
     pub collapsed: bool,
     /// Полноэкранный эффект дорогого дропа.
     pub fx: crate::fx::FxState,
-    /// Тема оформления: Glass, OpenCode или Royal Quest.
+    /// Тема оформления: стекло или Royal Quest.
     pub theme: Theme,
     /// Масштаб интерфейса HUD и панели: 0.5–1.5 с шагом 0.1.
     pub scale: f32,
@@ -567,14 +553,33 @@ fn hud_tile(key: &str, source: &IconSource, label: &str, color: Color, theme: Th
     with_tip(plate_tile(base, theme).child(glyph(source, 22.0, color)), label)
 }
 
-/// Большая кнопка паузы: красная «пауза» на ходу, зелёный «плей» на паузе.
-fn pause_button(paused: bool, _theme: Theme) -> El {
-    let image = if paused {
-        crate::assets::play_btn()
+/// Кнопка паузы в стиле Glass: нейтральный круг с иконкой «пауза», а на паузе —
+/// золотой круг с иконкой «продолжить» (без игровых PNG-кнопок).
+fn pause_button_colors(paused: bool) -> (Color, Color, Color) {
+    if paused {
+        (
+            Color { r: 0.91, g: 0.76, b: 0.35, a: 0.95 },
+            GOLD,
+            Color { r: 0.06, g: 0.065, b: 0.08, a: 1.0 },
+        )
     } else {
-        crate::assets::pause_btn()
-    };
+        (
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.28 },
+            TEXT,
+        )
+    }
+}
+
+/// Большая кнопка паузы Glass (48×48).
+fn pause_button(paused: bool, _theme: Theme) -> El {
     let label = if paused { "Продолжить" } else { "Пауза" };
+    let (bg, border, fg) = pause_button_colors(paused);
+    let icon = if paused {
+        glyph(&ICONS.play, 20.0, fg)
+    } else {
+        glyph(&ICONS.pause, 18.0, fg)
+    };
     with_tip(
         row()
             .key("hud-pause")
@@ -586,31 +591,39 @@ fn pause_button(paused: bool, _theme: Theme) -> El {
             .radius(24.0)
             .items_center()
             .justify_center()
-            .pixels(image),
+            .fill(bg)
+            .border_gradient(1.0, border, border)
+            .hover(BTN_HOVER)
+            .child(icon),
         label,
     )
     .on_press(|_: &mut State| crate::toggle_pause())
 }
 
+/// Малая круглая кнопка паузы Glass для компактного HUD (38×38).
 fn pause_button_small(paused: bool, _theme: Theme) -> El {
-    let image = if paused {
-        crate::assets::play_btn()
-    } else {
-        crate::assets::pause_btn()
-    };
     let label = if paused { "Продолжить" } else { "Пауза" };
+    let (bg, border, fg) = pause_button_colors(paused);
+    let icon = if paused {
+        glyph(&ICONS.play, 16.0, fg)
+    } else {
+        glyph(&ICONS.pause, 14.0, fg)
+    };
     with_tip(
         row()
             .key("hud-pause")
             .label(label)
             .role("button")
             .focusable(true)
-            .w(34.0)
-            .h(34.0)
-            .radius(17.0)
+            .w(38.0)
+            .h(38.0)
+            .radius(19.0)
             .items_center()
             .justify_center()
-            .pixels(image),
+            .fill(bg)
+            .border_gradient(1.0, border, border)
+            .hover(BTN_HOVER)
+            .child(icon),
         label,
     )
     .on_press(|_: &mut State| crate::toggle_pause())
@@ -964,7 +977,7 @@ fn strip_status(s: &State) -> El {
 }
 
 /// Вертикальный компактный режим: узкая колонка — «Всего», категории, статус, кнопки и пауза.
-fn vstrip_base(theme: Theme, summary: bool) -> El {
+fn vstrip_base(_theme: Theme, summary: bool) -> El {
     let base = row()
         .w_full()
         .h(30.0)
@@ -973,39 +986,22 @@ fn vstrip_base(theme: Theme, summary: bool) -> El {
         .justify_center()
         .gap(3.0)
         .radius(8.0);
-    let accent = OPENCODE_ACCENT;
     if summary {
-        // Сводные строки «ВСЕГО / В ЧАС» — акцент, чтобы их не путать с обычной
-        // категорией «ЗОЛОТО»: у Glass тёплый золотистый, у OpenCode голубой.
-        if is_opencode(theme) {
-            base.fill(Color { r: accent.r, g: accent.g, b: accent.b, a: 0.12 })
-                .border_gradient(
-                    1.0,
-                    Color { r: accent.r, g: accent.g, b: accent.b, a: 0.55 },
-                    Color { r: accent.r, g: accent.g, b: accent.b, a: 0.15 },
-                )
-        } else {
-            base.fill(Color { r: 0.96, g: 0.80, b: 0.42, a: 0.10 })
-                .linear_gradient(
-                    PI,
-                    [
-                        (0.0, Color { r: 0.96, g: 0.80, b: 0.42, a: 0.18 }),
-                        (1.0, Color { r: 0.96, g: 0.80, b: 0.42, a: 0.04 }),
-                    ],
-                )
-                .border_gradient(
-                    1.0,
-                    Color { r: 0.96, g: 0.80, b: 0.42, a: 0.60 },
-                    Color { r: 0.96, g: 0.80, b: 0.42, a: 0.14 },
-                )
-        }
-    } else if is_opencode(theme) {
-        // OpenCode: плоская карточка без «стеклянного» блика.
-        base.fill(CARD).border_gradient(
-            1.0,
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 },
-        )
+        // Сводные строки «ВСЕГО / В ЧАС» — тёплый золотистый акцент,
+        // чтобы их не путать с обычной категорией «ЗОЛОТО».
+        base.fill(Color { r: 0.96, g: 0.80, b: 0.42, a: 0.10 })
+            .linear_gradient(
+                PI,
+                [
+                    (0.0, Color { r: 0.96, g: 0.80, b: 0.42, a: 0.18 }),
+                    (1.0, Color { r: 0.96, g: 0.80, b: 0.42, a: 0.04 }),
+                ],
+            )
+            .border_gradient(
+                1.0,
+                Color { r: 0.96, g: 0.80, b: 0.42, a: 0.60 },
+                Color { r: 0.96, g: 0.80, b: 0.42, a: 0.14 },
+            )
     } else {
         base.fill(CARD)
             .linear_gradient(
@@ -1076,29 +1072,20 @@ fn strip_view_vertical(s: &State) -> El {
         .radius(14.0)
         .items_center()
         .justify_center();
-    let base = if is_opencode(theme) {
-        // OpenCode: плоский тёмный фон, тонкая ровная рамка, без блика.
-        base.fill(hud_bg(theme)).border_gradient(
-            1.0,
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+    let base = base.fill(BG)
+        .linear_gradient(
+            PI,
+            [
+                (0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }),
+                (0.25, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 }),
+                (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 }),
+            ],
         )
-    } else {
-        base.fill(BG)
-            .linear_gradient(
-                PI,
-                [
-                    (0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }),
-                    (0.25, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 }),
-                    (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 }),
-                ],
-            )
-            .border_gradient(
-                1.0,
-                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.38 },
-                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 },
-            )
-    };
+        .border_gradient(
+            1.0,
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.38 },
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 },
+        );
     let mut rows = col()
         .key("vstrip-rows")
         .w_full()
@@ -1142,41 +1129,42 @@ fn strip_view_vertical(s: &State) -> El {
             }
         })
         .child(rows)
-        .child(strip_status(s))
         .child(
             col()
                 .key("vstrip-controls")
                 .items_center()
-                .gap(3.0)
+                .gap(4.0)
+                // Сетка 3×2: все шесть кнопок одного размера 26×26 и с иконками
+                // одного масштаба (16 px растровые, 13–14 px SVG).
                 .child(
                     row()
                         .key("vstrip-controls-top")
                         .items_center()
                         .justify_center()
-                        .gap(2.0)
+                        .gap(4.0)
                         .child(
                             icon_px_btn("hud-analytics", "Аналитика и история", crate::assets::analytics(), 16.0, theme)
-                                .w(22.0)
-                                .h(22.0)
-                                .padding(3.0)
+                                .w(26.0)
+                                .h(26.0)
+                                .padding(4.0)
                                 .on_press(|_: &mut State| {
                                     crate::open_analytics_window();
                                 }),
                         )
                         .child(
                             icon_px_btn("hud-items", "Открыть предметы", crate::assets::items(), 16.0, theme)
-                                .w(22.0)
-                                .h(22.0)
-                                .padding(3.0)
+                                .w(26.0)
+                                .h(26.0)
+                                .padding(4.0)
                                 .on_press(|s: &mut State| {
                                     crate::panel::open_current(s);
                                 }),
                         )
                         .child(
-                            icon_btn("hud-collapse", "Развернуть", &ICONS.chevron_down, c_dim(theme), 11.0, theme)
-                                .w(22.0)
-                                .h(22.0)
-                                .padding(3.0)
+                            icon_btn("hud-collapse", "Развернуть", &ICONS.chevron_down, c_dim(theme), 13.0, theme)
+                                .w(26.0)
+                                .h(26.0)
+                                .padding(4.0)
                                 .on_press(|s: &mut State| toggle_collapse(s)),
                         ),
                 )
@@ -1185,38 +1173,38 @@ fn strip_view_vertical(s: &State) -> El {
                         .key("vstrip-controls-bottom")
                         .items_center()
                         .justify_center()
-                        .gap(3.0)
+                        .gap(4.0)
                         .child(
                             icon_btn(
                                 "hud-pin",
                                 if s.pinned { "Открепить" } else { "Закрепить" },
                                 if s.pinned { &ICONS.lock } else { &ICONS.unlock },
                                 if s.pinned { c_gold(theme) } else { c_dim(theme) },
-                                10.0,
+                                14.0,
                                 theme,
                             )
-                            .w(20.0)
-                            .h(20.0)
-                            .padding(3.0)
+                            .w(26.0)
+                            .h(26.0)
+                            .padding(4.0)
                             .on_press(|s: &mut State| {
                                 s.pinned = !s.pinned;
                                 crate::save_hud_ui(s.pinned, s.collapsed);
                             }),
                         )
                         .child(
-                            icon_px_btn("hud-reset", "Сбросить сессию", crate::assets::reset(), 14.0, theme)
-                                .w(20.0)
-                                .h(20.0)
-                                .padding(3.0)
+                            icon_px_btn("hud-reset", "Сбросить сессию", crate::assets::reset(), 16.0, theme)
+                                .w(26.0)
+                                .h(26.0)
+                                .padding(4.0)
                                 .on_press(|s: &mut State| {
                                     s.confirm_reset = true;
                                 }),
                         )
                         .child(
-                            icon_btn("hud-close", "Закрыть LootTrack", &ICONS.close, c_danger(theme), 10.0, theme)
-                                .w(20.0)
-                                .h(20.0)
-                                .padding(3.0)
+                            icon_btn("hud-close", "Закрыть LootTrack", &ICONS.close, c_danger(theme), 14.0, theme)
+                                .w(26.0)
+                                .h(26.0)
+                                .padding(4.0)
                                 .on_press(|_: &mut State, tx: &mut Tx| {
                     crate::snapshot_positions();
                     tx.quit();
@@ -1363,29 +1351,8 @@ fn hud_view(s: &State) -> El {
         .padding(10.0)
         .gap(6.0)
         .radius(18.0);
-    let base = if is_opencode(theme) {
-        // OpenCode: плоский тёмный фон, тонкая ровная рамка, без блика.
-        base.fill(hud_bg(theme)).border_gradient(
-            1.0,
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
-        )
-    } else {
-        base.fill(BG)
-            .linear_gradient(
-                PI,
-                [
-                    (0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }),
-                    (0.25, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 }),
-                    (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 }),
-                ],
-            )
-            .border_gradient(
-                1.0,
-                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.38 },
-                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 },
-            )
-    };
+    let base = base.fill(BG).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }), (0.25, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 })])
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.38 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 });
     let hero = col()
         .key("hero")
         .w_full()
@@ -1463,26 +1430,6 @@ mod tests {
     use super::*;
     use crate::protocol::Message;
 
-    #[test]
-    fn opencode_theme_uses_flat_dark_palette() {
-        assert!(is_opencode(Theme::OpenCode));
-        assert!(!is_opencode(Theme::Glass));
-        assert_eq!(hud_bg(Theme::OpenCode), OPENCODE_BG);
-        assert_eq!(hud_bg(Theme::Glass), BG);
-        assert_eq!(c_gold(Theme::OpenCode), OPENCODE_ACCENT);
-        assert_eq!(c_gold(Theme::Glass), GOLD);
-        assert_eq!(c_text(Theme::OpenCode), OPENCODE_TEXT);
-        assert_eq!(c_dim(Theme::OpenCode), OPENCODE_DIM);
-        assert!(OPENCODE_BG.a < 1.0, "фон OpenCode чуть полупрозрачный");
-        assert_eq!(Theme::from_name("opencode"), Theme::OpenCode);
-        // Компактный OpenCode собирается (сводные строки с голубым акцентом).
-        let mut s = State::default();
-        s.theme = Theme::OpenCode;
-        s.collapsed = true;
-        s.stats.total = 1_284_500;
-        s.stats.rate = 185_000;
-        assert!(strip_view_vertical(&s).key_ref().is_some());
-    }
 
     #[test]
     fn ocr_warning_threshold() {
@@ -1641,7 +1588,7 @@ mod tests {
     fn hud_view_with_exp_hud_builds_for_all_themes() {
         use crate::theme::Theme;
 
-        for theme in [Theme::Glass, Theme::Royal, Theme::OpenCode] {
+        for theme in [Theme::Glass, Theme::Royal] {
             for collapsed in [false, true] {
                 for exp_hud in [false, true] {
                     let s = State {
@@ -1709,7 +1656,7 @@ mod tests {
         assert_eq!(modal.key_ref(), Some("session-overlay"));
 
         // Все темы и оба режима HUD собирают view с кнопкой «Предметы».
-        for theme in [Theme::Glass, Theme::Royal, Theme::OpenCode] {
+        for theme in [Theme::Glass, Theme::Royal] {
             for collapsed in [false, true] {
                 let s = State { theme, collapsed, ..State::default() };
                 let root = hud_view(&s);

@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use crate::hud;
 use crate::theme::Theme;
 
-pub const WIDTH: f32 = 860.0;
-pub const HEIGHT: f32 = 600.0;
+pub const WIDTH: f32 = 1000.0;
+pub const HEIGHT: f32 = 700.0;
 
 // Палитра панели в стиле OpenCode: тёмный плоский фон, нейтральные поверхности,
 // белый акцент, без «стеклянных» градиентов.
@@ -31,9 +31,10 @@ const WARN: Color = Color { r: 0.85, g: 0.65, b: 0.26, a: 1.0 };
 const BTN_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 const TRACK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 
-const TITLE: TextStyle = TextStyle::new(15.0, 700.0);
-const SECTION: TextStyle = TextStyle::new(10.5, 600.0);
-const BODY: TextStyle = TextStyle::new(12.0, 400.0);
+const TITLE: TextStyle = TextStyle::new(19.0, 700.0);
+const SECTION: TextStyle = TextStyle::new(12.0, 600.0);
+const BODY: TextStyle = TextStyle::new(14.0, 400.0);
+const BTN: TextStyle = TextStyle::new(13.0, 600.0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
@@ -423,6 +424,8 @@ pub struct PanelState {
     pub price_query: TextEdit,
     pub price_name: TextEdit,
     pub price_value: TextEdit,
+    /// Форма «Добавить или обновить цену» раскрыта.
+    pub price_form_open: bool,
     pub price_rows: Vec<(String, i64)>,
     /// Сколько всего цен в базе и сколько показано в текущем ответе (`get_prices`).
     pub price_total: i64,
@@ -653,27 +656,27 @@ fn location_check_row(group: &str, name: &str, checked: bool) -> El {
         .checked(checked)
         .focusable(true)
         .w_full()
-        .h(22.0)
+        .h(34.0)
         .items_center()
-        .gap(6.0)
-        .padding(3.0)
-        .radius(6.0)
+        .gap(8.0)
+        .padding(7.0)
+        .radius(8.0)
         .hover(BTN_HOVER)
         .on_press(move |s: &mut State| toggle_excluded(&mut s.panel, &toggle))
         .child(
             el()
-                .w(14.0)
-                .h(14.0)
-                .radius(3.0)
-                .fill(if checked { GOLD } else { Color { r: 0.0, g: 0.0, b: 0.0, a: 0.25 } })
+                .w(18.0)
+                .h(18.0)
+                .radius(4.0)
+                .fill(if checked { GOLD } else { Color { r: 0.0, g: 0.0, b: 0.0, a: 0.15 } })
                 .border_gradient(
                     1.0,
                     if checked { GOLD } else { DIM },
                     if checked { GOLD } else { DIM },
                 )
-                .padding(if checked { 3.0 } else { 0.0 })
+                .padding(if checked { 4.0 } else { 0.0 })
                 .child(if checked {
-                    el().w_full().h_full().radius(1.5).fill(BG)
+                    el().w_full().h_full().radius(2.0).fill(BG)
                 } else {
                     el()
                 }),
@@ -737,7 +740,7 @@ fn excluded_card(s: &State) -> El {
             )
             .child(text("Поиск:").font(SECTION).color(DIM))
             .child(
-                field("excluded-filter-input", &p.excluded_filter, 200.0)
+                field("excluded-filter-input", &p.excluded_filter, 280.0)
                     .on_edit(|s: &mut State| &mut s.panel.excluded_filter),
             )
             .child(el().grow(1.0))
@@ -762,7 +765,7 @@ fn excluded_card(s: &State) -> El {
         return settings_card("card-excluded", "МИРНЫЕ ЛОКАЦИИ", children);
     }
     let mut shown = 0usize;
-    let mut groups_el = col().key("excluded-groups").w_full().gap(10.0);
+    let mut groups_el = col().key("excluded-groups").w_full().gap(16.0);
     for (title, names) in catalog {
         let visible: Vec<&String> = names
             .iter()
@@ -776,8 +779,8 @@ fn excluded_card(s: &State) -> El {
             .iter()
             .filter(|name| p.excluded_set.contains(&name.to_lowercase()))
             .count();
-        let mut left = col().grow(1.0).gap(1.0);
-        let mut right = col().grow(1.0).gap(1.0);
+        let mut left = col().grow(1.0).gap(2.0);
+        let mut right = col().grow(1.0).gap(2.0);
         for (i, name) in visible.iter().enumerate() {
             let item =
                 location_check_row(title, name, p.excluded_set.contains(&name.to_lowercase()));
@@ -805,7 +808,7 @@ fn excluded_card(s: &State) -> El {
                                 .color(DIM),
                         ),
                 )
-                .child(row().w_full().gap(8.0).child(left).child(right)),
+                .child(row().w_full().gap(16.0).child(left).child(right)),
         );
     }
     if shown == 0 {
@@ -1530,13 +1533,13 @@ fn btn(key: &str, label: &str, color: Color) -> El {
         .help(label)
         .role("button")
         .focusable(true)
-        .h(28.0)
-        .padding(8.0)
-        .radius(9.0)
+        .h(38.0)
+        .padding(12.0)
+        .radius(10.0)
         .fill(CARD)
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .hover(BTN_HOVER)
-        .child(text(label).font(SECTION).color(color))
+        .child(text(label).font(BTN).color(color))
 }
 
 fn field(key: &str, edit: &TextEdit, width: f32) -> El {
@@ -1544,10 +1547,10 @@ fn field(key: &str, edit: &TextEdit, width: f32) -> El {
         .key(key)
         .single_line()
         .w(width)
-        .h(30.0)
+        .h(40.0)
         .fill(CARD)
-        .radius(6.0)
-        .padding(6.0)
+        .radius(8.0)
+        .padding(8.0)
 }
 
 type State = crate::hud::State;
@@ -1568,9 +1571,9 @@ fn panel_card(key: &str, title: &str, children: Vec<El>) -> El {
     let mut card = col()
         .key(key)
         .w_full()
-        .gap(8.0)
-        .padding(10.0)
-        .radius(10.0)
+        .gap(12.0)
+        .padding(16.0)
+        .radius(12.0)
         .fill(CARD)
         .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .child(section_title(title));
@@ -1582,7 +1585,7 @@ fn panel_card(key: &str, title: &str, children: Vec<El>) -> El {
 
 /// Шапка таблицы: `None` — колонка растягивается, `Some(w)` — фиксированная ширина.
 fn table_header(key: &str, cells: Vec<(&str, Option<f32>)>) -> El {
-    let mut header = row().key(key).w_full().gap(6.0).padding(4.0);
+    let mut header = row().key(key).w_full().gap(8.0).padding(6.0);
     for (label, width) in cells {
         let cell = text(label.to_string()).font(SECTION).color(DIM);
         header.push_child(match width {
@@ -1594,7 +1597,7 @@ fn table_header(key: &str, cells: Vec<(&str, Option<f32>)>) -> El {
 }
 
 fn small_btn(key: &str, label: &str, color: Color) -> El {
-    btn(key, label, color).h(24.0).padding(5.0)
+    btn(key, label, color).h(32.0).padding(10.0)
 }
 
 /// Выбор неизвестного трофея: цель по умолчанию и запрос подсказок похожих
@@ -1610,35 +1613,41 @@ fn pick_unknown(s: &mut State, name: &str) {
 
 fn unknown_view(s: &State) -> El {
     let p = &s.panel;
-    let mut root = col().key("unknown-section").gap(8.0);
-    root.push_child(section_title("ТЕКУЩАЯ СЕССИЯ"));
-    root.push_child(
-        text(format!(
-            "Не опознано: {} шт · {}",
-            s.stats.unknown_count,
-            plural(s.stats.unknown_names, "наименование", "наименования", "наименований")
-        ))
-        .font(BODY)
-        .color(TEXT)
-        .key("unknown-current-count"),
-    );
-    if s.stats.unknown_map.is_empty() && p.sel_unknown.is_none() {
-        root.push_child(empty_state("Текущих неизвестных нет — все трофеи распознаны"));
+    let mut root = col().key("unknown-section").gap(16.0);
+
+    // Master-detail: слева список неизвестных текущей сессии, справа — привязка.
+    let mut left = col().key("unknown-current").grow(1.0).gap(10.0);
+    left = left
+        .child(section_title("ТЕКУЩАЯ СЕССИЯ"))
+        .child(
+            text(format!(
+                "Не опознано: {} шт · {}",
+                s.stats.unknown_count,
+                plural(s.stats.unknown_names, "наименование", "наименования", "наименований")
+            ))
+            .font(BODY)
+            .color(TEXT)
+            .key("unknown-current-count"),
+        );
+    if s.stats.unknown_map.is_empty() {
+        left = left.child(empty_state("Текущих неизвестных нет — все трофеи распознаны"));
     }
     for (name, qty) in &s.stats.unknown_map {
         let name_pick = name.clone();
         let name_del = name.clone();
         let name_question = name.clone();
-        root.push_child(
+        left = left.child(
             row()
                 .key(format!("unknown-row-{name}"))
                 .w_full()
-                .gap(8.0)
-                .padding(4.0)
+                .gap(10.0)
+                .padding(8.0)
                 .items_center()
+                .radius(8.0)
+                .fill(CARD)
                 .child(text(format!("{name} ×{qty}")).font(BODY).color(TEXT).grow(1.0))
                 .child(
-                    small_btn(&format!("unknown-pick-{name}"), "Выбрать", DIM)
+                    small_btn(&format!("unknown-pick-{name}"), "Выбрать", GOLD)
                         .help("Открыть быструю привязку и подсказки похожих предметов")
                         .on_press(move |s: &mut State| pick_unknown(s, &name_pick)),
                 )
@@ -1656,30 +1665,59 @@ fn unknown_view(s: &State) -> El {
                 ),
         );
     }
+    left = left.child(
+        row().w_full().gap(10.0).child(
+            btn("unknown-clear", "Очистить все", DANGER)
+                .help("Убрать все неизвестные трофеи из текущей сессии")
+                .on_press(|s: &mut State| {
+                    s.panel.confirm = Some(Confirm {
+                        question: "Убрать все неизвестные трофеи из текущей сессии?".to_string(),
+                        action: ConfirmAction::ClearUnknown,
+                    });
+                }),
+        ),
+    );
+
+    let mut right = col().key("unknown-detail").w(400.0).gap(10.0);
     if let Some(sel) = p.sel_unknown.clone() {
         let mut bind = col()
             .key("unknown-bind")
-            .gap(8.0)
-            .padding(10.0)
-            .radius(10.0)
+            .w_full()
+            .gap(10.0)
+            .padding(14.0)
+            .radius(12.0)
             .fill(CARD)
-            .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
-            .child(text(format!("Выбрано: {sel}")).font(SECTION).color(GOLD))
+            .border_gradient(
+                1.0,
+                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+            )
+            .child(text(format!("Выбрано: {sel}")).font(BODY).color(GOLD))
             .child(
                 row()
-                    .gap(8.0)
+                    .w_full()
+                    .gap(10.0)
                     .items_center()
                     .child(section_title("Цель"))
-                    .child(field("unknown-target", &p.unknown_target, 200.0).on_edit(|s: &mut State| &mut s.panel.unknown_target))
+                    .child(
+                        field("unknown-target", &p.unknown_target, 280.0)
+                            .on_edit(|s: &mut State| &mut s.panel.unknown_target),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
                     .child(section_title("Цена"))
-                    .child(field("unknown-price", &p.unknown_price, 100.0).on_edit(|s: &mut State| {
+                    .child(field("unknown-price", &p.unknown_price, 160.0).on_edit(|s: &mut State| {
                         hud::format_money_input(&mut s.panel.unknown_price);
                         &mut s.panel.unknown_price
                     })),
             )
             .child(
                 row()
-                    .gap(8.0)
+                    .gap(10.0)
                     .child(
                         btn("unknown-bind-price", "Привязать цену", OK)
                             .help("Назначить цену и превратить трофей в опознанный")
@@ -1734,7 +1772,7 @@ fn unknown_view(s: &State) -> El {
                     .color(DIM),
             );
         } else {
-            let mut list = col().key("unknown-suggestions").gap(4.0).w_full();
+            let mut list = col().key("unknown-suggestions").gap(6.0).w_full();
             for (i, (name, price)) in p.unknown_suggestions.iter().enumerate() {
                 let name_click = name.clone();
                 let price_click = *price;
@@ -1755,22 +1793,31 @@ fn unknown_view(s: &State) -> El {
             }
             bind = bind.child(list);
         }
-        root.push_child(bind);
+        right = right.child(bind);
+    } else {
+        right = right.child(panel_card(
+            "unknown-hint",
+            "ПРИВЯЗКА",
+            vec![
+                text("Выберите предмет слева или из истории ниже —")
+                    .font(SECTION)
+                    .color(DIM),
+                text("здесь появятся поля «Цель», «Цена» и кнопки")
+                    .font(SECTION)
+                    .color(DIM),
+                text("привязки, а также похожие предметы из базы цен.")
+                    .font(SECTION)
+                    .color(DIM),
+            ],
+        ));
     }
-    root.push_child(
+    root = root.child(
         row()
+            .key("unknown-workspace")
             .w_full()
-            .gap(8.0)
-            .child(
-                btn("unknown-clear", "Очистить все", DANGER)
-                    .help("Убрать все неизвестные трофеи из текущей сессии")
-                    .on_press(|s: &mut State| {
-                        s.panel.confirm = Some(Confirm {
-                            question: "Убрать все неизвестные трофеи из текущей сессии?".to_string(),
-                            action: ConfirmAction::ClearUnknown,
-                        });
-                    }),
-            ),
+            .gap(16.0)
+            .child(left)
+            .child(right),
     );
 
     // Исторические неизвестные по сохранённым сессиям — ниже текущих.
@@ -1810,7 +1857,7 @@ fn unknown_view(s: &State) -> El {
                 .key(format!("unknown-history-{name}"))
                 .w_full()
                 .gap(8.0)
-                .padding(4.0)
+                .padding(8.0)
                 .items_center()
                 .child(text(format!("{name} ×{}", row_data.qty)).font(BODY).color(TEXT))
                 .child(
@@ -1857,7 +1904,7 @@ fn prices_view(s: &State) -> El {
                 .gap(8.0)
                 .items_center()
                 .child(
-                    field("price-query", &p.price_query, 260.0).on_edit(|s: &mut State| {
+                    field("price-query", &p.price_query, 460.0).on_edit(|s: &mut State| {
                         // Поиск на лету: фильтруем по мере ввода.
                         let query = s.panel.price_query.text.clone();
                         request(
@@ -1948,48 +1995,75 @@ fn prices_view(s: &State) -> El {
                 "По названию по алфавиту",
             )),
     );
-    root.push_child(panel_card(
-        "price-add",
-        "ДОБАВИТЬ ИЛИ ОБНОВИТЬ ЦЕНУ",
-        vec![
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(section_title("ТРОФЕЙ"))
-                .child(field("price-name", &p.price_name, 220.0).on_edit(|s: &mut State| &mut s.panel.price_name))
-                .child(section_title("ЦЕНА"))
-                .child(field("price-value", &p.price_value, 100.0).on_edit(|s: &mut State| {
-                    hud::format_money_input(&mut s.panel.price_value);
-                    &mut s.panel.price_value
-                })),
-            row()
-                .gap(8.0)
-                .child(
-                    btn("price-add-btn", "Сохранить цену", OK)
-                        .help("Добавить новый трофей или обновить существующую цену")
-                        .on_press(|s: &mut State| {
-                            request(
-                                s,
-                                "set_price",
-                                Some(json!({
-                                    "name": s.panel.price_name.text.trim(),
-                                    "price": num(&s.panel.price_value.text),
-                                })),
-                            );
-                        }),
+    root.push_child(
+        row()
+            .key("prices-add-toggle-row")
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .child(
+                btn(
+                    "price-add-toggle",
+                    if p.price_form_open { "Скрыть форму цены" } else { "Добавить или изменить цену" },
+                    if p.price_form_open { DIM } else { GOLD },
                 )
-                .child(
-                    btn("price-clear-form", "Очистить поля", DIM).on_press(|s: &mut State| {
-                        s.panel.price_name.text.clear();
-                        s.panel.price_value.text.clear();
-                    }),
-                ),
-            text("новое имя добавит трофей, существующее — обновит цену")
+                .help("Показать или скрыть форму добавления и редактирования цены")
+                .on_press(|s: &mut State| s.panel.price_form_open = !s.panel.price_form_open),
+            )
+            .child(
+                text(if p.price_form_open {
+                    "заполните поля и нажмите «Сохранить цену»"
+                } else {
+                    "новое имя добавит трофей, существующее — обновит цену"
+                })
                 .font(SECTION)
                 .color(DIM),
-        ],
-    ));
+            ),
+    );
+    if p.price_form_open {
+        root.push_child(panel_card(
+            "price-add",
+            "ДОБАВИТЬ ИЛИ ОБНОВИТЬ ЦЕНУ",
+            vec![
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .child(section_title("ТРОФЕЙ"))
+                    .child(field("price-name", &p.price_name, 340.0).on_edit(|s: &mut State| &mut s.panel.price_name))
+                    .child(section_title("ЦЕНА"))
+                    .child(field("price-value", &p.price_value, 170.0).on_edit(|s: &mut State| {
+                        hud::format_money_input(&mut s.panel.price_value);
+                        &mut s.panel.price_value
+                    })),
+                row()
+                    .gap(10.0)
+                    .child(
+                        btn("price-add-btn", "Сохранить цену", OK)
+                            .help("Добавить новый трофей или обновить существующую цену")
+                            .on_press(|s: &mut State| {
+                                request(
+                                    s,
+                                    "set_price",
+                                    Some(json!({
+                                        "name": s.panel.price_name.text.trim(),
+                                        "price": num(&s.panel.price_value.text),
+                                    })),
+                                );
+                            }),
+                    )
+                    .child(
+                        btn("price-clear-form", "Очистить поля", DIM).on_press(|s: &mut State| {
+                            s.panel.price_name.text.clear();
+                            s.panel.price_value.text.clear();
+                        }),
+                    ),
+                text("новое имя добавит трофей, существующее — обновит цену")
+                    .font(SECTION)
+                    .color(DIM),
+            ],
+        ));
+    }
     if rows.is_empty() {
         root.push_child(empty_state(if query.is_empty() {
             "База цен пуста — добавьте первый трофей в форме выше"
@@ -2007,7 +2081,7 @@ fn prices_view(s: &State) -> El {
                     .key(format!("price-row-{name}"))
                     .w_full()
                     .gap(8.0)
-                    .padding(4.0)
+                    .padding(8.0)
                     .items_center()
                     .child(
                         text(name.clone())
@@ -2024,6 +2098,7 @@ fn prices_view(s: &State) -> El {
                             .on_press(move |s: &mut State| {
                                 s.panel.price_name.text = name_edit.clone();
                                 s.panel.price_value.text = hud::money(price_edit);
+                                s.panel.price_form_open = true;
                                 s.panel.status = format!("редактирование: {name_edit}");
                             }),
                     )
@@ -2117,14 +2192,14 @@ fn history_view(s: &State) -> El {
     root.push_child(table_header(
         "history-header",
         vec![
-            ("Дата", Some(108.0)),
+            ("Дата", Some(124.0)),
             ("Локация", None),
             ("Время", Some(64.0)),
             ("Золото", Some(78.0)),
             ("Трофеи", Some(78.0)),
             ("Итог", Some(88.0)),
             ("В час", Some(78.0)),
-            ("", Some(176.0)),
+            ("", Some(262.0)),
         ],
     ));
     for row_data in &p.session_rows {
@@ -2138,9 +2213,9 @@ fn history_view(s: &State) -> El {
                 .key(format!("history-row-{}", row_data.file))
                 .w_full()
                 .gap(6.0)
-                .padding(4.0)
+                .padding(8.0)
                 .items_center()
-                .child(text(row_data.date.clone()).font(SECTION).color(TEXT).w(108.0))
+                .child(text(row_data.date.clone()).font(SECTION).color(TEXT).w(124.0))
                 .child(
                     text(row_data.location.clone())
                         .font(BODY)
@@ -2186,7 +2261,7 @@ fn history_view(s: &State) -> El {
                 )
                 .child(
                     row()
-                        .w(176.0)
+                        .w(262.0)
                         .gap(4.0)
                         .items_center()
                         .child(
@@ -2703,7 +2778,7 @@ fn session_modal(s: &State) -> El {
                     row()
                         .key("session-unknown-title")
                         .w_full()
-                        .padding(4.0)
+                        .padding(8.0)
                         .child(
                             text(format!("Не опознано: {unknown_qty} шт"))
                                 .font(SECTION)
@@ -2716,7 +2791,7 @@ fn session_modal(s: &State) -> El {
                             .key(format!("session-unknown-{i}"))
                             .w_full()
                             .gap(8.0)
-                            .padding(4.0)
+                            .padding(8.0)
                             .items_center()
                             .child(text(name.clone()).font(BODY).color(TEXT).grow(1.0))
                             .child(
@@ -2737,7 +2812,7 @@ fn session_modal(s: &State) -> El {
                         .key("session-items-header")
                         .w_full()
                         .gap(8.0)
-                        .padding(4.0)
+                        .padding(8.0)
                         .child(text("Предмет").font(SECTION).color(DIM).grow(1.0))
                         .child(text("Кол-во").font(SECTION).color(DIM).w(64.0).justify_end())
                         .child(text("Цена").font(SECTION).color(DIM).w(110.0).justify_end())
@@ -2758,7 +2833,7 @@ fn session_modal(s: &State) -> El {
                             .key(format!("session-item-{i}"))
                             .w_full()
                             .gap(8.0)
-                            .padding(4.0)
+                            .padding(8.0)
                             .items_center()
                             .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
                             .child(text(item.name.clone()).font(BODY).color(TEXT).grow(1.0))
@@ -2792,7 +2867,7 @@ fn session_modal(s: &State) -> El {
                         row()
                             .key("session-kills-title")
                             .w_full()
-                            .padding(4.0)
+                            .padding(8.0)
                             .child(text("Убитые монстры").font(SECTION).color(GOLD)),
                     );
                     for (i, (name, qty)) in kills.iter().enumerate() {
@@ -2801,7 +2876,7 @@ fn session_modal(s: &State) -> El {
                                 .key(format!("session-kill-{i}"))
                                 .w_full()
                                 .gap(8.0)
-                                .padding(4.0)
+                                .padding(8.0)
                                 .items_center()
                                 .child(text(name.clone()).font(BODY).color(TEXT).grow(1.0))
                                 .child(
@@ -3423,18 +3498,6 @@ fn settings_view(s: &State) -> El {
                 )
                 .child(
                     btn(
-                        "theme-opencode",
-                        "OpenCode",
-                        if s.theme == Theme::OpenCode { GOLD } else { DIM },
-                    )
-                    .help("Тёмный плоский HUD в стиле OpenCode (чуть полупрозрачный)")
-                    .on_press(|s: &mut State| {
-                        s.theme = Theme::OpenCode;
-                        crate::save_hud_theme("opencode");
-                    }),
-                )
-                .child(
-                    btn(
                         "theme-royal",
                         "Royal Quest",
                         if s.theme == Theme::Royal { GOLD } else { DIM },
@@ -3446,9 +3509,6 @@ fn settings_view(s: &State) -> El {
                     }),
                 ),
             text("Glass — полупрозрачный HUD (по умолчанию).")
-                .font(SECTION)
-                .color(DIM),
-            text("OpenCode — тёмный плоский HUD в стиле OpenCode, чуть полупрозрачный.")
                 .font(SECTION)
                 .color(DIM),
             text("Royal Quest — пергаментная таблица, крупные иконки, красная «Пауза» и зелёная «Продолжить»")
@@ -3714,10 +3774,15 @@ fn settings_view(s: &State) -> El {
         row()
             .key("settings-actions")
             .w_full()
-            .gap(8.0)
+            .gap(10.0)
+            .items_center()
             .child(
-                btn("settings-save", "Сохранить настройки", OK)
+                btn("settings-save", "Сохранить настройки", BG)
                     .help("Отправить движку все изменения настроек (с любой вкладки)")
+                    .h(42.0)
+                    .padding(14.0)
+                    .fill(GOLD)
+                    .border_gradient(1.0, GOLD, GOLD)
                     .on_press(|s: &mut State| {
                         let threshold = num(&s.panel.cfg_fx_threshold.text);
                         let duration = float_num(&s.panel.cfg_fx_duration.text).clamp(0.5, 10.0);
@@ -3729,14 +3794,9 @@ fn settings_view(s: &State) -> El {
                     }),
             )
             .child(
-                btn("settings-reset", "Заводские настройки", DANGER)
-                    .help("Сбросить настройки и области захвата к заводским (с подтверждением)")
-                    .on_press(|s: &mut State| {
-                        s.panel.confirm = Some(Confirm {
-                            question: "Сбросить настройки и области захвата до заводских? База цен, сессии и аналитика сохранятся.".to_string(),
-                            action: ConfirmAction::ResetSettings,
-                        });
-                    }),
+                text("Изменения применяются целиком — с обеих вкладок")
+                    .font(SECTION)
+                    .color(DIM),
             ),
     );
     match p.settings_tab {
@@ -3755,6 +3815,25 @@ fn settings_view(s: &State) -> El {
             root.push_child(session_card);
             root.push_child(fx_card);
             root.push_child(service_card);
+            root.push_child(panel_card(
+                "card-factory-reset",
+                "СБРОС",
+                vec![
+                    text("Настройки и области захвата вернутся к заводским, снова откроется мастер первого запуска. База цен, сессии и аналитика сохранятся.")
+                        .font(SECTION)
+                        .color(DIM),
+                    row().gap(10.0).child(
+                        btn("settings-reset", "Заводские настройки", DANGER)
+                            .help("Сбросить настройки и области захвата к заводским (с подтверждением)")
+                            .on_press(|s: &mut State| {
+                                s.panel.confirm = Some(Confirm {
+                                    question: "Сбросить настройки и области захвата до заводских? База цен, сессии и аналитика сохранятся.".to_string(),
+                                    action: ConfirmAction::ResetSettings,
+                                });
+                            }),
+                    ),
+                ],
+            ));
         }
     }
     root
@@ -3799,9 +3878,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .key("panel-root")
         .w_full()
         .h_full()
-        .padding(14.0)
-        .gap(10.0)
-        .radius(18.0)
+        .padding(20.0)
+        .gap(14.0)
+        .radius(14.0)
         .fill(BG)
         .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .on_drag(|_: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::drag_panel(*d))
@@ -3822,7 +3901,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         }),
                 ),
         );
-    let mut nav_row = row().key("panel-nav").gap(6.0).w_full();
+    let mut nav_row = row().key("panel-nav").gap(10.0).w_full();
     for button in nav {
         nav_row.push_child(button);
     }

@@ -22,9 +22,10 @@ const DANGER: Color = Color { r: 0.89, g: 0.33, b: 0.30, a: 1.0 };
 const BTN_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 const TRACK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 
-const TITLE: TextStyle = TextStyle::new(15.0, 700.0);
-const SECTION: TextStyle = TextStyle::new(10.5, 600.0);
-const BODY: TextStyle = TextStyle::new(12.0, 400.0);
+const TITLE: TextStyle = TextStyle::new(19.0, 700.0);
+const SECTION: TextStyle = TextStyle::new(12.0, 600.0);
+const BODY: TextStyle = TextStyle::new(14.0, 400.0);
+const BTN: TextStyle = TextStyle::new(13.0, 600.0);
 
 /// Строка таблицы сессий в окне аналитики.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -566,17 +567,17 @@ fn btn(key: &str, label: &str, color: Color) -> El {
         .help(label)
         .role("button")
         .focusable(true)
-        .h(28.0)
-        .padding(8.0)
-        .radius(9.0)
+        .h(38.0)
+        .padding(12.0)
+        .radius(10.0)
         .fill(CARD)
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .hover(BTN_HOVER)
-        .child(text(label.to_string()).font(SECTION).color(color))
+        .child(text(label.to_string()).font(BTN).color(color))
 }
 
 fn small_btn(key: &str, label: &str, color: Color) -> El {
-    btn(key, label, color).h(24.0).padding(5.0)
+    btn(key, label, color).h(32.0).padding(10.0)
 }
 
 /// Кнопка фиксированной ширины с обрезкой длинной подписи и полной подсказкой
@@ -589,16 +590,16 @@ fn trunc_btn(key: &str, label: &str, width: f32, color: Color) -> El {
         .role("button")
         .focusable(true)
         .w(width)
-        .h(24.0)
-        .padding(5.0)
+        .h(32.0)
+        .padding(10.0)
         .items_center()
-        .radius(7.0)
+        .radius(9.0)
         .fill(CARD)
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .hover(BTN_HOVER)
         .child(
             text(label.to_string())
-                .font(SECTION)
+                .font(BTN)
                 .color(color)
                 .truncate()
                 .help(label.to_string()),
