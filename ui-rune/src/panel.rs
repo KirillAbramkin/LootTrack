@@ -97,6 +97,15 @@ impl SettingsTab {
     }
 }
 
+/// Строка списка профилей серверов (`get_profiles`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileRow {
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+    pub base: bool,
+}
+
 /// Подтверждение перед необратимым действием.
 #[derive(Clone, PartialEq)]
 pub enum ConfirmAction {
@@ -107,6 +116,8 @@ pub enum ConfirmAction {
     DeleteSession(String),
     ClearHistory,
     RemoveUnknown(String),
+    /// Удалить профиль сервера: (id, имя) — для текста подтверждения.
+    DeleteProfile(String, String),
 }
 
 /// Сортировка списка цен в разделе «Трофеи и цены».
@@ -412,10 +423,22 @@ pub struct PanelState {
     pub pending: Vec<(i64, String)>,
     pub confirm: Option<Confirm>,
 
+    // Профили серверов.
+    pub profiles: Vec<ProfileRow>,
+    pub profiles_active: String,
+    pub profiles_active_name: String,
+    /// Открыта отдельная менюшка «Профили серверов» (модальное окно в настройках).
+    pub profiles_open: bool,
+    pub profile_new_name: TextEdit,
+    /// Переименование профиля: (id, новое имя) или None.
+    pub profile_rename: Option<(String, TextEdit)>,
+
     // Неизвестные.
     pub sel_unknown: Option<String>,
     pub unknown_target: TextEdit,
     pub unknown_price: TextEdit,
+    /// Слоты выбранного неизвестного (0–3) для привязки цены.
+    pub unknown_slots: i64,
     /// История неизвестных по сохранённым сессиям (`get_unknowns`).
     pub unknown_history: Vec<UnknownHistoryRow>,
     /// Похожие предметы из базы цен (`get_price_suggestions`) для выбранного неизвестного.
@@ -424,6 +447,8 @@ pub struct PanelState {
     pub price_query: TextEdit,
     pub price_name: TextEdit,
     pub price_value: TextEdit,
+    /// Слоты в форме цены (0 — без слотов, 1–3 — вариант «Имя (N слота)»).
+    pub price_slots: i64,
     /// Форма «Добавить или обновить цену» раскрыта.
     pub price_form_open: bool,
     pub price_rows: Vec<(String, i64)>,
@@ -877,6 +902,7 @@ pub fn select(s: &mut crate::hud::State, section: Section) {
         Section::Settings => {
             request(s, "get_settings", None);
             request(s, "get_regions", None);
+            request(s, "get_profiles", None);
         }
         Section::Unknown => {
             request(s, "get_unknowns", None);
@@ -1292,9 +1318,57 @@ impl PanelState {
             "clear_unknown" => "неизвестные очищены".to_string(),
             "set_settings" => "настройки сохранены".to_string(),
             "reset_settings" => "настройки сброшены".to_string(),
+            "create_profile" => "профиль создан".to_string(),
+            "rename_profile" => "профиль переименован".to_string(),
+            "delete_profile" => "профиль удалён".to_string(),
             _ => String::new(),
         };
         match cmd.as_str() {
+            "get_profiles" => self.apply_profiles_response(data),
+            "create_profile" => {
+                self.apply_profiles_response(data);
+                self.profile_new_name.text.clear();
+                if let Some(id) = data.get("id").and_then(Value::as_str) {
+                    let name = data.get("name").and_then(Value::as_str).unwrap_or("");
+                    let copied = data.get("copied_prices").and_then(Value::as_i64).unwrap_or(0);
+                    self.status = format!("профиль «{name}» создан: скопировано цен {copied} ({id})");
+                }
+            }
+            "rename_profile" => {
+                self.apply_profiles_response(data);
+                self.profile_rename = None;
+            }
+            "delete_profile" => {
+                self.apply_profiles_response(data);
+                // Возвращаемся в меню профилей с обновлённым списком.
+                self.profiles_open = true;
+            }
+            "switch_profile" => {
+                self.apply_profiles_response(data);
+                let switched = data.get("switched").and_then(Value::as_bool).unwrap_or(false);
+                let saved = data.get("saved").and_then(Value::as_bool).unwrap_or(false);
+                let name = data.get("name").and_then(Value::as_str).unwrap_or("");
+                self.status = if !switched {
+                    format!("профиль «{name}» уже активен")
+                } else if saved {
+                    format!("профиль «{name}»: сессия сохранена под старым, начата новая")
+                } else {
+                    format!("профиль «{name}»: начата новая сессия")
+                };
+                // Цены/неизвестные/аналитика теперь другие — текущие списки
+                // перечитываются при следующем открытии раздела.
+                self.price_rows.clear();
+                self.price_total = 0;
+                self.price_shown = 0;
+                self.unknown_history.clear();
+                self.unknown_suggestions.clear();
+                self.sel_unknown = None;
+                self.unknown_target.text.clear();
+                self.unknown_price.text.clear();
+                self.unknown_slots = 0;
+                self.session_rows.clear();
+                self.analytics = None;
+            }
             "get_unknowns" => self.unknown_history = parse_unknown_history(data),
             "get_price_suggestions" => self.unknown_suggestions = parse_price_suggestions(data),
             "get_prices" | "get_prices_after_set" | "get_prices_after_delete" => {
@@ -1471,6 +1545,31 @@ impl PanelState {
         }
     }
 
+    /// Разбор ответа команд профилей (`get_profiles`/`create_profile`/…).
+    fn apply_profiles_response(&mut self, data: &Value) {
+        if let Some(arr) = data.get("profiles").and_then(Value::as_array) {
+            self.profiles = arr
+                .iter()
+                .filter_map(|p| {
+                    let id = p.get("id").and_then(Value::as_str)?.to_string();
+                    let name = p.get("name").and_then(Value::as_str)?.to_string();
+                    Some(ProfileRow {
+                        id,
+                        name,
+                        active: p.get("active").and_then(Value::as_bool).unwrap_or(false),
+                        base: p.get("base").and_then(Value::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect();
+        }
+        if let Some(active) = data.get("active").and_then(Value::as_str) {
+            self.profiles_active = active.to_string();
+        }
+        if let Some(name) = data.get("active_name").and_then(Value::as_str) {
+            self.profiles_active_name = name.to_string();
+        }
+    }
+
     /// Кнопка подтверждения модалки.
     pub fn confirm_pressed(&mut self) {
         apply_confirm_state(self);
@@ -1504,6 +1603,7 @@ fn confirm_action_request(action: &ConfirmAction) -> (&'static str, Option<Value
         ConfirmAction::DeleteSession(file) => ("delete_session", Some(json!({ "file": file }))),
         ConfirmAction::ClearHistory => ("clear_history", None),
         ConfirmAction::RemoveUnknown(name) => ("remove_unknown", Some(json!({ "name": name }))),
+        ConfirmAction::DeleteProfile(id, _name) => ("delete_profile", Some(json!({ "id": id }))),
     }
 }
 
@@ -1611,13 +1711,55 @@ fn small_btn(key: &str, label: &str, color: Color) -> El {
 
 /// Выбор неизвестного трофея: цель по умолчанию и запрос подсказок похожих
 /// предметов из базы цен.
+fn set_price_slots(s: &mut State, n: i64) {
+    s.panel.price_slots = n.clamp(0, 3);
+}
+
+fn set_unknown_slots(s: &mut State, n: i64) {
+    s.panel.unknown_slots = n.clamp(0, 3);
+    if let Some(sel) = s.panel.sel_unknown.clone() {
+        let (base, _) = crate::engine::store::parse_slot_key(&sel);
+        let slots = s.panel.unknown_slots;
+        request(s, "get_price_suggestions", Some(json!({ "name": base, "slots": slots })));
+    }
+}
+
+/// Ряд выбора слотов (0 — без слотов, 1–3) для форм «Цены» и «Неизвестные».
+fn slot_selector_row(key_prefix: &str, title: &str, current: i64, on_pick: fn(&mut State, i64)) -> El {
+    let mut r = row()
+        .key(format!("{key_prefix}-row"))
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(section_title(title));
+    for n in 0..=3i64 {
+        let label = match n {
+            0 => "Без слотов",
+            1 => "1 слот",
+            2 => "2 слота",
+            _ => "3 слота",
+        };
+        let key = format!("{key_prefix}-{n}");
+        r = r.child(
+            btn(&key, label, if current == n { GOLD } else { DIM })
+                .help("Слоты предмета: 0 — без слотов, 1–3 — отдельный вариант «Имя (N слота)»")
+                .on_press(move |s: &mut State| on_pick(s, n)),
+        );
+    }
+    r
+}
+
 fn pick_unknown(s: &mut State, name: &str) {
+    // Неизвестный со слотами приходит как «Имя (N слота)»: цель — базовое имя,
+    // слоты подставляются в форму привязки (их можно поменять вручную).
+    let (base, slots) = crate::engine::store::parse_slot_key(name);
     s.panel.sel_unknown = Some(name.to_string());
+    s.panel.unknown_slots = slots;
     if s.panel.unknown_target.text.trim().is_empty() {
-        s.panel.unknown_target.text = name.to_string();
+        s.panel.unknown_target.text = base.clone();
     }
     s.panel.unknown_suggestions.clear();
-    request(s, "get_price_suggestions", Some(json!({ "name": name })));
+    request(s, "get_price_suggestions", Some(json!({ "name": base, "slots": slots })));
 }
 
 fn unknown_view(s: &State) -> El {
@@ -1724,6 +1866,7 @@ fn unknown_view(s: &State) -> El {
                         &mut s.panel.unknown_price
                     })),
             )
+            .child(slot_selector_row("unknown-slot", "СЛОТЫ", p.unknown_slots, set_unknown_slots))
             .child(
                 row()
                     .gap(10.0)
@@ -1747,6 +1890,7 @@ fn unknown_view(s: &State) -> El {
                                             "raw": sel.clone(),
                                             "canonical": canonical,
                                             "price": num(&s.panel.unknown_price.text),
+                                            "slots": s.panel.unknown_slots,
                                         })),
                                     );
                                 }
@@ -1769,6 +1913,7 @@ fn unknown_view(s: &State) -> El {
                     .child(
                         btn("unknown-unpick", "Снять выбор", DIM).on_press(|s: &mut State| {
                             s.panel.sel_unknown = None;
+                            s.panel.unknown_slots = 0;
                             s.panel.unknown_suggestions.clear();
                         }),
                     ),
@@ -2045,6 +2190,7 @@ fn prices_view(s: &State) -> El {
                         hud::format_money_input(&mut s.panel.price_value);
                         &mut s.panel.price_value
                     })),
+                slot_selector_row("price-slot", "СЛОТЫ", p.price_slots, set_price_slots),
                 row()
                     .gap(10.0)
                     .child(
@@ -2057,6 +2203,7 @@ fn prices_view(s: &State) -> El {
                                     Some(json!({
                                         "name": s.panel.price_name.text.trim(),
                                         "price": num(&s.panel.price_value.text),
+                                        "slots": s.panel.price_slots,
                                     })),
                                 );
                             }),
@@ -2065,9 +2212,13 @@ fn prices_view(s: &State) -> El {
                         btn("price-clear-form", "Очистить поля", DIM).on_press(|s: &mut State| {
                             s.panel.price_name.text.clear();
                             s.panel.price_value.text.clear();
+                            s.panel.price_slots = 0;
                         }),
                     ),
-                text("новое имя добавит трофей, существующее — обновит цену")
+                text("новое имя добавит трофей, существующее — обновит цену; для слотовых вещей выбирай слоты 1–3 и базовое имя (без суффикса)")
+                    .font(SECTION)
+                    .color(DIM),
+                text("если для слотовой вещи нет отдельной цены, берётся цена без слотов")
                     .font(SECTION)
                     .color(DIM),
             ],
@@ -2105,7 +2256,10 @@ fn prices_view(s: &State) -> El {
                         small_btn(&format!("price-edit-{name}"), "Изменить", GOLD)
                             .help("Подставить имя и цену в форму редактирования")
                             .on_press(move |s: &mut State| {
-                                s.panel.price_name.text = name_edit.clone();
+                                // Слотовый вариант «Имя (N слота)»: в форму — базовое имя и слоты.
+                                let (base, slots) = crate::engine::store::parse_slot_key(&name_edit);
+                                s.panel.price_name.text = base;
+                                s.panel.price_slots = slots;
                                 s.panel.price_value.text = hud::money(price_edit);
                                 s.panel.price_form_open = true;
                                 s.panel.status = format!("редактирование: {name_edit}");
@@ -3242,6 +3396,213 @@ fn settings_save_values(p: &PanelState) -> Value {
     })
 }
 
+/// Карточка «Профили серверов» в «Настройках → Основные».
+fn profiles_card(s: &State) -> El {
+    let p = &s.panel;
+    let active = if p.profiles_active_name.is_empty() {
+        "—".to_string()
+    } else {
+        p.profiles_active_name.clone()
+    };
+    settings_card(
+        "card-profiles",
+        "ПРОФИЛИ СЕРВЕРОВ",
+        vec![
+            text(format!("Активный профиль: {active}"))
+                .font(BODY)
+                .color(TEXT)
+                .key("profiles-active-name"),
+            text("У каждого сервера свои цены, синонимы, неизвестные, сессии и аналитика. Новый профиль получает копию цен и синонимов базового профиля.")
+                .font(SECTION)
+                .color(DIM),
+            row().gap(8.0).child(
+                btn("profiles-open", "Управление профилями", GOLD)
+                    .help("Открыть меню профилей: переключение, создание, переименование, удаление")
+                    .on_press(|s: &mut State| {
+                        s.panel.profiles_open = true;
+                        s.panel.profile_rename = None;
+                        s.panel.profile_new_name.text.clear();
+                        request(s, "get_profiles", None);
+                    }),
+            ),
+        ],
+    )
+}
+
+/// Отдельная менюшка «Профили серверов» (модальное окно в настройках).
+fn profiles_modal(s: &State) -> El {
+    let p = &s.panel;
+    let mut list = col()
+        .key("profiles-list")
+        .w_full()
+        .gap(4.0)
+        .max_h(260.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    if p.profiles.is_empty() {
+        list.push_child(empty_state("Профили не загружены"));
+    }
+    for pr in &p.profiles {
+        let id = pr.id.clone();
+        let name = pr.name.clone();
+        let id_switch = pr.id.clone();
+        let id_rename = pr.id.clone();
+        let name_rename = pr.name.clone();
+        let id_del = pr.id.clone();
+        let name_del = pr.name.clone();
+        let mut row_el = row()
+            .key(format!("profile-row-{}", pr.id))
+            .w_full()
+            .gap(8.0)
+            .padding(8.0)
+            .items_center()
+            .radius(8.0)
+            .fill(CARD)
+            .child(
+                text(pr.name.clone())
+                    .font(BODY)
+                    .color(if pr.active { GOLD } else { TEXT })
+                    .grow(1.0)
+                    .truncate()
+                    .help(pr.name.clone()),
+            );
+        if pr.active {
+            row_el = row_el.child(text("активный").font(SECTION).color(OK).key(format!("profile-active-{}", pr.id)));
+        }
+        if pr.base {
+            row_el = row_el.child(text("базовый").font(SECTION).color(DIM).key(format!("profile-base-{}", pr.id)));
+        }
+        let renaming = p
+            .profile_rename
+            .as_ref()
+            .map(|(rid, _)| rid == &pr.id)
+            .unwrap_or(false);
+        if renaming {
+            let edit = &p.profile_rename.as_ref().unwrap().1;
+            row_el = row_el
+                .child(
+                    field(&format!("profile-rename-input-{}", pr.id), edit, 220.0)
+                        .on_edit(|s: &mut State| &mut s.panel.profile_rename.as_mut().unwrap().1),
+                )
+                .child(
+                    btn(&format!("profile-rename-save-{}", pr.id), "Сохранить", OK)
+                        .help("Сохранить новое имя профиля")
+                        .on_press(move |s: &mut State| {
+                            let name = s
+                                .panel
+                                .profile_rename
+                                .as_ref()
+                                .map(|(_, e)| e.text.trim().to_string())
+                                .unwrap_or_default();
+                            request(s, "rename_profile", Some(json!({ "id": id_rename.clone(), "name": name })));
+                        }),
+                )
+                .child(
+                    btn(&format!("profile-rename-cancel-{}", pr.id), "Отмена", DIM).on_press(|s: &mut State| {
+                        s.panel.profile_rename = None;
+                    }),
+                );
+        } else {
+            if !pr.active {
+                row_el = row_el.child(
+                    btn(&format!("profile-switch-{}", pr.id), "Переключить", GOLD)
+                        .help("Сделать профиль активным: текущая сессия сохранится под старым, начнётся новая")
+                        .on_press(move |s: &mut State| {
+                            request(s, "switch_profile", Some(json!({ "id": id_switch.clone() })));
+                        }),
+                );
+            }
+            row_el = row_el.child(
+                btn(&format!("profile-rename-{}", pr.id), "Переименовать", DIM)
+                    .help("Изменить имя профиля")
+                    .on_press(move |s: &mut State| {
+                        let mut edit = TextEdit::default();
+                        edit.text = name_rename.clone();
+                        s.panel.profile_rename = Some((id_rename.clone(), edit));
+                    }),
+            );
+            if !pr.base && !pr.active {
+                row_el = row_el.child(
+                    btn(&format!("profile-delete-{}", pr.id), "Удалить", DANGER)
+                        .help("Удалить профиль вместе с его ценами, синонимами и сессиями (с подтверждением)")
+                        .on_press(move |s: &mut State| {
+                            s.panel.profiles_open = false;
+                            s.panel.profile_rename = None;
+                            s.panel.confirm = Some(Confirm {
+                                question: format!(
+                                    "Удалить профиль «{name_del}»? Все его цены, синонимы и сессии будут удалены безвозвратно."
+                                ),
+                                action: ConfirmAction::DeleteProfile(id_del.clone(), name_del.clone()),
+                            });
+                        }),
+                );
+            }
+        }
+        list.push_child(row_el);
+    }
+    let mut card = col()
+        .key("profiles-card")
+        .w(660.0)
+        .max_h(540.0)
+        .gap(10.0)
+        .padding(14.0)
+        .radius(10.0)
+        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+        .border_gradient(
+            1.0,
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(text("ПРОФИЛИ СЕРВЕРОВ").font(BODY).color(TEXT))
+                .child(el().grow(1.0))
+                .child(
+                    btn("profiles-close", "×", DIM).on_press(|s: &mut State| {
+                        s.panel.profiles_open = false;
+                        s.panel.profile_rename = None;
+                    }),
+                ),
+        )
+        .child(
+            text("Цены, синонимы, неизвестные, сессии и аналитика у каждого профиля свои. При переключении текущая сессия сохраняется под старым профилем и начинается новая.")
+                .font(SECTION)
+                .color(DIM),
+        )
+        .child(list)
+        .child(
+            row()
+                .key("profile-create-row")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(field("profile-new-name", &p.profile_new_name, 320.0).on_edit(|s: &mut State| &mut s.panel.profile_new_name))
+                .child(
+                    btn("profile-create", "Создать профиль", OK)
+                        .help("Новый профиль получит копию цен и синонимов базового профиля")
+                        .on_press(|s: &mut State| {
+                            let name = s.panel.profile_new_name.text.trim().to_string();
+                            request(s, "create_profile", Some(json!({ "name": name })));
+                        }),
+                ),
+        );
+    if !p.error.is_empty() {
+        card = card.child(text(p.error.clone()).font(SECTION).color(DANGER).key("profiles-error"));
+    } else if !p.status.is_empty() {
+        card = card.child(text(p.status.clone()).font(SECTION).color(DIM).key("profiles-status"));
+    }
+    col()
+        .key("profiles-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+        .child(card)
+}
+
 fn settings_view(s: &State) -> El {
     let p = &s.panel;
     let mut tier_rows: Vec<El> = Vec::new();
@@ -3804,6 +4165,7 @@ fn settings_view(s: &State) -> El {
     );
     match p.settings_tab {
         SettingsTab::Basic => {
+            root.push_child(profiles_card(s));
             root.push_child(scale_card);
             root.push_child(theme_card);
             root.push_child(exp_card);
@@ -3964,6 +4326,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if p.session_view.is_some() {
         root.push_child(session_modal(s));
+    }
+    if p.profiles_open {
+        root.push_child(profiles_modal(s));
     }
     root
 }
@@ -5065,6 +5430,180 @@ mod tests {
         assert_eq!(hud::clamp_scale(0.5), 0.5);
         assert_eq!(hud::clamp_scale(1.8), 1.5);
         assert_eq!(hud::clamp_scale(0.1), 0.5);
+    }
+
+    #[test]
+    fn profiles_response_updates_list_and_switch_clears_stale_lists() {
+        let mut s = state();
+        s.panel.pending.push((1, "get_profiles".to_string()));
+        s.panel.apply_result(
+            1,
+            true,
+            &json!({
+                "active": "base",
+                "active_name": "Феникс",
+                "profiles": [
+                    {"id": "base", "name": "Феникс", "active": true, "base": true},
+                    {"id": "p1", "name": "Gelius", "active": false, "base": false}
+                ]
+            }),
+            "",
+        );
+        assert_eq!(s.panel.profiles.len(), 2);
+        assert_eq!(s.panel.profiles_active_name, "Феникс");
+        assert_eq!(s.panel.profiles_active, "base");
+        assert!(s.panel.profiles[0].active && s.panel.profiles[0].base);
+        assert!(!s.panel.profiles[1].active && !s.panel.profiles[1].base);
+
+        // Переключение: статус с автосохранением, старые списки очищены.
+        s.panel.price_rows = vec![("Морион".to_string(), 9900)];
+        s.panel.price_total = 1;
+        s.panel.session_rows = vec![SessionRow {
+            file: "session_old.json".to_string(),
+            date: "2026-12-27 10:00".to_string(),
+            total: 1,
+            gold: 0,
+            items_value: 1,
+            per_hour: 1,
+            seconds: 1,
+            location: "Пещеры".to_string(),
+        }];
+        s.panel.pending.push((2, "switch_profile".to_string()));
+        s.panel.apply_result(
+            2,
+            true,
+            &json!({
+                "active": "p1",
+                "active_name": "Gelius",
+                "switched": true,
+                "saved": true,
+                "name": "Gelius",
+                "profiles": [
+                    {"id": "base", "name": "Феникс", "active": false, "base": true},
+                    {"id": "p1", "name": "Gelius", "active": true, "base": false}
+                ]
+            }),
+            "",
+        );
+        assert_eq!(s.panel.profiles_active, "p1");
+        assert_eq!(s.panel.profiles_active_name, "Gelius");
+        assert!(s.panel.status.contains("Gelius") && s.panel.status.contains("сохранена"), "{}", s.panel.status);
+        assert!(s.panel.price_rows.is_empty());
+        assert_eq!(s.panel.price_total, 0);
+        assert!(s.panel.session_rows.is_empty());
+
+        // Создание: поле имени очищено, статус с числом скопированных цен.
+        s.panel.profile_new_name.text = "Lumia".to_string();
+        s.panel.pending.push((3, "create_profile".to_string()));
+        s.panel.apply_result(
+            3,
+            true,
+            &json!({
+                "id": "p2", "name": "Lumia", "copied_prices": 1957,
+                "active": "p1", "active_name": "Gelius",
+                "profiles": [
+                    {"id": "base", "name": "Феникс", "active": false, "base": true},
+                    {"id": "p1", "name": "Gelius", "active": true, "base": false},
+                    {"id": "p2", "name": "Lumia", "active": false, "base": false}
+                ]
+            }),
+            "",
+        );
+        assert!(s.panel.profile_new_name.text.is_empty());
+        assert!(s.panel.status.contains("Lumia") && s.panel.status.contains("1957"), "{}", s.panel.status);
+        assert_eq!(s.panel.profiles.len(), 3);
+
+        // Переименование: форма переименования закрывается.
+        s.panel.profile_rename = Some(("p2".to_string(), TextEdit::default()));
+        s.panel.pending.push((4, "rename_profile".to_string()));
+        s.panel.apply_result(
+            4,
+            true,
+            &json!({
+                "id": "p2", "name": "Lumia 2",
+                "active": "p1", "active_name": "Gelius",
+                "profiles": [
+                    {"id": "base", "name": "Феникс", "active": false, "base": true},
+                    {"id": "p1", "name": "Gelius", "active": true, "base": false},
+                    {"id": "p2", "name": "Lumia 2", "active": false, "base": false}
+                ]
+            }),
+            "",
+        );
+        assert!(s.panel.profile_rename.is_none());
+        assert_eq!(s.panel.status, "профиль переименован");
+        assert_eq!(s.panel.profiles[2].name, "Lumia 2");
+
+        // Удаление: меню профилей снова открыто с обновлённым списком.
+        s.panel.profiles_open = false;
+        s.panel.pending.push((5, "delete_profile".to_string()));
+        s.panel.apply_result(
+            5,
+            true,
+            &json!({
+                "deleted": "p2",
+                "active": "p1", "active_name": "Gelius",
+                "profiles": [
+                    {"id": "base", "name": "Феникс", "active": false, "base": true},
+                    {"id": "p1", "name": "Gelius", "active": true, "base": false}
+                ]
+            }),
+            "",
+        );
+        assert!(s.panel.profiles_open);
+        assert_eq!(s.panel.profiles.len(), 2);
+        assert_eq!(s.panel.status, "профиль удалён");
+
+        // Ошибка команды профиля — в error, статус не затирается.
+        s.panel.pending.push((6, "create_profile".to_string()));
+        s.panel.apply_result(6, false, &json!(null), "профиль с именем «Gelius» уже есть");
+        assert_eq!(s.panel.error, "create_profile: профиль с именем «Gelius» уже есть");
+        assert!(s.panel.status.is_empty());
+
+        assert_eq!(
+            confirm_action_request(&ConfirmAction::DeleteProfile("p1".into(), "Gelius".into())),
+            ("delete_profile", Some(json!({"id": "p1"})))
+        );
+    }
+
+    #[test]
+    fn slot_selectors_and_slotted_unknown_pick() {
+        let mut s = state();
+        set_price_slots(&mut s, 2);
+        assert_eq!(s.panel.price_slots, 2);
+        set_price_slots(&mut s, 9);
+        assert_eq!(s.panel.price_slots, 3, "слоты ограничены 0..3");
+        set_price_slots(&mut s, -1);
+        assert_eq!(s.panel.price_slots, 0);
+
+        // Неизвестный со слотами: цель — базовое имя, слоты предзаполнены.
+        pick_unknown(&mut s, "Видящий истину (2 слота)");
+        assert_eq!(s.panel.sel_unknown.as_deref(), Some("Видящий истину (2 слота)"));
+        assert_eq!(s.panel.unknown_target.text, "Видящий истину");
+        assert_eq!(s.panel.unknown_slots, 2);
+        // Обычный неизвестный — слоты 0.
+        s.panel.unknown_target.text.clear();
+        pick_unknown(&mut s, "Шкура");
+        assert_eq!(s.panel.unknown_slots, 0);
+        assert_eq!(s.panel.unknown_target.text, "Шкура");
+
+        // Вьюхи с профилями и слотами собираются без паники.
+        s.panel.section = Section::Settings;
+        s.panel.settings_tab = SettingsTab::Basic;
+        s.panel.profiles = vec![
+            ProfileRow { id: "base".into(), name: "Феникс".into(), active: true, base: true },
+            ProfileRow { id: "p1".into(), name: "Gelius".into(), active: false, base: false },
+        ];
+        s.panel.profiles_active_name = "Феникс".into();
+        let _ = settings_view(&s);
+        s.panel.profiles_open = true;
+        let _ = profiles_modal(&s);
+        s.panel.profiles_open = false;
+        s.panel.section = Section::Prices;
+        s.panel.price_form_open = true;
+        let _ = prices_view(&s);
+        s.panel.section = Section::Unknown;
+        let _ = unknown_view(&s);
     }
 }
 

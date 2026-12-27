@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 
 use super::alerts::{ANIMATIONS, NO_SOUND};
 use super::capture::{GameWindow, Region};
+use super::store::{parse_slot_key, slot_key, MAX_SLOTS};
 use super::Engine;
 
 #[derive(Debug, Clone)]
@@ -22,7 +23,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T, CommandError> {
     Err(CommandError(msg.into()))
 }
 
-pub const MUTATIONS: [&str; 12] = [
+pub const MUTATIONS: [&str; 16] = [
     "reset",
     "delete_session",
     "clear_history",
@@ -35,10 +36,28 @@ pub const MUTATIONS: [&str; 12] = [
     "bind_price",
     "remove_unknown",
     "clear_unknown",
+    "create_profile",
+    "rename_profile",
+    "delete_profile",
+    "switch_profile",
 ];
 
 pub fn is_mutation(name: &str) -> bool {
     MUTATIONS.contains(&name)
+}
+
+/// Необязательный параметр `slots` (0..3); по умолчанию 0 — без слотов.
+fn cmd_slots(data: &Value) -> Result<i64, CommandError> {
+    match data.get("slots") {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => {
+            let slots = cmd_as_int(Some(v), "slots")?;
+            if !(0..=MAX_SLOTS).contains(&slots) {
+                return err(format!("slots: ожидается число от 0 до {}", MAX_SLOTS));
+            }
+            Ok(slots)
+        }
+    }
 }
 
 /// Python `int(value)` с отказом для bool и ошибкой «{field}: нужно целое число».
@@ -437,6 +456,11 @@ impl Engine {
             }
             "check_regions" => self.cmd_check_regions(),
             "preview_sound" => self.cmd_preview_sound(data),
+            "get_profiles" => Ok(self.profiles_json()),
+            "create_profile" => self.cmd_create_profile(data),
+            "rename_profile" => self.cmd_rename_profile(data),
+            "delete_profile" => self.cmd_delete_profile(data),
+            "switch_profile" => self.cmd_switch_profile(data),
             _ => err(format!("неизвестная команда: {}", name)),
         }
     }
@@ -522,7 +546,12 @@ impl Engine {
         let name = cmd_as_text(data.get("name"), "name")?;
         let limit_val = data.get("limit").cloned().unwrap_or(json!(5));
         let limit = cmd_as_int(Some(&limit_val), "limit")?.clamp(1, 10) as usize;
-        let items = self.book.suggest(&name, limit);
+        // Слоты: из параметра `slots` или из суффикса имени («Имя (2 слота)»).
+        let (base, name_slots) = parse_slot_key(&name);
+        let slots_param = cmd_slots(data)?;
+        let slots = if slots_param > 0 { slots_param } else { name_slots };
+        // Подсказки — базовые имена; цена — цена слота или fallback на цену без слотов.
+        let items = self.book.suggest_slots(&base, slots, limit);
         let arr: Vec<Value> = items.iter().map(|(name, price)| json!([name, price])).collect();
         Ok(json!({"items": arr}))
     }
@@ -534,19 +563,37 @@ impl Engine {
         if price < 0 {
             return err("price: цена не может быть отрицательной");
         }
-        let m = self.book.add(&name, price);
+        let (base, name_slots) = parse_slot_key(&name);
+        let slots_param = cmd_slots(data)?;
+        let slots = if slots_param > 0 { slots_param } else { name_slots };
+        let display = slot_key(&base, slots);
+        let m = self.book.add(&display, price);
         self.stats.reprice(&mut self.book);
-        Ok(json!({"name": m.canonical, "price": m.price}))
+        // Ответ без слотов — прежний формат (parity с Python-эталоном);
+        // "slots" добавляется только для слотовых цен.
+        let mut out = json!({"name": m.canonical, "price": m.price});
+        let out_slots = parse_slot_key(&m.canonical).1;
+        if out_slots > 0 {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("slots".to_string(), json!(out_slots));
+            }
+        }
+        Ok(out)
     }
 
     fn cmd_delete_price(&mut self, data: &Value) -> Result<Value, CommandError> {
         let _ = data_obj(data)?;
         let name = cmd_as_text(data.get("name"), "name")?;
-        if !self.book.delete(&name) {
-            return err(format!("«{}» нет в базе цен", name));
+        // Имя может быть с суффиксом слотов («Имя (2 слота)»).
+        let (base, name_slots) = parse_slot_key(&name);
+        let slots_param = cmd_slots(data)?;
+        let slots = if slots_param > 0 { slots_param } else { name_slots };
+        let display = slot_key(&base, slots);
+        if !self.book.delete(&display) {
+            return err(format!("«{}» нет в базе цен", display));
         }
         self.stats.reprice(&mut self.book);
-        Ok(json!({"deleted": name}))
+        Ok(json!({"deleted": display}))
     }
 
     fn cmd_get_aliases(&self) -> Value {
@@ -566,14 +613,23 @@ impl Engine {
         let _ = data_obj(data)?;
         let raw = cmd_as_text(data.get("raw"), "raw")?;
         let target = cmd_as_text(data.get("target"), "target")?;
-        let price = self.book.price_of(&target).unwrap_or(0);
-        self.book.add_alias(&raw, &target);
+        // Слоты неизвестного («Имя (2 слота)») учитываются при выборе цены цели.
+        let (_, raw_slots) = parse_slot_key(&raw);
+        let (target_base, target_slots) = parse_slot_key(&target);
+        let slots = if raw_slots > 0 { raw_slots } else { target_slots };
+        let price = self
+            .book
+            .price_of(&slot_key(&target_base, slots))
+            .or_else(|| self.book.price_of(&target_base))
+            .unwrap_or(0);
+        self.book.add_alias(&raw, &target_base);
+        let display = slot_key(&target_base, slots);
         let qty = if price != 0 {
-            self.stats.bind_price(&raw, &target, price)
+            self.stats.bind_price(&raw, &display, price)
         } else {
             self.stats.remove_unknown(&raw)
         };
-        Ok(json!({"target": target, "price": price, "qty": qty}))
+        Ok(json!({"target": target_base, "price": price, "qty": qty}))
     }
 
     fn cmd_bind_price(&mut self, data: &Value) -> Result<Value, CommandError> {
@@ -584,8 +640,46 @@ impl Engine {
         if price <= 0 {
             return err("price: цена должна быть больше нуля");
         }
-        let qty = self.stats.bind_price(&raw, &canonical, price);
+        // Слоты: из параметра, из имени неизвестного или цели; неизвестный
+        // предмет со слотами («Имя (2 слота)») сохраняет свой вариант.
+        let (_, raw_slots) = parse_slot_key(&raw);
+        let (can_base, can_slots) = parse_slot_key(&canonical);
+        let slots_param = cmd_slots(data)?;
+        let slots = if slots_param > 0 {
+            slots_param
+        } else if raw_slots > 0 {
+            raw_slots
+        } else {
+            can_slots
+        };
+        let target = slot_key(&can_base, slots);
+        let qty = self.stats.bind_price(&raw, &target, price);
         Ok(json!({"qty": qty}))
+    }
+
+    fn cmd_create_profile(&mut self, data: &Value) -> Result<Value, CommandError> {
+        let _ = data_obj(data)?;
+        let name = cmd_as_text(data.get("name"), "name")?;
+        self.create_profile_cmd(&name).map_err(CommandError)
+    }
+
+    fn cmd_rename_profile(&mut self, data: &Value) -> Result<Value, CommandError> {
+        let _ = data_obj(data)?;
+        let id = cmd_as_text(data.get("id"), "id")?;
+        let name = cmd_as_text(data.get("name"), "name")?;
+        self.rename_profile_cmd(&id, &name).map_err(CommandError)
+    }
+
+    fn cmd_delete_profile(&mut self, data: &Value) -> Result<Value, CommandError> {
+        let _ = data_obj(data)?;
+        let id = cmd_as_text(data.get("id"), "id")?;
+        self.delete_profile_cmd(&id).map_err(CommandError)
+    }
+
+    fn cmd_switch_profile(&mut self, data: &Value) -> Result<Value, CommandError> {
+        let _ = data_obj(data)?;
+        let id = cmd_as_text(data.get("id"), "id")?;
+        self.switch_profile_cmd(&id).map_err(CommandError)
     }
 
     fn cmd_remove_unknown(&mut self, data: &Value) -> Result<Value, CommandError> {
@@ -2164,6 +2258,164 @@ mod tests {
             .router_apply("export_analytics", &json!({"table": "items", "format": "xml"}))
             .unwrap_err();
         assert!(e2.0.starts_with("format: ожидается"), "{e2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slot_price_commands_validate_and_resolve() {
+        let dir = temp_dir("slots_cmds");
+        let mut engine = engine_in(&dir);
+        // Обычная цена — прежний формат ответа (без "slots").
+        let res = engine.router_apply("set_price", &json!({"name": "Видящий истину", "price": 1000})).unwrap();
+        assert_eq!(res, json!({"name": "Видящий истину", "price": 1000}));
+        // Цена слота — отдельная строка «Имя (N слота)».
+        let res = engine
+            .router_apply("set_price", &json!({"name": "Видящий истину", "price": 2500, "slots": 2}))
+            .unwrap();
+        assert_eq!(res, json!({"name": "Видящий истину (2 слота)", "price": 2500, "slots": 2}));
+        assert!(engine.router_apply("set_price", &json!({"name": "X", "price": 1, "slots": 4})).is_err());
+        assert!(engine.router_apply("set_price", &json!({"name": "X", "price": 1, "slots": "abc"})).is_err());
+        let list = engine.router_apply("get_prices", &json!({"query": "видящий", "limit": 50})).unwrap();
+        assert_eq!(
+            list["items"],
+            json!([["Видящий истину (2 слота)", 2500], ["Видящий истину", 1000]])
+        );
+        // Слоты из суффикса имени.
+        let res = engine
+            .router_apply("set_price", &json!({"name": "Видящий истину (1 слот)", "price": 1500}))
+            .unwrap();
+        assert_eq!(res["name"], json!("Видящий истину (1 слот)"));
+        // Подсказки: базовое имя, цена слота или fallback.
+        let s2 = engine.router_apply("get_price_suggestions", &json!({"name": "Видящий", "slots": 2})).unwrap();
+        assert_eq!(s2["items"], json!([["Видящий истину", 2500]]));
+        let s3 = engine.router_apply("get_price_suggestions", &json!({"name": "Видящий", "slots": 3})).unwrap();
+        assert_eq!(s3["items"], json!([["Видящий истину", 1000]]));
+        let s_suffix = engine
+            .router_apply("get_price_suggestions", &json!({"name": "Видящий истину (2 слота)"}))
+            .unwrap();
+        assert_eq!(s_suffix["items"], json!([["Видящий истину", 2500]]));
+        // Удаление слотового варианта не трогает цену без слотов.
+        let del = engine
+            .router_apply("delete_price", &json!({"name": "Видящий истину (2 слота)"}))
+            .unwrap();
+        assert_eq!(del["deleted"], json!("Видящий истину (2 слота)"));
+        assert_eq!(engine.book.price_of("Видящий истину (2 слота)"), Some(1000));
+        assert!(engine.router_apply("delete_price", &json!({"name": "Видящий истину (2 слота)"})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_price_command_keeps_slots_of_unknown() {
+        let dir = temp_dir("bind_slots");
+        let mut engine = engine_in(&dir);
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Новый клинок (2 слота)".into(),
+            raw_name: "Новый клинок".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "10:00:00".into(),
+            location: "Пещеры".into(),
+            ratio: 0.0,
+        }));
+        let res = engine
+            .router_apply(
+                "bind_price",
+                &json!({"raw": "Новый клинок (2 слота)", "canonical": "Новый клинок", "price": 5000}),
+            )
+            .unwrap();
+        assert_eq!(res["qty"], json!(1));
+        let snap = engine.stats.snapshot();
+        assert_eq!(snap.items.get("Новый клинок (2 слота)"), Some(&1));
+        assert!(snap.unknown.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_create_copy_switch_autosave_rename_delete() {
+        let dir = temp_dir("profiles_e2e");
+        std::fs::write(dir.join("prices.json"), json!({"Морион": 9900, "Клык орка": 50}).to_string()).unwrap();
+        let mut engine = engine_in(&dir);
+        assert_eq!(
+            engine.router_apply("get_profiles", &json!({})).unwrap()["active_name"],
+            json!("Феникс")
+        );
+        // Сессия в базовом профиле.
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Морион".into(),
+            raw_name: "Морион".into(),
+            quantity: 2,
+            unit_price: Some(9900),
+            total: 19800,
+            time: "10:00:00".into(),
+            location: "Пещеры".into(),
+            ratio: 1.0,
+        }));
+        // Новый профиль: цены/синонимы копируются из базового, активный не меняется.
+        let created = engine.router_apply("create_profile", &json!({"name": "Gelius"})).unwrap();
+        let gel_id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["copied_prices"], json!(2));
+        assert_eq!(engine.book.price_of("Морион"), Some(9900));
+        assert_eq!(engine.profiles.active, "base");
+        assert!(engine.router_apply("create_profile", &json!({"name": "gelius"})).is_err());
+        // Переключение: автосохранение под базовым, новая сессия под Gelius.
+        let sw = engine.router_apply("switch_profile", &json!({"id": gel_id})).unwrap();
+        assert_eq!(sw["switched"], json!(true));
+        assert_eq!(sw["saved"], json!(true));
+        assert_eq!(engine.profiles.active, gel_id);
+        assert_eq!(engine.stats.snapshot().total, 0);
+        {
+            let base_db = crate::engine::store::Database::open(&dir.join("loottrack.db")).unwrap();
+            let hist = base_db.history(10);
+            assert_eq!(hist.len(), 1);
+            let payload = base_db.load_session(hist[0]["file"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["profile"], json!("Феникс"));
+            assert_eq!(payload["profile_id"], json!("base"));
+        }
+        // Цена в Gelius не влияет на базовый профиль.
+        engine.router_apply("set_price", &json!({"name": "Морион", "price": 12000})).unwrap();
+        assert_eq!(engine.book.price_of("Морион"), Some(12000));
+        // Сессия Gelius с дропом → переключение обратно сохраняет её под Gelius.
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Морион".into(),
+            raw_name: "Морион".into(),
+            quantity: 1,
+            unit_price: Some(12000),
+            total: 12000,
+            time: "11:00:00".into(),
+            location: "Пещеры".into(),
+            ratio: 1.0,
+        }));
+        let sw = engine.router_apply("switch_profile", &json!({"id": "base"})).unwrap();
+        assert_eq!(sw["saved"], json!(true));
+        assert_eq!(engine.book.price_of("Морион"), Some(9900));
+        {
+            let base_db = crate::engine::store::Database::open(&dir.join("loottrack.db")).unwrap();
+            assert_eq!(base_db.history(10).len(), 1, "в базовом профиле только его сессия");
+            let gel_db = crate::engine::store::Database::open(&engine.profiles.db_path(&gel_id)).unwrap();
+            let hist = gel_db.history(10);
+            assert_eq!(hist.len(), 1);
+            let payload = gel_db.load_session(hist[0]["file"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["profile"], json!("Gelius"));
+        }
+        // Переименование базового профиля.
+        let rn = engine.router_apply("rename_profile", &json!({"id": "base", "name": "Феникс 2"})).unwrap();
+        assert_eq!(rn["active_name"], json!("Феникс 2"));
+        // Удаление: базовый и активный нельзя; неактивный — можно, папка удаляется.
+        assert!(engine.router_apply("delete_profile", &json!({"id": "base"})).is_err());
+        engine.router_apply("switch_profile", &json!({"id": gel_id})).unwrap();
+        assert!(engine.router_apply("delete_profile", &json!({"id": gel_id})).is_err());
+        engine.router_apply("switch_profile", &json!({"id": "base"})).unwrap();
+        let del = engine.router_apply("delete_profile", &json!({"id": gel_id})).unwrap();
+        assert_eq!(del["deleted"], json!(gel_id));
+        let names: Vec<String> = del["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, vec!["Феникс 2"]);
+        assert!(!dir.join("profiles").join(&gel_id).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

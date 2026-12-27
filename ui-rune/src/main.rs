@@ -1651,6 +1651,52 @@ fn settings_advanced_scene(s: &mut State) {
     s.panel.cfg_fx_intensity.text = "100".to_string();
 }
 
+/// Сцена «Профили серверов»: настройки с открытым меню профилей.
+fn profiles_scene(s: &mut State) {
+    settings_scene(s);
+    s.panel.profiles = vec![
+        panel::ProfileRow { id: "base".to_string(), name: "Феникс".to_string(), active: true, base: true },
+        panel::ProfileRow { id: "p20261227_230000".to_string(), name: "Gelius".to_string(), active: false, base: false },
+        panel::ProfileRow { id: "p20261227_231500".to_string(), name: "Lumia".to_string(), active: false, base: false },
+    ];
+    s.panel.profiles_active = "base".to_string();
+    s.panel.profiles_active_name = "Феникс".to_string();
+    s.panel.profiles_open = true;
+}
+
+/// Сцена «Цены»: слотовые варианты и выбор слотов в форме.
+fn prices_slots_scene(s: &mut State) {
+    prices_scene(s);
+    s.panel.price_rows.insert(0, ("Видящий истину (3 слота)".to_string(), 6_500));
+    s.panel.price_rows.insert(1, ("Видящий истину (2 слота)".to_string(), 4_200));
+    s.panel.price_rows.insert(2, ("Видящий истину".to_string(), 1_000));
+    s.panel.price_total = 1_840;
+    s.panel.price_shown = 9;
+    s.panel.price_form_open = true;
+    s.panel.price_name.text = "Видящий истину".to_string();
+    s.panel.price_value.text = "4 200".to_string();
+    s.panel.price_slots = 2;
+}
+
+/// Сцена «Неизвестные»: слотовый неизвестный и ручной выбор слотов.
+fn unknown_slots_scene(s: &mut State) {
+    unknown_scene(s);
+    s.panel.unknown_history.insert(
+        0,
+        panel::UnknownHistoryRow {
+            name: "Новый клинок (2 слота)".to_string(),
+            qty: 1,
+            last_date: "2026-12-27 22:40".to_string(),
+            sessions: 1,
+        },
+    );
+    s.panel.sel_unknown = Some("Видящий истину (2 слота)".to_string());
+    s.panel.unknown_target.text = "Видящий истину".to_string();
+    s.panel.unknown_slots = 2;
+    s.panel.unknown_price.text = "4 200".to_string();
+    s.panel.unknown_suggestions = vec![("Видящий истину".to_string(), 4_200)];
+}
+
 fn reset_scene(s: &mut State) {
     demo(s);
     s.confirm_reset = true;
@@ -1685,6 +1731,9 @@ fn spec(size: (f32, f32)) -> AppSpec<State> {
             ("fx", fx_scene),
             ("settings", settings_scene),
             ("settings-advanced", settings_advanced_scene),
+            ("profiles", profiles_scene),
+            ("prices-slots", prices_slots_scene),
+            ("unknown-slots", unknown_slots_scene),
         ],
         ..AppSpec::new("LootTrack", size, State::default, view)
     }
@@ -2667,8 +2716,29 @@ mod tests {
         assert_eq!(s.panel.settings_tab, panel::SettingsTab::Advanced);
         assert_eq!(s.panel.cfg_volume.text, "80");
         assert_eq!(s.panel.cfg_fx_threshold.text, "5000");
+        // Сцены профилей и слотов.
+        profiles_scene(&mut s);
+        assert!(s.panel.profiles_open);
+        assert_eq!(s.panel.profiles.len(), 3);
+        assert_eq!(s.panel.profiles_active_name, "Феникс");
+        assert_eq!(s.panel.profiles[1].name, "Gelius");
+        prices_slots_scene(&mut s);
+        assert_eq!(s.panel.section, panel::Section::Prices);
+        assert_eq!(s.panel.price_slots, 2);
+        assert!(s.panel.price_rows.iter().any(|(n, p)| n == "Видящий истину (2 слота)" && *p == 4_200));
+        unknown_slots_scene(&mut s);
+        assert_eq!(s.panel.section, panel::Section::Unknown);
+        assert_eq!(s.panel.unknown_slots, 2);
+        assert_eq!(s.panel.unknown_target.text, "Видящий истину");
         let scenes = spec((panel::WIDTH, panel::HEIGHT)).scenes;
-        for name in ["settings", "settings-advanced", "analytics-location-picker"] {
+        for name in [
+            "settings",
+            "settings-advanced",
+            "analytics-location-picker",
+            "profiles",
+            "prices-slots",
+            "unknown-slots",
+        ] {
             assert!(scenes.iter().any(|(scene, _)| *scene == name), "нет сцены {name}");
         }
     }

@@ -21,6 +21,9 @@ pub struct SessionStore {
     pub dir: PathBuf,
     current_file: String,
     history: Vec<Value>,
+    /// Профиль сервера, к которому относится сессия (метка `profile` в payload).
+    profile_id: String,
+    profile_name: String,
 }
 
 impl SessionStore {
@@ -36,7 +39,29 @@ impl SessionStore {
                 .unwrap_or_default()
         };
         super::log_info("data.sessions", &format!("Файл сессии: {}", current));
-        Self { db, dir, current_file: current, history }
+        Self {
+            db,
+            dir,
+            current_file: current,
+            history,
+            profile_id: String::new(),
+            profile_name: String::new(),
+        }
+    }
+
+    /// Задаёт профиль, которым помечаются сохраняемые сессии.
+    pub fn set_profile(&mut self, id: &str, name: &str) {
+        self.profile_id = id.to_string();
+        self.profile_name = name.to_string();
+    }
+
+    fn stamp_profile(&self, obj: &mut serde_json::Map<String, Value>) {
+        if !self.profile_name.is_empty() {
+            obj.insert("profile".to_string(), json!(self.profile_name));
+        }
+        if !self.profile_id.is_empty() {
+            obj.insert("profile_id".to_string(), json!(self.profile_id));
+        }
     }
 
     fn make_file_in(dir: &Path, exclude: Option<&str>) -> String {
@@ -74,6 +99,7 @@ impl SessionStore {
             events = events[events.len() - MAX_EVENT_LOG..].to_vec();
         }
         obj.insert("event_log".to_string(), Value::Array(events));
+        self.stamp_profile(obj);
         Ok(payload)
     }
 
@@ -84,6 +110,7 @@ impl SessionStore {
         let obj = payload.as_object_mut().ok_or_else(|| "snapshot не объект".to_string())?;
         obj.insert("saved_at".to_string(), json!(now_iso_seconds()));
         obj.insert("event_log".to_string(), Value::Array(event_log.to_vec()));
+        self.stamp_profile(obj);
         Ok(payload)
     }
 

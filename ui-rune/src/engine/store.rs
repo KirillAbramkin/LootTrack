@@ -618,21 +618,63 @@ pub fn as_int(v: Option<&Value>) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// Слотовые предметы: отображаемые имена и ключи цен
+// ---------------------------------------------------------------------------
+
+/// Максимальное число слотов (оружие 0–3; экипировка 0–1).
+pub const MAX_SLOTS: i64 = 3;
+
+/// Склонение «слот»: 1 слот, 2 слота, 3 слота.
+pub fn slot_word(slots: i64) -> &'static str {
+    if slots == 1 {
+        "слот"
+    } else {
+        "слота"
+    }
+}
+
+/// Отображаемое имя предмета с учётом слотов: `base` при 0, иначе
+/// `base (N слот/слота)`. Слотовые варианты — отдельные предметы.
+pub fn slot_key(base: &str, slots: i64) -> String {
+    let slots = slots.clamp(0, MAX_SLOTS);
+    if slots <= 0 {
+        base.to_string()
+    } else {
+        format!("{} ({} {})", base, slots, slot_word(slots))
+    }
+}
+
+/// Разбирает отображаемое имя на `(базовое имя, слоты)`; без суффикса — `(имя, 0)`.
+pub fn parse_slot_key(name: &str) -> (String, i64) {
+    let trimmed = name.trim();
+    for slots in 1..=MAX_SLOTS {
+        let suffix = format!(" ({} {})", slots, slot_word(slots));
+        if let Some(base) = trimmed.strip_suffix(&suffix) {
+            return (base.trim_end().to_string(), slots);
+        }
+    }
+    (trimmed.to_string(), 0)
+}
+
+// ---------------------------------------------------------------------------
 // SQLite (data/db.py)
 // ---------------------------------------------------------------------------
 
-/// Версия схемы SQLite (v2 — нормализованные факты сессий).
-pub const SCHEMA_VERSION: &str = "2";
+/// Версия схемы SQLite (v2 — нормализованные факты сессий; v3 — цены со слотами).
+pub const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION_V2: &str = "2";
 const SCHEMA_VERSION_V1: &str = "1";
 const MAX_EVENT_LOG: usize = 800;
 const LOCATION_SEP: char = '\u{1f}';
 
-/// Схема v2. `IF NOT EXISTS` позволяет применять её к свежей БД и к уже
-/// мигрированной; v1 → v2 мигрирует `Database::open` с бэкапом.
+/// Схема v3. `IF NOT EXISTS` позволяет применять её к свежей БД и к уже
+/// мигрированной; v1 → v2 → v3 мигрирует `Database::open` с бэкапами.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS prices (
-    name TEXT PRIMARY KEY,
-    price INTEGER NOT NULL
+    name TEXT NOT NULL,
+    slots INTEGER NOT NULL DEFAULT 0,
+    price INTEGER NOT NULL,
+    PRIMARY KEY (name, slots)
 );
 CREATE TABLE IF NOT EXISTS aliases (
     raw TEXT PRIMARY KEY,
@@ -1240,6 +1282,27 @@ const V2_REQUIRED: [(&str, &[&str]); 8] = [
     ("meta", &["key", "value"]),
 ];
 
+const V3_REQUIRED: [(&str, &[&str]); 8] = [
+    ("prices", &["name", "slots", "price"]),
+    ("aliases", &["raw", "target"]),
+    (
+        "sessions",
+        &[
+            "id", "file", "date", "duration", "gold", "items_value", "total", "per_hour",
+            "items_count", "unknown_items", "location", "saved_at", "payload", "exp",
+            "exp_per_hour", "kills_total", "unknown_count",
+        ],
+    ),
+    ("session_items", &["id", "session_id", "name", "qty", "price", "value", "location", "time"]),
+    ("session_unknowns", &["id", "session_id", "name", "qty", "location"]),
+    ("session_kills", &["id", "session_id", "monster", "qty", "location"]),
+    (
+        "session_locations",
+        &["session_id", "location", "seconds", "gold", "items_value", "total", "exp", "kills_total"],
+    ),
+    ("meta", &["key", "value"]),
+];
+
 fn existing_tables(conn: &Connection) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")
@@ -1293,6 +1356,10 @@ fn validate_v1_schema(conn: &Connection, tables: &[String]) -> Result<(), String
 
 fn validate_v2_schema(conn: &Connection, tables: &[String]) -> Result<(), String> {
     validate_schema(conn, tables, &V2_REQUIRED, "v2")
+}
+
+fn validate_v3_schema(conn: &Connection, tables: &[String]) -> Result<(), String> {
+    validate_schema(conn, tables, &V3_REQUIRED, "v3")
 }
 
 fn payload_kills_total(payload: &Value) -> i64 {
@@ -1351,17 +1418,17 @@ fn hydrate_payload(mut payload: Value, entry: &Value) -> Value {
     payload
 }
 
-fn backup_db_file(conn: &Connection, path: &Path) -> Result<PathBuf, String> {
+fn backup_db_file(conn: &Connection, path: &Path, tag: &str) -> Result<PathBuf, String> {
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let base_name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "loottrack.db".to_string());
     let parent = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    let mut backup = parent.join(format!("{}.v1-backup-{}.bak", base_name, stamp));
+    let mut backup = parent.join(format!("{}.{}-backup-{}.bak", base_name, tag, stamp));
     let mut index = 1;
     while backup.exists() {
-        backup = parent.join(format!("{}.v1-backup-{}_{}.bak", base_name, stamp, index));
+        backup = parent.join(format!("{}.{}-backup-{}_{}.bak", base_name, tag, stamp, index));
         index += 1;
     }
     let backup_str = backup.to_string_lossy().to_string();
@@ -1528,6 +1595,41 @@ fn migrate_v1_to_v2(conn: &mut Connection, backup: &Path) -> Result<(), String> 
     tx.commit().map_err(|e| e.to_string())
 }
 
+/// v2 → v3: цены со слотами `(name, slots, price)`, PK `(name, slots)`.
+/// Существующие цены получают `slots = 0`; сессии и факты не меняются.
+fn migrate_v2_to_v3(conn: &mut Connection, backup: &Path) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute_batch(
+        "CREATE TABLE prices_v3 ( \
+             name TEXT NOT NULL, \
+             slots INTEGER NOT NULL DEFAULT 0, \
+             price INTEGER NOT NULL, \
+             PRIMARY KEY (name, slots) \
+         ); \
+         INSERT INTO prices_v3(name, slots, price) SELECT name, 0, price FROM prices; \
+         DROP TABLE prices; \
+         ALTER TABLE prices_v3 RENAME TO prices;",
+    )
+    .map_err(|e| format!("миграция v2→v3: {}", e))?;
+    let backup_name = backup
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('schema_version', '3') \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('v2_backup', ?1) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![backup_name],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 pub struct Database {
     pub path: PathBuf,
     conn: Connection,
@@ -1544,6 +1646,7 @@ impl Database {
         // несовместимая БД → ошибка, файл не трогаем.
         let tables = existing_tables(&conn)?;
         let mut need_v1_migration = false;
+        let mut need_v2_migration = false;
         if !tables.is_empty() {
             let has_meta = tables.iter().any(|t| t == "meta");
             if !has_meta {
@@ -1554,7 +1657,11 @@ impl Database {
                 .optional()
                 .map_err(|e| e.to_string())?;
             match version.as_deref() {
-                Some(v) if v == SCHEMA_VERSION => validate_v2_schema(&conn, &tables)?,
+                Some(v) if v == SCHEMA_VERSION => validate_v3_schema(&conn, &tables)?,
+                Some(SCHEMA_VERSION_V2) => {
+                    validate_v2_schema(&conn, &tables)?;
+                    need_v2_migration = true;
+                }
                 Some(SCHEMA_VERSION_V1) | None => {
                     validate_v1_schema(&conn, &tables)?;
                     need_v1_migration = true;
@@ -1568,11 +1675,20 @@ impl Database {
             }
         }
         if need_v1_migration {
-            let backup = backup_db_file(&conn, path)?;
+            let backup = backup_db_file(&conn, path, "v1")?;
             migrate_v1_to_v2(&mut conn, &backup)?;
             super::log_info(
                 "data.db",
                 &format!("Миграция БД v1 → v2 выполнена; бэкап: {}", backup.display()),
+            );
+            need_v2_migration = true;
+        }
+        if need_v2_migration {
+            let backup = backup_db_file(&conn, path, "v2")?;
+            migrate_v2_to_v3(&mut conn, &backup)?;
+            super::log_info(
+                "data.db",
+                &format!("Миграция БД v2 → v3 (цены со слотами) выполнена; бэкап: {}", backup.display()),
             );
         }
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
@@ -1684,40 +1800,92 @@ impl Database {
 
     pub fn load_prices(&self) -> Vec<(String, i64)> {
         let mut out = Vec::new();
-        if let Ok(mut stmt) = self.conn.prepare("SELECT name, price FROM prices") {
-            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
-                for row in rows.flatten() {
-                    out.push(row);
+        if let Ok(mut stmt) = self.conn.prepare("SELECT name, slots, price FROM prices") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+            }) {
+                for (name, slots, price) in rows.flatten() {
+                    out.push((slot_key(&name, slots), price));
                 }
             }
         }
         out
     }
 
+    /// Полный список цен (отображаемые имена, в т.ч. с суффиксом слотов).
     pub fn replace_prices(&mut self, prices: &[(String, i64)]) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM prices", [])?;
         {
-            let mut stmt = tx.prepare("INSERT INTO prices(name, price) VALUES(?1, ?2)")?;
+            let mut stmt = tx.prepare("INSERT INTO prices(name, slots, price) VALUES(?1, ?2, ?3)")?;
             for (name, price) in prices {
-                stmt.execute(params![name, price])?;
+                let (base, slots) = parse_slot_key(name);
+                stmt.execute(params![base, slots.clamp(0, 3), price])?;
             }
         }
         tx.commit()
     }
 
+    /// Сохраняет цену по отображаемому имени (`Имя` или `Имя (2 слота)`).
     pub fn set_price(&mut self, name: &str, price: i64) -> rusqlite::Result<()> {
+        let (base, slots) = parse_slot_key(name);
         self.conn.execute(
-            "INSERT INTO prices(name, price) VALUES(?1, ?2) \
-             ON CONFLICT(name) DO UPDATE SET price = excluded.price",
-            params![name, price],
+            "INSERT INTO prices(name, slots, price) VALUES(?1, ?2, ?3) \
+             ON CONFLICT(name, slots) DO UPDATE SET price = excluded.price",
+            params![base, slots.clamp(0, 3), price],
         )?;
         Ok(())
     }
 
     pub fn delete_price(&mut self, name: &str) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM prices WHERE name = ?1", params![name])?;
+        let (base, slots) = parse_slot_key(name);
+        self.conn.execute(
+            "DELETE FROM prices WHERE name = ?1 AND slots = ?2",
+            params![base, slots.clamp(0, 3)],
+        )?;
         Ok(())
+    }
+
+    /// Копирует цены и синонимы из другой БД (базового профиля) в текущую.
+    /// Используется при создании нового профиля сервера. Возвращает
+    /// (цен, синонимов). Если исходной БД нет — (0, 0).
+    pub fn copy_prices_aliases_from(&mut self, src_db: &Path) -> Result<(usize, usize), String> {
+        if !src_db.is_file() {
+            return Ok((0, 0));
+        }
+        let src = src_db.to_string_lossy().to_string();
+        self.conn
+            .execute("ATTACH DATABASE ?1 AS prof_src", params![src])
+            .map_err(|e| format!("не удалось открыть базу базового профиля: {}", e))?;
+        let result = (|| -> Result<(usize, usize), String> {
+            let cols: Vec<String> = {
+                let mut stmt = self
+                    .conn
+                    .prepare("PRAGMA prof_src.table_info(prices)")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?;
+                rows.flatten().collect()
+            };
+            let has_slots = cols.iter().any(|c| c == "slots");
+            let prices_sql = if has_slots {
+                "INSERT OR REPLACE INTO main.prices(name, slots, price) \
+                 SELECT name, COALESCE(slots, 0), price FROM prof_src.prices"
+            } else {
+                "INSERT OR REPLACE INTO main.prices(name, slots, price) \
+                 SELECT name, 0, price FROM prof_src.prices"
+            };
+            let n_prices = self.conn.execute(prices_sql, []).map_err(|e| e.to_string())?;
+            let n_aliases = self
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO main.aliases(raw, target) SELECT raw, target FROM prof_src.aliases",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+            Ok((n_prices, n_aliases))
+        })();
+        let _ = self.conn.execute("DETACH DATABASE prof_src", []);
+        result
     }
 
     pub fn load_aliases(&self) -> Vec<(String, String)> {
@@ -2262,8 +2430,11 @@ impl Database {
         }
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         for (name, price) in &prices {
-            tx.execute("INSERT OR REPLACE INTO prices(name, price) VALUES(?1, ?2)", params![name, price])
-                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT OR REPLACE INTO prices(name, slots, price) VALUES(?1, 0, ?2)",
+                params![name, price],
+            )
+            .map_err(|e| e.to_string())?;
         }
         for (raw, target) in &aliases {
             tx.execute("INSERT OR REPLACE INTO aliases(raw, target) VALUES(?1, ?2)", params![raw, target])
@@ -2845,12 +3016,13 @@ impl PriceBook {
         self.index.clear();
         self.norm_keys.clear();
         for name in &self.prices_order {
-            let key = normalize(name);
+            // Индекс — по базовым именам (без суффикса слотов): слотовые
+            // варианты «X (2 слота)» ищутся по базовому имени «X».
+            let base = parse_slot_key(name).0;
+            let key = normalize(&base);
             if !key.is_empty() && !self.index.contains_key(&key) {
-                let price = self.prices_map.get(name).copied().unwrap_or(0);
-                let _ = price;
-                self.index.insert(key.clone(), name.clone());
-                self.norm_keys.push((key.clone(), name.clone(), trigrams(&key)));
+                self.index.insert(key.clone(), base.clone());
+                self.norm_keys.push((key.clone(), base, trigrams(&key)));
             }
         }
         self.cache.clear();
@@ -2905,14 +3077,53 @@ impl PriceBook {
         Some(Match::new(canonical, Some(price), 1.0, "card"))
     }
 
+    /// Цена по имени: для отображаемого имени со слотами — цена этого варианта
+    /// или (если её нет) цена без слотов; для обычного имени — цена без слотов.
     pub fn price_of(&self, name: &str) -> Option<i64> {
-        if let Some(card) = self.card_price(name) {
+        let (base, slots) = parse_slot_key(name);
+        if slots > 0 {
+            if let Some(price) = self.prices_map.get(&slot_key(&base, slots)) {
+                return Some(*price);
+            }
+        } else if let Some(card) = self.card_price(&base) {
             return card.price;
         }
-        let canonical = self.index.get(&normalize(name))?;
-        self.prices_map.get(canonical).copied()
+        if let Some(canonical) = self.index.get(&normalize(&base)) {
+            if let Some(price) = self.prices_map.get(canonical) {
+                return Some(*price);
+            }
+        }
+        if slots > 0 || !base.eq(name.trim()) {
+            if let Some(card) = self.card_price(&base) {
+                return card.price;
+            }
+        }
+        None
     }
 
+    /// Цена для базового имени и числа слотов (цена слота или fallback на 0).
+    fn slot_price(&self, base: &str, slots: i64) -> Option<i64> {
+        if slots > 0 {
+            if let Some(price) = self.prices_map.get(&slot_key(base, slots)) {
+                return Some(*price);
+            }
+        }
+        self.prices_map.get(base).copied()
+    }
+
+    /// Применяет к найденному базовому совпадению число слотов: имя варианта —
+    /// `slot_key(base, slots)`, цена — цена слота или (fallback) цена без слотов.
+    fn apply_slots(&self, m: Match, slots: i64) -> Match {
+        if slots <= 0 {
+            return m;
+        }
+        let (base, _) = parse_slot_key(&m.canonical);
+        let display = slot_key(&base, slots);
+        let price = self.prices_map.get(&display).copied().or(m.price);
+        Match::new(display, price, m.ratio, &m.source)
+    }
+
+    /// Поиск по базовому имени (или карте); `resolve(raw)` = `resolve_slots(raw, 0)`.
     pub fn resolve(&mut self, raw_name: &str) -> Match {
         let key = normalize(raw_name);
         if key.is_empty() {
@@ -2922,8 +3133,14 @@ impl PriceBook {
             return card;
         }
         if let Some(alias) = self.aliases.get(&key) {
-            if let Some(price) = self.prices_map.get(alias) {
-                return Match::new(alias.clone(), Some(*price), 1.0, "alias");
+            let alias = alias.clone();
+            let price = self.prices_map.get(&alias).copied();
+            // Цена может быть только у слотового варианта — базовое совпадение
+            // всё равно возвращаем, чтобы `resolve_slots` нашёл цену слота.
+            let known = price.is_some()
+                || self.prices_map.keys().any(|k| parse_slot_key(k).0 == alias);
+            if known {
+                return Match::new(alias, price, 1.0, "alias");
             }
         }
         if let Some(canonical) = self.index.get(&key) {
@@ -2936,6 +3153,14 @@ impl PriceBook {
         let m = self.fuzzy(raw_name, &key);
         self.cache.insert(key, m.clone());
         m
+    }
+
+    /// Поиск с учётом слотов: слотовый вариант получает отдельное имя
+    /// `Имя (N слота)` и цену слота (или fallback — цену без слотов).
+    pub fn resolve_slots(&mut self, raw_name: &str, slots: i64) -> Match {
+        let slots = slots.clamp(0, MAX_SLOTS);
+        let m = self.resolve(raw_name);
+        self.apply_slots(m, slots)
     }
 
     fn fuzzy(&self, raw_name: &str, key: &str) -> Match {
@@ -3030,10 +3255,13 @@ impl PriceBook {
                 }
             }
         }
-        for (cand_key, name, _) in &self.norm_keys {
+        // Все варианты цен, включая слотовые «Имя (N слота)»; поиск идёт по
+        // нормализованному отображаемому имени (подстрока).
+        for name in &self.prices_order {
             if card_names.contains(name) {
                 continue;
             }
+            let cand_key = normalize(name);
             if key.is_empty() || cand_key.contains(&key) {
                 if let Some(price) = self.prices_map.get(name) {
                     items.push((name.clone(), *price));
@@ -3048,12 +3276,29 @@ impl PriceBook {
     /// Похожие предметы из базы цен для подсказок при привязке неизвестных.
     /// Вхождение подстроки (от 3 символов) приоритетнее, затем Левенштейн ≤ 3;
     /// сортировка: класс совпадения, расстояние, similarity↓, цена↓, имя↑.
+    /// `suggest` возвращает базовые имена с ценой без слотов.
     pub fn suggest(&self, query: &str, limit: usize) -> Vec<(String, i64)> {
+        self.suggest_slots(query, 0, limit)
+    }
+
+    /// Подсказки для слотового варианта: базовые имена, цена — цена слота или
+    /// (fallback) цена без слотов.
+    pub fn suggest_slots(&self, query: &str, slots: i64, limit: usize) -> Vec<(String, i64)> {
+        let slots = slots.clamp(0, MAX_SLOTS);
         let key = normalize(query);
         if key.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let mut candidates: Vec<(String, i64)> = self.prices();
+        // Кандидаты — базовые имена (по одному на предмет); цена с учётом слотов.
+        let mut candidates: Vec<(String, i64)> = Vec::new();
+        for name in &self.prices_order {
+            let base = parse_slot_key(name).0;
+            if base.is_empty() || candidates.iter().any(|(n, _)| n == &base) {
+                continue;
+            }
+            let price = self.slot_price(&base, slots).unwrap_or(0);
+            candidates.push((base, price));
+        }
         if let Some(cards) = &self.cards {
             for (name, _signs) in &cards.cards {
                 // Для карт — та же эффективная цена, что в resolve/search
@@ -3110,64 +3355,82 @@ impl PriceBook {
         scored.into_iter().take(limit).map(|s| (s.4, s.3)).collect()
     }
 
+    /// Добавляет или обновляет цену. `name` — базовое имя или отображаемое имя
+    /// со слотами (`Имя (2 слота)`); для слотового варианта хранится отдельная
+    /// цена `(имя, слоты)`.
     pub fn add(&mut self, name: &str, price: i64) -> Match {
         let name = name.trim();
-        let card = self.cards.as_ref().and_then(|c| c.lookup(name));
-        let canonical = match &card {
+        let (base_in, slots) = parse_slot_key(name);
+        let slots = slots.clamp(0, MAX_SLOTS);
+        let card = self.cards.as_ref().and_then(|c| c.lookup(&base_in));
+        let base = match &card {
             Some((canonical, _)) => canonical.clone(),
-            None => self.index.get(&normalize(name)).cloned().unwrap_or_else(|| name.to_string()),
+            None => self.index.get(&normalize(&base_in)).cloned().unwrap_or_else(|| base_in.clone()),
         };
-        if let Some((_, signs)) = &card {
-            if *signs <= 0 {
-                return Match::new(canonical, Some(0), 0.0, "card");
-            }
-            if price <= 0 {
-                if let Some(effective) = self.card_price(name) {
-                    return effective;
+        if slots == 0 {
+            if let Some((_, signs)) = &card {
+                if *signs <= 0 {
+                    return Match::new(base, Some(0), 0.0, "card");
                 }
-                return Match::new(canonical, Some(0), 0.0, "card");
+                if price <= 0 {
+                    if let Some(effective) = self.card_price(&base_in) {
+                        return effective;
+                    }
+                    return Match::new(base, Some(0), 0.0, "card");
+                }
             }
         }
-        if !self.prices_map.contains_key(&canonical) {
-            self.prices_order.push(canonical.clone());
+        let display = slot_key(&base, slots);
+        if !self.prices_map.contains_key(&display) {
+            self.prices_order.push(display.clone());
         }
-        self.prices_map.insert(canonical.clone(), price);
-        let norm = normalize(&canonical);
+        self.prices_map.insert(display.clone(), price);
+        let norm = normalize(&base);
         if !norm.is_empty() && !self.index.contains_key(&norm) {
-            self.index.insert(norm.clone(), canonical.clone());
-            self.norm_keys.push((norm.clone(), canonical.clone(), trigrams(&norm)));
+            self.index.insert(norm.clone(), base.clone());
+            self.norm_keys.push((norm.clone(), base.clone(), trigrams(&norm)));
         }
         self.cache.clear();
         self.save_prices();
-        if card.is_some() {
-            if let Some(effective) = self.card_price(name) {
+        if slots == 0 && card.is_some() {
+            if let Some(effective) = self.card_price(&base_in) {
                 return effective;
             }
         }
-        Match::new(canonical, Some(price), 1.0, "added")
+        Match::new(display, Some(price), 1.0, "added")
     }
 
+    /// Удаляет цену по отображаемому имени (`Имя` или `Имя (2 слота)`).
     pub fn delete(&mut self, name: &str) -> bool {
-        let card = self.cards.as_ref().and_then(|c| c.lookup(name));
-        let canonical = match &card {
+        let (base_in, slots) = parse_slot_key(name);
+        let slots = slots.clamp(0, MAX_SLOTS);
+        let card = if slots == 0 { self.cards.as_ref().and_then(|c| c.lookup(&base_in)) } else { None };
+        let base = match &card {
             Some((canonical, _)) => canonical.clone(),
-            None => self.index.get(&normalize(name)).cloned().unwrap_or_else(|| name.to_string()),
+            None => self.index.get(&normalize(&base_in)).cloned().unwrap_or_else(|| base_in.clone()),
         };
-        if !self.prices_map.contains_key(&canonical) {
+        let display = slot_key(&base, slots);
+        if !self.prices_map.contains_key(&display) {
             return false;
         }
-        self.prices_map.remove(&canonical);
-        self.prices_order.retain(|n| n != &canonical);
+        self.prices_map.remove(&display);
+        self.prices_order.retain(|n| n != &display);
         self.rebuild_index();
         self.save_prices();
         true
     }
 
     pub fn add_alias(&mut self, wrong_name: &str, canonical: &str) {
-        let key = normalize(wrong_name);
-        let norm_canonical = normalize(canonical);
-        let target = self.index.get(&norm_canonical).cloned().unwrap_or_else(|| canonical.to_string());
-        if key.is_empty() || !self.prices_map.contains_key(&target) {
+        // Синоним хранится по базовому написанию (без суффикса слотов): слоты
+        // определяются по иконке и применяются при поиске цены.
+        let (wrong_base, _) = parse_slot_key(wrong_name);
+        let key = normalize(&wrong_base);
+        let (canonical_base, _) = parse_slot_key(canonical);
+        let norm_canonical = normalize(&canonical_base);
+        let target = self.index.get(&norm_canonical).cloned().unwrap_or(canonical_base);
+        let target_known = self.prices_map.contains_key(&target)
+            || self.prices_map.keys().any(|k| parse_slot_key(k).0 == target);
+        if key.is_empty() || !target_known {
             return;
         }
         self.aliases.insert(key.clone(), target.clone());
@@ -3184,7 +3447,8 @@ impl PriceBook {
     }
 
     pub fn remove_alias(&mut self, wrong_name: &str) {
-        let key = normalize(wrong_name);
+        let (wrong_base, _) = parse_slot_key(wrong_name);
+        let key = normalize(&wrong_base);
         if self.aliases.remove(&key).is_some() {
             self.cache.remove(&key);
             if let Some(db) = &self.db {
@@ -3759,7 +4023,7 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
             let count: i64 = bconn.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0)).unwrap();
             assert_eq!(count, 3);
         }
-        assert_eq!(db.meta_get("schema_version").as_deref(), Some("2"));
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
         assert!(db.meta_get("v1_backup").is_some());
         let count = |sql: &str| -> i64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(count("SELECT count(*) FROM session_items"), 4);
@@ -3931,7 +4195,7 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
         )
         .expect("битый prices.json не блокирует открытие БД");
         let db = shared.lock().unwrap();
-        assert_eq!(db.meta_get("schema_version").as_deref(), Some("2"));
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
         assert_eq!(db.meta_get("migrated_json").as_deref(), Some("1"));
         assert!(db.load_prices().is_empty());
         assert!(db.meta_get("prices_json_imported").is_none(), "битый файл не помечается импортированным");
@@ -4232,7 +4496,7 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
         let shared = open_database(&db_path, Some(&prices_path), Some(&aliases_path), Some(&sessions_dir), None)
             .expect("open_database с миграцией JSON");
         let db = shared.lock().unwrap();
-        assert_eq!(db.meta_get("schema_version").as_deref(), Some("2"));
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
         assert_eq!(db.meta_get("migrated_json").as_deref(), Some("1"));
         let map: HashMap<String, i64> = db.load_prices().into_iter().collect();
         assert_eq!(map.get("Морион"), Some(&100));
@@ -4339,7 +4603,7 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
         assert_eq!(old_version, "1");
         assert_eq!(b_ver, "1");
         assert_eq!(b_sessions, old_sessions);
-        assert_eq!(db.meta_get("schema_version").as_deref(), Some("2"));
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
         assert_eq!(records.len() as i64, old_sessions - old_empty);
         assert_eq!(locations, old_locations, "локации перенесены 1:1");
         assert_eq!(prices, old_prices, "количество цен не изменилось");
@@ -4591,6 +4855,298 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
         assert_eq!(explicit_keys.len(), 3);
         assert!(explicit_keys.contains("варлон"));
         assert!(!explicit_keys.contains("поле боя"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const V2_TEST_SCHEMA: &str = "
+CREATE TABLE prices (name TEXT PRIMARY KEY, price INTEGER NOT NULL);
+CREATE TABLE aliases (raw TEXT PRIMARY KEY, target TEXT NOT NULL);
+CREATE TABLE sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, file TEXT UNIQUE NOT NULL, date TEXT,
+    duration INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0,
+    items_value INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+    per_hour INTEGER NOT NULL DEFAULT 0, items_count INTEGER NOT NULL DEFAULT 0,
+    unknown_items INTEGER NOT NULL DEFAULT 0, location TEXT, saved_at TEXT, payload TEXT,
+    exp INTEGER NOT NULL DEFAULT 0, exp_per_hour INTEGER NOT NULL DEFAULT 0,
+    kills_total INTEGER NOT NULL DEFAULT 0, unknown_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE session_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 0, price INTEGER,
+    value INTEGER NOT NULL DEFAULT 0, location TEXT, time TEXT
+);
+CREATE TABLE session_unknowns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 0, location TEXT
+);
+CREATE TABLE session_kills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    monster TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 0, location TEXT
+);
+CREATE TABLE session_locations (
+    session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    location TEXT NOT NULL, seconds INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0,
+    items_value INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0,
+    exp INTEGER NOT NULL DEFAULT 0, kills_total INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, location)
+);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key, value) VALUES('schema_version', '2');
+";
+
+    #[test]
+    fn slot_key_helpers_roundtrip() {
+        assert_eq!(slot_key("Меч", 0), "Меч");
+        assert_eq!(slot_key("Меч", 1), "Меч (1 слот)");
+        assert_eq!(slot_key("Меч", 2), "Меч (2 слота)");
+        assert_eq!(slot_key("Меч", 3), "Меч (3 слота)");
+        assert_eq!(slot_key("Меч", 9), "Меч (3 слота)");
+        assert_eq!(parse_slot_key("Меч"), ("Меч".to_string(), 0));
+        for n in 1..=3 {
+            assert_eq!(parse_slot_key(&slot_key("Видящий истину", n)), ("Видящий истину".to_string(), n));
+        }
+        // Название со скобками, но без суффикса слотов не трогаем.
+        assert_eq!(parse_slot_key("Ключ (Каменный)"), ("Ключ (Каменный)".to_string(), 0));
+    }
+
+    #[test]
+    fn v2_migration_adds_slots_to_prices_with_backup() {
+        let dir = temp_dir("v2_to_v3");
+        let path = dir.join("loottrack.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(V2_TEST_SCHEMA).unwrap();
+            conn.execute("INSERT INTO prices(name, price) VALUES('Морион', 100)", []).unwrap();
+            conn.execute("INSERT INTO prices(name, price) VALUES('Клык орка', 50)", []).unwrap();
+            conn.execute("INSERT INTO aliases(raw, target) VALUES('марион', 'Морион')", []).unwrap();
+        }
+        let mut db = Database::open(&path).expect("миграция v2→v3");
+        let all: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().contains(".bak"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        let v2_backups: Vec<&PathBuf> = all
+            .iter()
+            .filter(|p| p.file_name().map(|n| n.to_string_lossy().contains(".v2-backup-")).unwrap_or(false))
+            .collect();
+        assert_eq!(v2_backups.len(), 1, "бэкап v2 перед миграцией: {all:?}");
+        {
+            let bconn = Connection::open(v2_backups[0]).unwrap();
+            let ver: String = bconn
+                .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, "2", "бэкап — исходная v2");
+            let prices: i64 = bconn.query_row("SELECT count(*) FROM prices", [], |r| r.get(0)).unwrap();
+            assert_eq!(prices, 2);
+        }
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
+        assert!(db.meta_get("v2_backup").is_some());
+        let cols = table_columns(&db.conn, "prices").unwrap();
+        assert_eq!(cols, vec!["name", "slots", "price"]);
+        let map: HashMap<String, i64> = db.load_prices().into_iter().collect();
+        assert_eq!(map.get("Морион"), Some(&100));
+        assert_eq!(map.get("Клык орка"), Some(&50));
+        assert_eq!(db.load_aliases(), vec![("марион".to_string(), "Морион".to_string())]);
+        // Слотовая цена сохраняется рядом с базовой и не затирает её.
+        db.set_price("Морион (2 слота)", 250).unwrap();
+        let map: HashMap<String, i64> = db.load_prices().into_iter().collect();
+        assert_eq!(map.get("Морион"), Some(&100));
+        assert_eq!(map.get("Морион (2 слота)"), Some(&250));
+        db.delete_price("Морион (2 слота)").unwrap();
+        let map: HashMap<String, i64> = db.load_prices().into_iter().collect();
+        assert_eq!(map.get("Морион"), Some(&100));
+        assert!(!map.contains_key("Морион (2 слота)"));
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Ручная проверка миграции v2→v3 на копии реальной базы пользователя:
+    /// `LOOTTRACK_REAL_DB=<путь к loottrack.db> cargo test --lib migrates_real_v2_db_copy -- --nocapture`.
+    #[test]
+    fn migrates_real_v2_db_copy() {
+        let src = match std::env::var("LOOTTRACK_REAL_DB") {
+            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => {
+                eprintln!("LOOTTRACK_REAL_DB не задан — пропуск");
+                return;
+            }
+        };
+        if !src.is_file() {
+            eprintln!("нет файла {} — пропуск", src.display());
+            return;
+        }
+        let dir = temp_dir("real_v2_copy");
+        let copy = dir.join("loottrack.db");
+        fs::copy(&src, &copy).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let extra = PathBuf::from(format!("{}{}", src.display(), suffix));
+            if extra.is_file() {
+                let _ = fs::copy(&extra, dir.join(format!("loottrack.db{}", suffix)));
+            }
+        }
+        let (old_ver, old_prices, old_aliases, old_sessions, old_items, old_unknowns);
+        {
+            let conn = Connection::open(&copy).unwrap();
+            old_ver = conn
+                .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get::<_, String>(0))
+                .unwrap_or_default();
+            old_prices = conn.query_row("SELECT count(*) FROM prices", [], |r| r.get::<_, i64>(0)).unwrap();
+            old_aliases = conn.query_row("SELECT count(*) FROM aliases", [], |r| r.get::<_, i64>(0)).unwrap();
+            old_sessions = conn.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap();
+            old_items = conn.query_row("SELECT count(*) FROM session_items", [], |r| r.get::<_, i64>(0)).unwrap();
+            old_unknowns = conn.query_row("SELECT count(*) FROM session_unknowns", [], |r| r.get::<_, i64>(0)).unwrap();
+        }
+        let mut db = Database::open(&copy).expect("миграция копии реальной БД");
+        let backups: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().map(|n| n.to_string_lossy().contains(".v2-backup-")).unwrap_or(false))
+            .collect();
+        assert_eq!(backups.len(), 1, "бэкап v2: {backups:?}");
+        let (b_ver, b_prices, b_sessions): (String, i64, i64) = {
+            let b = Connection::open(&backups[0]).unwrap();
+            (
+                b.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap(),
+                b.query_row("SELECT count(*) FROM prices", [], |r| r.get(0)).unwrap(),
+                b.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0)).unwrap(),
+            )
+        };
+        let new_prices = db.conn.query_row("SELECT count(*) FROM prices", [], |r| r.get::<_, i64>(0)).unwrap();
+        let new_aliases = db.conn.query_row("SELECT count(*) FROM aliases", [], |r| r.get::<_, i64>(0)).unwrap();
+        let new_sessions = db.conn.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0)).unwrap();
+        let new_items = db.conn.query_row("SELECT count(*) FROM session_items", [], |r| r.get::<_, i64>(0)).unwrap();
+        let new_unknowns = db.conn.query_row("SELECT count(*) FROM session_unknowns", [], |r| r.get::<_, i64>(0)).unwrap();
+        let slot_rows: i64 = db.conn.query_row("SELECT count(*) FROM prices WHERE slots != 0", [], |r| r.get(0)).unwrap();
+        eprintln!(
+            "REAL V2 COPY: old_ver={old_ver} prices {old_prices}->{new_prices} aliases {old_aliases}->{new_aliases} sessions {old_sessions}->{new_sessions} items {old_items}->{new_items} unknowns {old_unknowns}->{new_unknowns} slot_rows={slot_rows} backup_ver={b_ver} backup_prices={b_prices} backup_sessions={b_sessions}"
+        );
+        if old_ver == "2" {
+            assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
+            assert_eq!(b_ver, "2");
+            assert_eq!(b_prices, old_prices);
+            assert_eq!(b_sessions, old_sessions);
+        } else {
+            assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
+        }
+        assert_eq!(new_prices, old_prices, "все цены сохранены (slots=0)");
+        assert_eq!(new_aliases, old_aliases);
+        assert_eq!(new_sessions, old_sessions);
+        assert_eq!(new_items, old_items);
+        assert_eq!(new_unknowns, old_unknowns);
+        assert_eq!(slot_rows, 0);
+        // Слотовая цена добавляется рядом и не затирает базовую.
+        let first_price: Option<(String, i64)> = db.load_prices().into_iter().next();
+        if let Some((name, price)) = first_price {
+            db.set_price(&slot_key(&name, 2), price + 1).unwrap();
+            let map: HashMap<String, i64> = db.load_prices().into_iter().collect();
+            assert_eq!(map.get(&name), Some(&price));
+            assert_eq!(map.get(&slot_key(&name, 2)), Some(&(price + 1)));
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_prices_aliases_copies_slot_rows_from_base() {
+        let dir = temp_dir("copy_prices");
+        let src_path = dir.join("loottrack.db");
+        let dst_path = dir.join("profile").join("loottrack.db");
+        fs::create_dir_all(dst_path.parent().unwrap()).unwrap();
+        {
+            let mut src = Database::open(&src_path).unwrap();
+            src.set_price("Видящий истину", 1000).unwrap();
+            src.set_price("Видящий истину (2 слота)", 2500).unwrap();
+            src.set_alias("видищий истину", "Видящий истину").unwrap();
+        }
+        let mut dst = Database::open(&dst_path).unwrap();
+        let (prices, aliases) = dst.copy_prices_aliases_from(&src_path).unwrap();
+        assert_eq!((prices, aliases), (2, 1));
+        let map: HashMap<String, i64> = dst.load_prices().into_iter().collect();
+        assert_eq!(map.get("Видящий истину"), Some(&1000));
+        assert_eq!(map.get("Видящий истину (2 слота)"), Some(&2500));
+        assert_eq!(dst.load_aliases(), vec![("видищий истину".to_string(), "Видящий истину".to_string())]);
+        // Нет исходной БД — пустая копия без ошибки.
+        let (p, a) = dst.copy_prices_aliases_from(&dir.join("nope.db")).unwrap();
+        assert_eq!((p, a), (0, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn price_book_slots_prices_fallback_search_add_delete_suggest() {
+        let dir = temp_dir("book_slots");
+        let db_path = dir.join("loottrack.db");
+        let db = Arc::new(Mutex::new(Database::open(&db_path).unwrap()));
+        {
+            let mut g = db.lock().unwrap();
+            g.set_price("Видящий истину", 1000).unwrap();
+            g.set_price("Видящий истину (2 слота)", 2500).unwrap();
+            g.set_price("Силовая пластина", 300).unwrap();
+            g.set_alias("видищий истину", "Видящий истину").unwrap();
+        }
+        let mut book = PriceBook::new(
+            dir.join("prices.json"),
+            dir.join("aliases.json"),
+            0.82,
+            Some(db.clone()),
+            None,
+            50000,
+        );
+        // Без слотов — как раньше.
+        let m = book.resolve_slots("Видящий истину", 0);
+        assert_eq!((m.canonical.as_str(), m.price), ("Видящий истину", Some(1000)));
+        // Точная цена слота.
+        let m = book.resolve_slots("Видящий истину", 2);
+        assert_eq!((m.canonical.as_str(), m.price), ("Видящий истину (2 слота)", Some(2500)));
+        // Нет цены для 1 слота — fallback на цену без слотов, имя — отдельный вариант.
+        let m = book.resolve_slots("Видящий истину", 1);
+        assert_eq!((m.canonical.as_str(), m.price), ("Видящий истину (1 слот)", Some(1000)));
+        // Синоним + слоты: канон — базовое имя, цена слота/fallback.
+        let m = book.resolve_slots("видищий истину", 3);
+        assert_eq!((m.canonical.as_str(), m.price), ("Видящий истину (3 слота)", Some(1000)));
+        // Неизвестное имя со слотами — не найдено, но имя варианта с суффиксом.
+        let m = book.resolve_slots("Неведомый меч", 2);
+        assert_eq!(m.canonical, "Неведомый меч (2 слота)");
+        assert!(m.price.is_none());
+        // price_of понимает слотовые имена и fallback.
+        assert_eq!(book.price_of("Видящий истину"), Some(1000));
+        assert_eq!(book.price_of("Видящий истину (2 слота)"), Some(2500));
+        assert_eq!(book.price_of("Видящий истину (3 слота)"), Some(1000));
+        assert_eq!(book.price_of("Силовая пластина (1 слот)"), Some(300));
+        // Поиск показывает отдельные слотовые строки.
+        let found: Vec<(String, i64)> = book.search("видящий", 10);
+        assert_eq!(
+            found,
+            vec![
+                ("Видящий истину (2 слота)".to_string(), 2500),
+                ("Видящий истину".to_string(), 1000),
+            ]
+        );
+        // Подсказки — базовые имена, цена с учётом слотов.
+        assert_eq!(book.suggest_slots("Видящий", 2, 5), vec![("Видящий истину".to_string(), 2500)]);
+        assert_eq!(book.suggest_slots("Видящий", 1, 5), vec![("Видящий истину".to_string(), 1000)]);
+        // Добавление и удаление слотовой цены.
+        let added = book.add("Видящий истину (3 слота)", 4000);
+        assert_eq!((added.canonical.as_str(), added.price), ("Видящий истину (3 слота)", Some(4000)));
+        assert_eq!(book.price_of("Видящий истину (3 слота)"), Some(4000));
+        assert_eq!(book.resolve_slots("Видящий истину", 3).price, Some(4000));
+        assert!(book.delete("Видящий истину (3 слота)"));
+        assert_eq!(book.price_of("Видящий истину (3 слота)"), Some(1000));
+        assert!(book.delete("Видящий истину"));
+        assert_eq!(book.price_of("Видящий истину"), None);
+        // Цена слота осталась доступной даже без цены без слотов.
+        assert_eq!(book.price_of("Видящий истину (2 слота)"), Some(2500));
+        let m = book.resolve_slots("Видящий истину", 2);
+        assert_eq!(m.price, Some(2500));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -9,7 +9,9 @@ pub mod exp;
 pub mod ocr;
 pub mod parser;
 pub mod picker;
+pub mod profiles;
 pub mod sessions;
+pub mod slots;
 pub mod store;
 
 use std::fs::{self, File, OpenOptions};
@@ -29,6 +31,7 @@ use commands::{is_mutation, CommandError};
 use exp::ExpParser;
 pub use ocr::OcrEngine;
 use parser::{ChatParser, Event, ItemEvent, LocationBook, SessionStats, UNKNOWN_LOCATION};
+use profiles::{ProfileRegistry, BASE_PROFILE_ID};
 use sessions::SessionStore;
 use store::{open_database, CardBook, Database, MonsterBook, Paths, PriceBook, Settings, TypeBook};
 
@@ -147,7 +150,7 @@ pub fn trace_frame_num() -> u64 {
 
 pub const PROTOCOL_VERSION: i64 = 2;
 
-pub const DATA_COMMANDS: [&str; 32] = [
+pub const DATA_COMMANDS: [&str; 37] = [
     "reset", "save", "set_settings", "reset_settings", "get_settings", "get_prices",
     "get_price_suggestions", "set_price", "delete_price", "get_aliases", "clear_aliases",
     "set_alias", "bind_price", "remove_unknown", "clear_unknown", "get_unknowns",
@@ -155,6 +158,7 @@ pub const DATA_COMMANDS: [&str; 32] = [
     "export_session", "get_analytics", "get_analytics_full", "export_analytics",
     "get_regions", "reload_regions", "check_regions", "preview_sound", "pick_regions",
     "pause", "resume",
+    "get_profiles", "create_profile", "rename_profile", "delete_profile", "switch_profile",
 ];
 
 fn legacy_arg_count(name: &str) -> Option<usize> {
@@ -316,6 +320,8 @@ pub struct Engine {
     pub paths: Paths,
     pub settings: Settings,
     pub capture: CaptureConfig,
+    /// Профили серверов (реестр `profiles.json`); активный — `profiles.active`.
+    pub profiles: ProfileRegistry,
     pub db: Option<Arc<Mutex<Database>>>,
     pub book: PriceBook,
     pub stats: SessionStats,
@@ -351,7 +357,181 @@ pub struct Engine {
     pub emit: Box<dyn FnMut(Value) + Send>,
 }
 
+fn open_base_database(paths: &Paths) -> Option<Arc<Mutex<Database>>> {
+    open_database(
+        &paths.db_file(),
+        Some(&paths.prices_file()),
+        Some(&paths.aliases_file()),
+        Some(&paths.sessions_dir()),
+        Some(&paths.db_marker()),
+    )
+}
+
+/// Открывает БД активного профиля; если база нового профиля не открылась —
+/// возвращается к базовому профилю (данные не теряются).
+fn open_active_profile_database(paths: &Paths, registry: &mut ProfileRegistry) -> Option<Arc<Mutex<Database>>> {
+    let id = registry.active.clone();
+    let db = if id == BASE_PROFILE_ID {
+        open_base_database(paths)
+    } else {
+        open_database(&registry.db_path(&id), None, None, None, None)
+    };
+    if db.is_some() || id == BASE_PROFILE_ID {
+        return db;
+    }
+    log_warn(
+        "data.profiles",
+        &format!("Не удалось открыть базу профиля {} — переключаюсь на базовый", id),
+    );
+    registry.active = BASE_PROFILE_ID.to_string();
+    let _ = registry.save();
+    open_base_database(paths)
+}
+
 impl Engine {
+    fn profile_entry_json(&self, profile: &profiles::Profile) -> Value {
+        json!({
+            "id": profile.id,
+            "name": profile.name,
+            "active": profile.id == self.profiles.active,
+            "base": profile.is_base(),
+        })
+    }
+
+    /// Список профилей для UI: активный, имена, флаги base/active.
+    pub fn profiles_json(&self) -> Value {
+        let list: Vec<Value> = self.profiles.profiles.iter().map(|p| self.profile_entry_json(p)).collect();
+        let active = self.profiles.active_profile();
+        json!({
+            "active": active.id,
+            "active_name": active.name,
+            "profiles": list,
+        })
+    }
+
+    /// Переоткрывает цены/синонимы, сессии и неизвестные для профиля `id`.
+    fn activate_profile_storage(&mut self, id: &str) -> Result<(), String> {
+        let db = if id == BASE_PROFILE_ID {
+            open_base_database(&self.paths)
+        } else {
+            open_database(&self.profiles.db_path(id), None, None, None, None)
+        };
+        let Some(db) = db else {
+            return Err(format!("не удалось открыть базу профиля «{}»", id));
+        };
+        let name = self.profiles.profile(id).map(|p| p.name.clone()).unwrap_or_default();
+        let mut store = SessionStore::new(self.profiles.sessions_dir(id), Some(db.clone()));
+        store.set_profile(id, &name);
+        self.db = Some(db.clone());
+        self.book.db = Some(db);
+        self.book.load();
+        self.book.clear_cache();
+        self.store = store;
+        let known = self.store.known_locations();
+        self.locations.set_known(known);
+        Ok(())
+    }
+
+    /// Создаёт профиль: реестр + новая БД с копией цен и синонимов базового профиля.
+    fn create_profile_cmd(&mut self, name: &str) -> Result<Value, String> {
+        let profile = self.profiles.create(name)?;
+        let db_path = self.profiles.db_path(&profile.id);
+        let sessions_dir = self.profiles.sessions_dir(&profile.id);
+        if let Some(parent) = db_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::create_dir_all(&sessions_dir);
+        let result = (|| -> Result<(usize, usize), String> {
+            let mut db = Database::open(&db_path).map_err(|e| format!("не удалось создать базу профиля: {}", e))?;
+            db.copy_prices_aliases_from(&self.profiles.db_path(BASE_PROFILE_ID))
+        })();
+        match result {
+            Ok((prices, aliases)) => {
+                log_info(
+                    "data.profiles",
+                    &format!(
+                        "Создан профиль «{}» ({}): цен {}, синонимов {}",
+                        profile.name, profile.id, prices, aliases
+                    ),
+                );
+                let mut out = self.profiles_json();
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("id".to_string(), json!(profile.id));
+                    obj.insert("name".to_string(), json!(profile.name));
+                    obj.insert("copied_prices".to_string(), json!(prices));
+                    obj.insert("copied_aliases".to_string(), json!(aliases));
+                }
+                Ok(out)
+            }
+            Err(err) => {
+                // Откат: убираем профиль из реестра и его папку.
+                let _ = self.profiles.remove(&profile.id);
+                Err(err)
+            }
+        }
+    }
+
+    fn rename_profile_cmd(&mut self, id: &str, name: &str) -> Result<Value, String> {
+        let profile = self.profiles.rename(id, name)?;
+        if id == self.profiles.active {
+            self.store.set_profile(&profile.id, &profile.name);
+        }
+        log_info("data.profiles", &format!("Профиль {} переименован в «{}»", profile.id, profile.name));
+        let mut out = self.profiles_json();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("id".to_string(), json!(profile.id));
+            obj.insert("name".to_string(), json!(profile.name));
+        }
+        Ok(out)
+    }
+
+    fn delete_profile_cmd(&mut self, id: &str) -> Result<Value, String> {
+        let profile = self.profiles.remove(id)?;
+        log_info("data.profiles", &format!("Профиль «{}» ({}) удалён", profile.name, profile.id));
+        let mut out = self.profiles_json();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("deleted".to_string(), json!(profile.id));
+        }
+        Ok(out)
+    }
+
+    /// Переключение профиля: автосохранение текущей сессии под старым профилем,
+    /// затем новая сессия под новым (данные и парсер чата не сбрасываются).
+    fn switch_profile_cmd(&mut self, id: &str) -> Result<Value, String> {
+        let Some(target) = self.profiles.profile(id).cloned() else {
+            return Err(format!("профиль «{}» не найден", id));
+        };
+        if id == self.profiles.active {
+            let mut out = self.profiles_json();
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("switched".to_string(), json!(false));
+                obj.insert("saved".to_string(), json!(false));
+                obj.insert("name".to_string(), json!(target.name));
+            }
+            return Ok(out);
+        }
+        let saved = self.try_save()?;
+        self.activate_profile_storage(id)?;
+        self.profiles.set_active(id)?;
+        self.stats.reset();
+        self.last_save = Instant::now();
+        log_info(
+            "data.profiles",
+            &format!(
+                "Профиль переключён на «{}» ({}); сессия сохранена под старым профилем: {}",
+                target.name, target.id, saved
+            ),
+        );
+        self.notify(&format!("Профиль: {}", target.name), "ok");
+        let mut out = self.profiles_json();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("switched".to_string(), json!(true));
+            obj.insert("saved".to_string(), json!(saved));
+            obj.insert("name".to_string(), json!(target.name));
+        }
+        Ok(out)
+    }
+
     pub fn new(
         paths: Paths,
         audio: Box<dyn AudioSink>,
@@ -362,13 +542,10 @@ impl Engine {
         let mut settings = Settings::load(paths.settings_file());
         settings.ensure_file();
         let capture = CaptureConfig::load(paths.config_file());
-        let db = open_database(
-            &paths.db_file(),
-            Some(&paths.prices_file()),
-            Some(&paths.aliases_file()),
-            Some(&paths.sessions_dir()),
-            Some(&paths.db_marker()),
-        );
+        let mut profiles = ProfileRegistry::load(&paths.data_dir);
+        profiles.ensure_file();
+        let db = open_active_profile_database(&paths, &mut profiles);
+        let active_id = profiles.active.clone();
         let cards_db = paths.cards_db();
         let cards = CardBook::load(&cards_db);
         let types = TypeBook::load(&cards_db);
@@ -382,7 +559,10 @@ impl Engine {
         );
         let _ = &mut book;
         book.set_max_distance(settings.get_i64("engine.fuzzy_max_distance", 2));
-        let mut store = SessionStore::new(paths.sessions_dir(), db.clone());
+        let mut store = SessionStore::new(profiles.sessions_dir(&active_id), db.clone());
+        if let Some(profile) = profiles.profile(&active_id) {
+            store.set_profile(&profile.id, &profile.name);
+        }
         let stats = SessionStats::new(Some(types));
         let alerts = AlertBook::from_settings(&settings, paths.sounds_dir());
         let volume = settings.get_f64("alerts.volume", 0.8);
@@ -402,6 +582,7 @@ impl Engine {
             paths,
             settings,
             capture,
+            profiles,
             db,
             book,
             stats,
@@ -533,15 +714,16 @@ impl Engine {
 
     fn process_chat(&mut self, image: &image::RgbImage, prime: bool) {
         let lines = match self.ocr.as_mut() {
-            Some(ocr) => ocr.read_chat_lines(image),
+            Some(ocr) => ocr.read_chat_lines_with_slots(image),
             None => return,
         };
         if prime {
-            let count = self.parser.prime(&lines, &mut self.book);
+            let texts: Vec<String> = lines.into_iter().map(|(line, _, _)| line).collect();
+            let count = self.parser.prime(&texts, &mut self.book);
             let _ = count;
             return;
         }
-        let events = self.parser.parse_frame(&lines, &self.stats.location, &mut self.book);
+        let events = self.parser.parse_frame_slots(&lines, &self.stats.location, &mut self.book);
         if events.is_empty() {
             return;
         }

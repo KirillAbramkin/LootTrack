@@ -106,6 +106,82 @@ pub fn select_workers(
 }
 
 // ---------------------------------------------------------------------------
+// Результат OCR с координатами строк (hOCR bbox)
+// ---------------------------------------------------------------------------
+
+/// Прямоугольник строки OCR в координатах изображения, переданного Tesseract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OcrLineBox {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl OcrLineBox {
+    /// Переводит bbox из координат предобработанной картинки (масштаб `scale`,
+    /// полоса начинается со строки `band_y0`) в координаты исходного кадра.
+    pub fn to_source(&self, scale: i64, band_y0: i32) -> OcrLineBox {
+        let s = scale.max(1) as i32;
+        OcrLineBox {
+            x0: self.x0 / s,
+            y0: (self.y0 + band_y0) / s,
+            x1: self.x1 / s,
+            y1: (self.y1 + band_y0) / s,
+        }
+    }
+}
+
+/// Результат распознавания одного изображения (строки/полосы).
+#[derive(Debug, Clone, Default)]
+pub struct OcrChunk {
+    pub text: String,
+    /// bbox строк hOCR в порядке вывода (координаты переданного изображения).
+    pub boxes: Vec<OcrLineBox>,
+}
+
+/// Результат распознавания кадра чата: строки и их bbox в исходном кадре.
+#[derive(Debug, Clone, Default)]
+pub struct ChatRecognition {
+    pub text: String,
+    pub lines: Vec<(String, Option<OcrLineBox>)>,
+}
+
+/// Строка похожа на «Получен предмет: …» (в таких строках бывают иконки слотов).
+pub fn is_item_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    lower.contains("получен") && lower.contains("предмет")
+}
+
+/// Разбирает hOCR-вывод Tesseract: `bbox` у каждого `<span class='ocr_line' …>`.
+/// Возвращает прямоугольники в порядке документа (сверху вниз, слева направо).
+pub fn parse_hocr_lines(hocr: &str) -> Vec<OcrLineBox> {
+    let mut out = Vec::new();
+    let bytes = hocr.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = hocr[from..].find("ocr_line") {
+        let start = from + rel + "ocr_line".len();
+        from = start;
+        // Ищем title="bbox x0 y0 x1 y1" в пределах ближайшего тега.
+        let rest = &hocr[start..];
+        let tag_end = rest.find('>').map(|i| start + i).unwrap_or(bytes.len());
+        let window = &hocr[start..tag_end.min(start + 400)];
+        let Some(bb) = window.find("bbox ") else { continue };
+        let nums: Vec<i32> = window[bb + 5..]
+            .split(|c: char| !c.is_ascii_digit() && c != '-')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<i32>().ok())
+            .take(4)
+            .collect();
+        if nums.len() == 4 && nums[2] > nums[0] && nums[3] > nums[1] {
+            out.push(OcrLineBox { x0: nums[0], y0: nums[1], x1: nums[2], y1: nums[3] });
+        }
+    }
+    out.sort_by(|a, b| a.y0.cmp(&b.y0).then(a.x0.cmp(&b.x0)));
+    out
+}
+
+// ---------------------------------------------------------------------------
 // FFI libtesseract (Windows)
 // ---------------------------------------------------------------------------
 
@@ -130,6 +206,7 @@ mod ffi {
     pub type FnSetPageSegMode = unsafe extern "system" fn(*mut c_void, c_int);
     pub type FnSetImage = unsafe extern "system" fn(*mut c_void, *const u8, c_int, c_int, c_int, c_int);
     pub type FnGetUtf8Text = unsafe extern "system" fn(*mut c_void) -> *const c_char;
+    pub type FnGetHocrText = unsafe extern "system" fn(*mut c_void, c_int) -> *const c_char;
     pub type FnDeleteText = unsafe extern "system" fn(*const c_char);
     pub type FnEnd = unsafe extern "system" fn(*mut c_void);
     pub type FnDelete = unsafe extern "system" fn(*mut c_void);
@@ -141,6 +218,7 @@ mod ffi {
         pub set_page_seg_mode: FnSetPageSegMode,
         pub set_image: FnSetImage,
         pub get_utf8_text: FnGetUtf8Text,
+        pub get_hocr_text: FnGetHocrText,
         pub delete_text: FnDeleteText,
         pub end: FnEnd,
         pub delete: FnDelete,
@@ -205,6 +283,7 @@ mod ffi {
                     set_page_seg_mode: unsafe { std::mem::transmute(resolve("TessBaseAPISetPageSegMode")?) },
                     set_image: unsafe { std::mem::transmute(resolve("TessBaseAPISetImage")?) },
                     get_utf8_text: unsafe { std::mem::transmute(resolve("TessBaseAPIGetUTF8Text")?) },
+                    get_hocr_text: unsafe { std::mem::transmute(resolve("TessBaseAPIGetHOCRText")?) },
                     delete_text: unsafe { std::mem::transmute(resolve("TessDeleteText")?) },
                     end: unsafe { std::mem::transmute(resolve("TessBaseAPIEnd")?) },
                     delete: unsafe { std::mem::transmute(resolve("TessBaseAPIDelete")?) },
@@ -266,7 +345,7 @@ impl TessApi {
         Ok(Self { lib, api })
     }
 
-    fn recognize_gray(&self, image: &GrayImage, psm: u32) -> Result<String, String> {
+    fn recognize_gray(&self, image: &GrayImage, psm: u32) -> Result<OcrChunk, String> {
         let (w, h) = (image.width() as c_int, image.height() as c_int);
         let raw = image.as_raw();
         unsafe {
@@ -274,11 +353,19 @@ impl TessApi {
             (self.lib.set_image)(self.api, raw.as_ptr(), w, h, 1, w);
             let ptr = (self.lib.get_utf8_text)(self.api);
             if ptr.is_null() {
-                return Ok(String::new());
+                return Ok(OcrChunk::default());
             }
             let text = CStr::from_ptr(ptr).to_string_lossy().into_owned();
             (self.lib.delete_text)(ptr);
-            Ok(text)
+            // hOCR — только ради bbox строк (для поиска иконок слотов).
+            let hptr = (self.lib.get_hocr_text)(self.api, 0);
+            let mut boxes = Vec::new();
+            if !hptr.is_null() {
+                let hocr = CStr::from_ptr(hptr).to_string_lossy();
+                boxes = parse_hocr_lines(&hocr);
+                (self.lib.delete_text)(hptr);
+            }
+            Ok(OcrChunk { text, boxes })
         }
     }
 }
@@ -596,7 +683,7 @@ pub fn split_bands(image: &GrayImage, parts: usize) -> Vec<(usize, usize)> {
 struct Job {
     image: GrayImage,
     psm: u32,
-    resp: Sender<Result<String, String>>,
+    resp: Sender<Result<OcrChunk, String>>,
 }
 
 #[cfg(windows)]
@@ -681,7 +768,7 @@ impl OcrPool {
         Ok(())
     }
 
-    fn recognize_on(&mut self, idx: usize, image: &GrayImage, psm: u32) -> Result<String, String> {
+    fn recognize_on(&mut self, idx: usize, image: &GrayImage, psm: u32) -> Result<OcrChunk, String> {
         let (tx, rx) = mpsc::channel();
         let worker = self.workers.get(idx).ok_or_else(|| "нет OCR-воркера".to_string())?;
         worker
@@ -697,38 +784,63 @@ impl OcrPool {
         idx
     }
 
-    fn recognize_line(&mut self, image: &GrayImage, psm: u32) -> Result<String, String> {
+    fn recognize_line(&mut self, image: &GrayImage, psm: u32) -> Result<OcrChunk, String> {
         let idx = self.pick_worker();
         self.recognize_on(idx, image, psm)
     }
 
-    fn recognize_chat(&mut self, image: &GrayImage) -> Result<String, String> {
+    /// Распознаёт кадр чата (по полосам) и возвращает строки с bbox,
+    /// переведёнными в координаты исходного кадра (`scale` — масштаб предобработки).
+    fn recognize_chat(&mut self, image: &GrayImage, scale: i64) -> Result<ChatRecognition, String> {
         let workers = self.workers.len().max(1);
         let bands = split_bands(image, workers);
+        let mut chunks: Vec<(OcrChunk, i32)> = Vec::new();
         if bands.len() <= 1 {
-            return self.recognize_line(image, CHAT_PSM);
-        }
-        let mut receivers = Vec::new();
-        for (i, (y0, y1)) in bands.iter().enumerate() {
-            let band = image::imageops::crop_imm(image, 0, *y0 as u32, image.width(), (*y1 - *y0) as u32).to_image();
-            let worker_idx = (self.next + i) % self.workers.len();
-            let (tx, rx) = mpsc::channel();
-            self.workers[worker_idx]
-                .tx
-                .send(Job { image: band, psm: CHAT_PSM, resp: tx })
-                .map_err(|_| "OCR-воркер остановлен".to_string())?;
-            receivers.push(rx);
-        }
-        self.next = (self.next + bands.len()) % self.workers.len();
-        let mut chunks: Vec<String> = Vec::new();
-        for rx in receivers {
-            let text = rx.recv().map_err(|_| "OCR-воркер не ответил".to_string())??;
-            let trimmed = text.trim_matches(|c: char| matches!(c, '\u{0c}' | '\r' | '\n' | ' '));
-            if !trimmed.is_empty() {
-                chunks.push(trimmed.to_string());
+            let chunk = self.recognize_line(image, CHAT_PSM)?;
+            chunks.push((chunk, 0));
+        } else {
+            let mut receivers = Vec::new();
+            for (i, (y0, y1)) in bands.iter().enumerate() {
+                let band = image::imageops::crop_imm(image, 0, *y0 as u32, image.width(), (*y1 - *y0) as u32).to_image();
+                let worker_idx = (self.next + i) % self.workers.len();
+                let (tx, rx) = mpsc::channel();
+                self.workers[worker_idx]
+                    .tx
+                    .send(Job { image: band, psm: CHAT_PSM, resp: tx })
+                    .map_err(|_| "OCR-воркер остановлен".to_string())?;
+                receivers.push((rx, *y0 as i32));
+            }
+            self.next = (self.next + bands.len()) % self.workers.len();
+            for (rx, y0) in receivers {
+                let chunk = rx.recv().map_err(|_| "OCR-воркер не ответил".to_string())??;
+                chunks.push((chunk, y0));
             }
         }
-        Ok(chunks.join("\n"))
+        let mut text_chunks: Vec<String> = Vec::new();
+        let mut lines: Vec<(String, Option<OcrLineBox>)> = Vec::new();
+        for (chunk, band_y0) in chunks {
+            let trimmed = chunk.text.trim_matches(|c: char| matches!(c, '\u{0c}' | '\r' | '\n' | ' '));
+            if trimmed.is_empty() {
+                continue;
+            }
+            let text_lines: Vec<&str> = trimmed
+                .split('\n')
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if text_lines.is_empty() {
+                continue;
+            }
+            // bbox валидны только если Tesseract вернул столько же строк hOCR,
+            // сколько непустых строк текста; иначе слоты не определяем.
+            let aligned = chunk.boxes.len() == text_lines.len();
+            let boxes: Vec<OcrLineBox> = chunk.boxes.iter().map(|b| b.to_source(scale, band_y0)).collect();
+            for (i, line) in text_lines.iter().enumerate() {
+                lines.push((line.to_string(), if aligned { boxes.get(i).copied() } else { None }));
+            }
+            text_chunks.push(text_lines.join("\n"));
+        }
+        Ok(ChatRecognition { text: text_chunks.join("\n"), lines })
     }
 }
 
@@ -883,28 +995,30 @@ impl OcrEngine {
         }
     }
 
-    fn recognize_prepared(&mut self, image: &GrayImage, chat: bool) -> Result<String, String> {
-        if chat {
-            self.pool.pool.recognize_chat(image)
-        } else {
-            self.pool.pool.recognize_line(image, LINE_PSM)
-        }
+    fn recognize_chat_prepared(&mut self, image: &GrayImage) -> Result<ChatRecognition, String> {
+        self.pool.pool.recognize_chat(image, self.scale)
     }
 
-    pub fn read_chat_lines(&mut self, image: &RgbImage) -> Vec<String> {
+    fn recognize_line_prepared(&mut self, image: &GrayImage) -> Result<OcrChunk, String> {
+        self.pool.pool.recognize_line(image, LINE_PSM)
+    }
+
+    /// Распознаёт строки чата (фильтр > 5 символов) и сохраняет их bbox в
+    /// координатах исходного кадра (для определения слотов).
+    fn read_chat_lines_raw(&mut self, image: &RgbImage) -> Vec<(String, Option<OcrLineBox>)> {
         let started = Instant::now();
         let now = Instant::now();
-        let mut text = String::new();
         let prep = preprocess_for_chat(image, self.scale);
         if self.workers_setting.is_auto() {
             let bands = split_bands(&prep, MAX_OCR_WORKERS).len();
             self.apply_auto_workers(bands, now);
         }
-        match self.recognize_prepared(&prep, true) {
-            Ok(t) => {
+        let mut recognized: Vec<(String, Option<OcrLineBox>)> = Vec::new();
+        match self.recognize_chat_prepared(&prep) {
+            Ok(rec) => {
                 self.runs += 1;
                 self.last_success = Some(Instant::now());
-                text = t;
+                recognized = rec.lines;
             }
             Err(err) => {
                 self.failures += 1;
@@ -913,20 +1027,19 @@ impl OcrEngine {
         }
         self.last_ms = started.elapsed().as_millis() as i64;
         self.last_chat_ms = self.last_ms;
-        let raw_lines: Vec<&str> = text.split('\n').collect();
         let index = super::trace_next_frame();
         if super::trace_enabled() {
-            let non_empty = raw_lines.iter().filter(|l| !l.trim().is_empty()).count();
-            super::trace_write(&format!("OCR#{} мс={} сырых строк={}", index, self.last_ms, non_empty));
+            super::trace_write(&format!(
+                "OCR#{} мс={} сырых строк={}",
+                index,
+                self.last_ms,
+                recognized.len()
+            ));
         }
         let mut lines = Vec::new();
-        for raw in raw_lines {
-            let line = raw.trim();
-            if line.is_empty() {
-                continue;
-            }
+        for (line, rect) in recognized {
             if line.chars().count() > 5 {
-                lines.push(line.to_string());
+                lines.push((line.clone(), rect));
                 if super::trace_enabled() {
                     super::trace_write(&format!("  + \"{}\"", line));
                 }
@@ -940,15 +1053,37 @@ impl OcrEngine {
         lines
     }
 
+    /// Строки чата без определения слотов (опыт/локации и совместимость).
+    pub fn read_chat_lines(&mut self, image: &RgbImage) -> Vec<String> {
+        self.read_chat_lines_raw(image).into_iter().map(|(line, _)| line).collect()
+    }
+
+    /// Строки чата с определением слотов: `(строка, слоты 0..3, неуверенно)`.
+    /// Иконки ищутся только в строках «Получен предмет» с известным bbox.
+    pub fn read_chat_lines_with_slots(&mut self, image: &RgbImage) -> Vec<(String, i64, bool)> {
+        let raw = self.read_chat_lines_raw(image);
+        raw.into_iter()
+            .map(|(line, rect)| {
+                if is_item_line(&line) {
+                    if let Some(rect) = rect {
+                        let m = super::slots::detect_slot_icons(image, (rect.x0, rect.y0, rect.x1, rect.y1));
+                        return (line, m.count, m.uncertain);
+                    }
+                }
+                (line, 0, false)
+            })
+            .collect()
+    }
+
     pub fn read_line(&mut self, image: &RgbImage) -> Option<String> {
         let started = Instant::now();
         let prep = preprocess_for_location(image, 3);
         let mut text = String::new();
-        match self.recognize_prepared(&prep, false) {
+        match self.recognize_line_prepared(&prep) {
             Ok(t) => {
                 self.runs += 1;
                 self.last_success = Some(Instant::now());
-                text = t;
+                text = t.text;
             }
             Err(err) => {
                 self.failures += 1;
@@ -1008,6 +1143,7 @@ impl OcrEngine {
     pub fn note_drops(&mut self, _count: usize) {}
     pub fn maintain(&mut self, _now: Option<Instant>) {}
     pub fn read_chat_lines(&mut self, _image: &RgbImage) -> Vec<String> { Vec::new() }
+    pub fn read_chat_lines_with_slots(&mut self, _image: &RgbImage) -> Vec<(String, i64, bool)> { Vec::new() }
     pub fn read_line(&mut self, _image: &RgbImage) -> Option<String> { None }
     pub fn lag_seconds(&self) -> i64 { 0 }
     pub fn metrics(&self) -> Value { serde_json::json!({"runs":0,"failures":0,"last_ms":0,"lag":0}) }
@@ -1034,5 +1170,109 @@ mod tests {
         assert_eq!(select_workers(WorkersSetting::Auto, 1, 1, 150, 5), (1, String::new()));
         assert_eq!(select_workers(WorkersSetting::Auto, 1, 5, 50, 3), (5, "дропы 3/5 с".to_string()));
         assert_eq!(select_workers(WorkersSetting::Fixed(2), 1, 5, 200, 9), (2, String::new()));
+    }
+
+    #[test]
+    fn hocr_lines_parse_bboxes_in_order() {
+        let hocr = r#"<div class='ocr_page' title='image "x.png"; bbox 0 0 700 300'>
+<span class='ocr_carea' id='block_1_1' title="bbox 0 0 700 300">
+ <p class='ocr_par' id='par_1_1' title="bbox 0 0 700 300">
+  <span class='ocr_line' id='line_1_1' title="bbox 5 10 400 24; baseline 0.01 -4; x_size 18">
+   <span class='ocrx_word' id='word_1_1' title='bbox 5 10 60 24'>22:06:42</span>
+  </span>
+  <span class='ocr_line' id='line_1_2' title="bbox 5 32 520 46; baseline 0.0 -4">
+   <span class='ocrx_word' id='word_1_2' title='bbox 5 32 60 46'>22:06:43</span>
+  </span>
+ </p>
+</span>
+</div>"#;
+        let boxes = parse_hocr_lines(hocr);
+        assert_eq!(
+            boxes,
+            vec![
+                OcrLineBox { x0: 5, y0: 10, x1: 400, y1: 24 },
+                OcrLineBox { x0: 5, y0: 32, x1: 520, y1: 46 },
+            ]
+        );
+        assert!(parse_hocr_lines("").is_empty());
+        assert!(parse_hocr_lines("<span class='ocr_line' title='bbox 1 2'>").is_empty());
+        // Координаты предобработки (scale=2, полоса с y=100) → исходный кадр.
+        assert_eq!(
+            OcrLineBox { x0: 10, y0: 20, x1: 400, y1: 60 }.to_source(2, 100),
+            OcrLineBox { x0: 5, y0: 60, x1: 200, y1: 80 }
+        );
+    }
+
+    #[test]
+    fn item_line_detection() {
+        assert!(is_item_line("22:06:42 Получен предмет: Боевой велингский термоблокатор"));
+        assert!(is_item_line("получен предмет: Белая глина"));
+        assert!(!is_item_line("22:06:30 Пещерный Гнусмас погибает."));
+        assert!(!is_item_line("22:06:40 Торговец продал: Зеленая трава"));
+        assert!(!is_item_line("22:06:42 Получено опыта: 14."));
+    }
+
+    /// Сквозная проверка на реальных скриншотах пользователя через Tesseract:
+    /// hOCR bbox строк + поиск иконок слотов. Пропускается, если рядом нет
+    /// собранного Tesseract (dist/LootTrackPortable/Tesseract-OCR).
+    #[cfg(windows)]
+    #[test]
+    fn reads_chat_slots_with_real_tesseract() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let dist = manifest.parent().unwrap().join("dist").join("LootTrackPortable");
+        if !dist.join("Tesseract-OCR").join("libtesseract-5.dll").is_file() {
+            eprintln!("пропуск: нет Tesseract в {}", dist.display());
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "loottrack_ocr_slots_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let paths = Paths::new(&dist.to_string_lossy(), Some(&tmp.to_string_lossy()));
+        let mut ocr = OcrEngine::new(&paths, "rus+eng", 2, &serde_json::json!("1"))
+            .expect("OCR с Tesseract из dist");
+        let fixture = |name: &str| {
+            let path = manifest.join("tests/fixtures/slots").join(name);
+            image::open(&path).unwrap_or_else(|e| panic!("не открыть {}: {e}", path.display())).to_rgb8()
+        };
+        // 1) Полный кадр чата: одна слотовая строка — 1 слот (Боевой велингский термоблокатор).
+        let lines1 = ocr.read_chat_lines_with_slots(&fixture("slots_chat_096dc818.png"));
+        let slot_lines: Vec<(&str, i64)> = lines1
+            .iter()
+            .filter(|(_, s, _)| *s > 0)
+            .map(|(l, s, _)| (l.as_str(), *s))
+            .collect();
+        eprintln!("096dc818 строк={} слоты={:?}", lines1.len(), slot_lines);
+        assert_eq!(slot_lines.len(), 1, "ровно одна слотовая строка: {:?}", slot_lines);
+        assert_eq!(slot_lines[0].1, 1);
+        assert!(slot_lines[0].0.to_lowercase().contains("предмет"));
+        assert!(lines1.iter().all(|(_, _, unc)| !unc), "нет неуверенных совпадений");
+        assert!(lines1.iter().filter(|(l, _, _)| l.to_lowercase().contains("термоблокатор")).all(|(_, s, _)| *s == 1),
+            "иконка именно у термоблокатора: {lines1:?}");
+        // 2) Фрагмент чата: 3 слота (Видящий истину), 1 слот (Силовая пластина), 0 (Мерцающий мох).
+        let lines2 = ocr.read_chat_lines_with_slots(&fixture("slots_chat_4eac5cfc.png"));
+        let slot_lines2: Vec<(&str, i64)> = lines2
+            .iter()
+            .filter(|(_, s, _)| *s > 0)
+            .map(|(l, s, _)| (l.as_str(), *s))
+            .collect();
+        eprintln!("4eac5cfc строк={} слоты={:?}", lines2.len(), slot_lines2);
+        let mut counts: Vec<i64> = slot_lines2.iter().map(|(_, s)| *s).collect();
+        counts.sort();
+        assert_eq!(counts, vec![1, 3], "строки: {:?}", lines2);
+        assert!(lines2.iter().all(|(_, _, unc)| !unc), "нет неуверенных: {:?}", lines2);
+        let vidyashiy = lines2.iter().find(|(l, _, _)| l.to_lowercase().contains("видящий"));
+        assert!(vidyashiy.map(|(_, s, _)| *s) == Some(3), "Видящий истину — 3 слота: {:?}", lines2);
+        let plastina = lines2.iter().find(|(l, _, _)| l.to_lowercase().contains("пластина"));
+        assert!(plastina.map(|(_, s, _)| *s) == Some(1), "Силовая пластина — 1 слот: {:?}", lines2);
+        let moh = lines2.iter().find(|(l, _, _)| l.to_lowercase().contains("мох"));
+        assert!(moh.map(|(_, s, _)| *s) == Some(0), "Мерцающий мох — 0 слотов: {:?}", lines2);
+        ocr.close();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -10,7 +10,7 @@ use chrono::{Local, Timelike};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
-use super::store::{PriceBook, TypeBook};
+use super::store::{parse_slot_key, slot_key, PriceBook, TypeBook};
 
 // ---------------------------------------------------------------------------
 // Нормализация и триграммы (data/prices.py)
@@ -230,7 +230,7 @@ impl ItemEvent {
     }
 
     pub fn to_dict(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "type": if self.resolved() { "item" } else { "item_unknown" },
             "name": self.name,
             "quantity": self.quantity,
@@ -238,7 +238,16 @@ impl ItemEvent {
             "total": self.total,
             "time": self.time,
             "location": self.location,
-        })
+        });
+        // Поле "slots" появляется только у слотовых предметов: при slots = 0
+        // формат события байт-в-байт прежний (parity с Python-эталоном).
+        let slots = parse_slot_key(&self.name).1;
+        if slots > 0 {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("slots".to_string(), json!(slots));
+            }
+        }
+        obj
     }
 }
 
@@ -409,7 +418,7 @@ impl ChatParser {
             super::trace_write("-- синхронизация чата: строки идут в зачёт не будут");
         }
         for line in lines {
-            if self.parse_line_inner(line, &mut frame, "", book).is_some() {
+            if self.parse_line_inner(line, &mut frame, "", book, 0, false).is_some() {
                 count += 1;
             }
         }
@@ -427,10 +436,22 @@ impl ChatParser {
         location: &str,
         book: &mut PriceBook,
     ) -> Vec<Event> {
+        let pairs: Vec<(String, i64, bool)> = lines.iter().map(|l| (l.clone(), 0, false)).collect();
+        self.parse_frame_slots(&pairs, location, book)
+    }
+
+    /// Разбор кадра с распознанными слотами: `(строка, слоты 0..3, неуверенно)`.
+    /// `slots = 0` и `uncertain = false` — прежнее поведение без слотов.
+    pub fn parse_frame_slots(
+        &mut self,
+        lines: &[(String, i64, bool)],
+        location: &str,
+        book: &mut PriceBook,
+    ) -> Vec<Event> {
         let mut events = Vec::new();
         let mut frame: HashMap<String, i64> = HashMap::new();
-        for line in lines {
-            if let Some(event) = self.parse_line_inner(line, &mut frame, location, book) {
+        for (line, slots, uncertain) in lines {
+            if let Some(event) = self.parse_line_inner(line, &mut frame, location, book, *slots, *uncertain) {
                 events.push(event);
             }
         }
@@ -639,6 +660,8 @@ impl ChatParser {
         frame: &mut HashMap<String, i64>,
         location: &str,
         book: &mut PriceBook,
+        slots: i64,
+        uncertain: bool,
     ) -> Option<Event> {
         if let Some((time_str, rest, from_line)) = self.match_item(line) {
             let (name, qty) = split_name(&rest);
@@ -652,18 +675,19 @@ impl ChatParser {
                 self.trace_reject(line, &format!("имя слишком короткое: {:?}", name));
                 return None;
             }
-            if let Some(reason) = self.reject_reason(&name, from_line, book) {
+            if let Some(reason) = self.reject_reason(&name, from_line, book, slots, uncertain) {
                 self.dropped += 1;
                 self.trace_reject(line, &reason);
                 return None;
             }
-            let key = format!("{}|item|{}|{}", time_str, name.to_lowercase(), qty);
+            let slots = if uncertain { 0 } else { slots.clamp(0, crate::engine::store::MAX_SLOTS) };
+            let key = format!("{}|item|{}|{}|{}|{}", time_str, name.to_lowercase(), qty, slots, uncertain);
             if !self.take(&time_str, &key, frame) {
                 let note = self.take_note.clone();
                 self.trace_reject(line, &note);
                 return None;
             }
-            let event = self.make_item(&time_str, &name, qty, location, book);
+            let event = self.make_item(&time_str, &name, qty, location, book, slots, uncertain);
             let what = format!(
                 "item {:?} x{} время={}, {}",
                 event.name, qty,
@@ -725,8 +749,16 @@ impl ChatParser {
         qty: i64,
         location: &str,
         book: &mut PriceBook,
+        slots: i64,
+        uncertain: bool,
     ) -> ItemEvent {
-        let m = self.resolve(name, book);
+        // Неуверенная иконка слота: не гадаем цену, предмет уходит в «Неизвестные»
+        // (слоты выбираются вручную при привязке).
+        let m = if uncertain {
+            Match::new(name, None, 0.0, "slot_uncertain")
+        } else {
+            self.resolve_slots(name, slots, book)
+        };
         if m.found() {
             let price = m.price.unwrap_or(0);
             ItemEvent {
@@ -740,8 +772,10 @@ impl ChatParser {
                 ratio: m.ratio,
             }
         } else {
+            // Неизвестный слотовый предмет — отдельное имя «Имя (N слота)».
+            let display = if uncertain { name.to_string() } else { slot_key(name, slots) };
             ItemEvent {
-                name: name.to_string(),
+                name: display,
                 raw_name: name.to_string(),
                 quantity: qty,
                 unit_price: None,
@@ -753,14 +787,14 @@ impl ChatParser {
         }
     }
 
-    fn resolve(&mut self, name: &str, book: &mut PriceBook) -> Match {
-        let m = book.resolve(name);
+    fn resolve_slots(&mut self, name: &str, slots: i64, book: &mut PriceBook) -> Match {
+        let m = book.resolve_slots(name, slots);
         if m.found() || !res().latin.is_match(name) {
             return m;
         }
         let t = transliterate(name);
         if t != name {
-            let alt = book.resolve(&t);
+            let alt = book.resolve_slots(&t, slots);
             if alt.found() {
                 return alt;
             }
@@ -768,8 +802,16 @@ impl ChatParser {
         m
     }
 
-    fn reject_reason(&mut self, name: &str, from_line: bool, book: &mut PriceBook) -> Option<String> {
-        if self.resolve(name, book).found() {
+    fn reject_reason(
+        &mut self,
+        name: &str,
+        from_line: bool,
+        book: &mut PriceBook,
+        slots: i64,
+        uncertain: bool,
+    ) -> Option<String> {
+        // Неуверенная иконка — не отбрасываем: предмет попадёт в «Неизвестные».
+        if uncertain || self.resolve_slots(name, slots, book).found() {
             return None;
         }
         if res().latin.is_match(name) {
@@ -994,6 +1036,18 @@ impl LocationBook {
             }
         }
         book
+    }
+
+    /// Заменяет список известных локаций (например, при переключении профиля).
+    pub fn set_known(&mut self, known: impl IntoIterator<Item = String>) {
+        self.known.clear();
+        self.index.clear();
+        for name in known {
+            if !self.index.contains_key(&Self::key(&name)) {
+                self.known.push(name.clone());
+                self.index.insert(Self::key(&name), name);
+            }
+        }
     }
 
     /// Загружает эталонный справочник локаций из `locations.db` (read-only).
@@ -1600,18 +1654,26 @@ impl SessionStats {
     pub fn bind_price(&mut self, raw_name: &str, canonical: &str, price: i64) -> i64 {
         let qty = self.unknown.remove(raw_name).unwrap_or(0);
         if qty > 0 {
-            *self.items.entry(canonical.to_string()).or_insert(0) += qty;
+            // Суффикс слотов неизвестного («Имя (2 слота)») сохраняется у цели,
+            // даже если пользователь указал базовое имя без суффикса.
+            let (raw_base, raw_slots) = parse_slot_key(raw_name);
+            let _ = raw_base;
+            let (can_base, can_slots) = parse_slot_key(canonical);
+            let slots = if raw_slots > 0 { raw_slots } else { can_slots };
+            let canonical = slot_key(&can_base, slots);
+            *self.items.entry(canonical.clone()).or_insert(0) += qty;
             self.items_value += price * qty;
             self.last_event_text = format!(
                 "{} x{} ({})",
                 canonical, qty, fmt_thousands(price * qty)
             );
-            self.relabel_event_log(raw_name, canonical, price);
+            self.relabel_event_log(raw_name, &canonical, price);
         }
         qty
     }
 
     fn relabel_event_log(&mut self, raw_name: &str, canonical: &str, price: i64) {
+        let slots = parse_slot_key(canonical).1;
         for entry in self.event_log.iter_mut() {
             let is_unknown = entry.get("type").and_then(Value::as_str) == Some("item_unknown");
             let name_matches = entry.get("name").and_then(Value::as_str) == Some(raw_name);
@@ -1622,6 +1684,9 @@ impl SessionStats {
                 obj.insert("name".to_string(), json!(canonical));
                 obj.insert("price".to_string(), json!(price));
                 obj.insert("total".to_string(), json!(qty * price));
+                if slots > 0 {
+                    obj.insert("slots".to_string(), json!(slots));
+                }
             }
         }
     }
@@ -1696,7 +1761,9 @@ impl SessionStats {
             let category = if name.is_empty() {
                 None
             } else {
-                self.types.as_ref().and_then(|t| t.lookup(name))
+                // Категория ищется по базовому имени (без суффикса слотов).
+                let base = parse_slot_key(name).0;
+                self.types.as_ref().and_then(|t| t.lookup(&base))
             };
             let category = match category {
                 Some(c) => c,
@@ -2227,5 +2294,86 @@ mod tests {
         assert_eq!(book.accept("Адамант").as_deref(), Some("Адамант"));
         assert_eq!(book.accept("Столица Варлон").as_deref(), Some("Столица Варлон"));
         assert_eq!(book.accept("Ирис").as_deref(), Some("Ирис"));
+    }
+
+    #[test]
+    fn slots_prices_fallback_unknown_and_bind_keep_slot_variant() {
+        let dir = std::env::temp_dir().join(format!(
+            "loottrack_parser_slots_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let _guard = TempDirGuard(dir.clone());
+        let prices = dir.join("prices.json");
+        std::fs::write(
+            &prices,
+            r#"{"Видящий истину": 1000, "Видящий истину (2 слота)": 2500, "Силовая пластина": 300}"#,
+        )
+        .unwrap();
+        let mut book = PriceBook::new(prices.clone(), dir.join("aliases.json"), 0.82, None, None, 50_000);
+        let mut parser = ChatParser::new();
+        let lines = vec![
+            ("10:00:01 Получен предмет: Видящий истину".to_string(), 0, false),
+            ("10:00:02 Получен предмет: Видящий истину".to_string(), 2, false),
+            ("10:00:03 Получен предмет: Видящий истину".to_string(), 1, false),
+            ("10:00:04 Получен предмет: Силовая пластина".to_string(), 3, false),
+            ("10:00:05 Получен предмет: Видящий истину".to_string(), 0, true),
+            ("10:00:06 Получен предмет: Новый клинок".to_string(), 2, false),
+        ];
+        let events = parser.parse_frame_slots(&lines, "Пещеры", &mut book);
+        assert_eq!(events.len(), 6);
+        let items: Vec<(&str, Option<i64>, i64)> = events
+            .iter()
+            .map(|e| match e {
+                Event::Item(i) => (i.name.as_str(), i.unit_price, i.total),
+                other => panic!("ожидался item, получено {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                ("Видящий истину", Some(1000), 1000),
+                ("Видящий истину (2 слота)", Some(2500), 2500),
+                ("Видящий истину (1 слот)", Some(1000), 1000),
+                ("Силовая пластина (3 слота)", Some(300), 300),
+                ("Видящий истину", None, 0),
+                ("Новый клинок (2 слота)", None, 0),
+            ]
+        );
+        // Поле "slots" в событии — только у слотовых; при 0 формат прежний.
+        assert!(events[0].to_dict().get("slots").is_none());
+        assert_eq!(events[1].to_dict()["slots"], json!(2));
+        assert_eq!(events[1].to_dict()["name"], json!("Видящий истину (2 слота)"));
+        assert_eq!(events[4].to_dict()["type"], json!("item_unknown"));
+        assert!(events[4].to_dict().get("slots").is_none());
+        assert_eq!(events[5].to_dict()["type"], json!("item_unknown"));
+        assert_eq!(events[5].to_dict()["slots"], json!(2));
+
+        let mut stats = SessionStats::new(None);
+        for e in &events {
+            stats.apply(e);
+        }
+        let snap = stats.snapshot();
+        assert_eq!(snap.items.get("Видящий истину"), Some(&1));
+        assert_eq!(snap.items.get("Видящий истину (2 слота)"), Some(&1));
+        assert_eq!(snap.items.get("Видящий истину (1 слот)"), Some(&1));
+        assert_eq!(snap.items_value, 1000 + 2500 + 1000 + 300);
+        assert_eq!(snap.unknown.get("Видящий истину"), Some(&1));
+        assert_eq!(snap.unknown.get("Новый клинок (2 слота)"), Some(&1));
+
+        // Привязка неизвестного со слотами сохраняет суффикс варианта.
+        let qty = stats.bind_price("Новый клинок (2 слота)", "Новый клинок", 5000);
+        assert_eq!(qty, 1);
+        let snap = stats.snapshot();
+        assert_eq!(snap.items.get("Новый клинок (2 слота)"), Some(&1));
+        assert!(!snap.unknown.contains_key("Новый клинок (2 слота)"));
+        // Пересчёт цен: слотовая цена, fallback и новая цена слота.
+        book.add("Видящий истину (1 слот)", 1500);
+        stats.reprice(&mut book);
+        assert_eq!(stats.items_value, 1000 + 2500 + 1500 + 300 + 5000);
     }
 }
