@@ -953,10 +953,10 @@ fn vstrip_base(_theme: Theme, summary: bool) -> El {
     let base = row()
         .w_full()
         .h(30.0)
-        .px(4.0)
+        .px(3.0)
         .items_center()
         .justify_center()
-        .gap(4.0)
+        .gap(3.0)
         .radius(8.0);
     if summary {
         // Сводные строки «ВСЕГО / В ЧАС» — тёплый золотистый акцент,
@@ -1001,7 +1001,7 @@ fn vstrip_bitmap_row(
     vstrip_base(theme, summary)
         .key(format!("vstrip-{label}"))
         .label(label)
-        .child(el().w(20.0).h(20.0).pixels(icon))
+        .child(el().w(18.0).h(18.0).pixels(icon))
         .child(text(money_short(value)).font(theme::value(theme)).color(c_text(theme)))
 }
 
@@ -1014,8 +1014,12 @@ fn vstrip_px_text_row(
     vstrip_base(theme, true)
         .key(format!("vstrip-{label}"))
         .label(label)
-        .child(el().w(20.0).h(20.0).pixels(pixels))
-        .child(text(value.to_string()).font(theme::value(theme)).color(c_text(theme)))
+        .child(el().w(18.0).h(18.0).pixels(pixels))
+        .child(
+            text(value.to_string())
+                .font(TextStyle::new(13.0, 700.0).features("'tnum' 1"))
+                .color(c_text(theme)),
+        )
 }
 
 fn vstrip_separator(_theme: Theme) -> El {
@@ -1035,8 +1039,8 @@ fn strip_view_vertical(s: &State) -> El {
         .key("root-vstrip")
         .w_full()
         .h_full()
-        .padding(10.0)
-        .gap(3.0)
+        .padding(6.0)
+        .gap(2.0)
         .radius(14.0)
         .items_center()
         .justify_center();

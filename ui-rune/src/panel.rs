@@ -3113,10 +3113,10 @@ fn settings_view(s: &State) -> El {
                 .child(
                     btn(
                         "theme-glass",
-                        "Стекло",
+                        "Glass",
                         if s.theme == Theme::Glass { GOLD } else { DIM },
                     )
-                    .help("Стеклянный HUD (по умолчанию)")
+                    .help("Glass — полупрозрачный HUD (по умолчанию)")
                     .on_press(|s: &mut State| {
                         s.theme = Theme::Glass;
                         crate::save_hud_theme("glass");
@@ -3134,7 +3134,7 @@ fn settings_view(s: &State) -> El {
                         crate::save_hud_theme("royal");
                     }),
                 ),
-            text("Стекло — полупрозрачный HUD (по умолчанию).")
+            text("Glass — полупрозрачный HUD (по умолчанию).")
                 .font(SECTION)
                 .color(DIM),
             text("Royal Quest — пергаментная таблица, крупные иконки, красная «Пауза» и зелёная «Продолжить»")
@@ -3459,14 +3459,28 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let nav = Section::ALL
         .into_iter()
         .map(|section| {
-            let active = p.section == section;
+            // «Аналитика» в панели — не раздел со старой сводкой, а кнопка
+            // открытия отдельного окна «Аналитика и история».
+            let opens_window = section == Section::Analytics;
+            let active = !opens_window && p.section == section;
+            let help = if opens_window {
+                "Открыть окно «Аналитика и история»".to_string()
+            } else {
+                format!("Открыть раздел «{}»", section.label())
+            };
             btn(
                 &format!("nav-{}", section.label()),
                 section.label(),
                 if active { GOLD } else { DIM },
             )
-            .help(format!("Открыть раздел «{}»", section.label()))
-            .on_press(move |s: &mut State| select(s, section))
+            .help(help)
+            .on_press(move |s: &mut State| {
+                if opens_window {
+                    crate::open_analytics_window();
+                } else {
+                    select(s, section);
+                }
+            })
         })
         .collect::<Vec<_>>();
 
@@ -3492,11 +3506,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(text("LOOTTRACK").font(TITLE).color(GOLD))
                 .child(el().grow(1.0))
                 .child(text(if status_text.is_empty() { "панель" } else { &status_text }).font(SECTION).color(status_color))
-                .child(
-                    small_btn("open-analytics-window", "Аналитика", GOLD)
-                        .help("Открыть отдельное окно «Аналитика и история»")
-                        .on_press(|_: &mut State| crate::open_analytics_window()),
-                )
                 .child(
                     btn("panel-close", "×", DIM)
                         .help("Закрыть панель")

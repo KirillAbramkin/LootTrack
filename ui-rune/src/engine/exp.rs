@@ -386,6 +386,9 @@ mod tests {
     #[test]
     fn skips_old_history_and_handles_spaces() {
         let mut parser = ExpParser::new();
+        // Фиксируем «текущее» время рядом со строками: иначе near_now зависит от
+        // системных часов и тест падает, когда 20:30 попадает в окно 2 часов, а 20:39 — нет.
+        parser.clock_override = Some((20, 39, 10));
         let events = parser.parse_frame(&lines(&[
             "20:39:00 Кабан погибает. Получено опыта: 70.",
             "20:39:05 Жук Носорог погибает. Получено опыта: 1 234.",
