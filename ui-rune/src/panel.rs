@@ -1526,6 +1526,15 @@ fn request_state_data(p: &mut PanelState, name: &str, data: Option<Value>) {
     }
 }
 
+/// Переключает тему HUD из настроек: сохраняет её, пересчитывает размер окна
+/// HUD (у Glass и Royal Quest разная высота компактного окна: 402/466 и 446/510)
+/// и отправляет тему движку.
+fn apply_hud_theme(s: &mut State, theme: Theme) {
+    s.theme = theme;
+    crate::save_hud_theme(theme.name());
+    crate::set_hud_size(s.theme, s.collapsed, s.scale, s.exp_hud);
+}
+
 fn btn(key: &str, label: &str, color: Color) -> El {
     el()
         .key(key)
@@ -3491,10 +3500,7 @@ fn settings_view(s: &State) -> El {
                         if s.theme == Theme::Glass { GOLD } else { DIM },
                     )
                     .help("Glass — полупрозрачный HUD (по умолчанию)")
-                    .on_press(|s: &mut State| {
-                        s.theme = Theme::Glass;
-                        crate::save_hud_theme("glass");
-                    }),
+                    .on_press(|s: &mut State| apply_hud_theme(s, Theme::Glass)),
                 )
                 .child(
                     btn(
@@ -3503,10 +3509,7 @@ fn settings_view(s: &State) -> El {
                         if s.theme == Theme::Royal { GOLD } else { DIM },
                     )
                     .help("Пергаментная таблица, глянцевые кнопки, стальная рамка")
-                    .on_press(|s: &mut State| {
-                        s.theme = Theme::Royal;
-                        crate::save_hud_theme("royal");
-                    }),
+                    .on_press(|s: &mut State| apply_hud_theme(s, Theme::Royal)),
                 ),
             text("Glass — полупрозрачный HUD (по умолчанию).")
                 .font(SECTION)
@@ -4206,6 +4209,22 @@ mod tests {
         assert_eq!(p.cfg_ocr_workers.text, "3");
         apply_settings_fields(&mut p, &json!({"engine": {}}));
         assert_eq!(p.cfg_ocr_workers.text, "auto");
+    }
+
+    #[test]
+    fn switching_hud_theme_resizes_hud_for_theme() {
+        let mut s = state();
+        s.collapsed = true;
+        s.theme = Theme::Royal;
+        apply_hud_theme(&mut s, Theme::Glass);
+        assert_eq!(s.theme, Theme::Glass);
+        assert_eq!(s.theme.name(), "glass");
+        apply_hud_theme(&mut s, Theme::Royal);
+        assert_eq!(s.theme, Theme::Royal);
+        assert_eq!(s.theme.name(), "royal");
+        // Компактные размеры тем различаются: Glass 402, Royal Quest 446 (фон 88×446).
+        assert_eq!(crate::hud::compact_size(Theme::Glass, false).1, 402.0);
+        assert_eq!(crate::hud::compact_size(Theme::Royal, false).1, 446.0);
     }
 
     #[test]
