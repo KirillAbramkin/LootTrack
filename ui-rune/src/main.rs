@@ -408,7 +408,7 @@ pub fn save_hud_ui(pinned: bool, collapsed: bool) {
     let _ = send_cmd("set_settings", Some(json!({ "values": values })));
 }
 
-/// Сохраняет тему оформления HUD (glass/royal).
+/// Сохраняет тему оформления HUD (glass/royal/opencode).
 pub fn save_hud_theme(theme: &str) {
     let theme = match theme {
         "royal" => "royal",
@@ -627,7 +627,7 @@ fn load_hud_flags(project: &str, data_dir: Option<&str>) -> (bool, bool) {    le
     (flag("pinned"), flag("collapsed"))
 }
 
-/// Тема HUD из settings.json (glass/royal; старое «fantasy» → стекло).
+/// Тема HUD из settings.json (glass/royal/opencode; старое «fantasy» → Glass).
 fn load_hud_theme(project: &str, data_dir: Option<&str>) -> theme::Theme {
     let dir = data_dir.unwrap_or(project);
     let path = std::path::Path::new(dir).join("settings.json");

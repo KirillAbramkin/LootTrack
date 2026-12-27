@@ -29,6 +29,21 @@ const GOLD: Color = Color { r: 0.91, g: 0.76, b: 0.35, a: 1.0 };
 const OK: Color = Color { r: 0.37, g: 0.82, b: 0.54, a: 1.0 };
 const WARN: Color = Color { r: 0.88, g: 0.64, b: 0.23, a: 1.0 };
 const DANGER: Color = Color { r: 0.86, g: 0.36, b: 0.36, a: 1.0 };
+// Тема HUD «OpenCode»: тёмный плоский фон чуть полупрозрачный, нейтральные
+// карточки и голубой акцент вместо золота.
+const OPENCODE_BG: Color = Color { r: 0.055, g: 0.055, b: 0.063, a: 0.88 };
+const OPENCODE_ACCENT: Color = Color { r: 0.478, g: 0.635, b: 0.969, a: 1.0 };
+const OPENCODE_TEXT: Color = Color { r: 0.93, g: 0.93, b: 0.94, a: 1.0 };
+const OPENCODE_DIM: Color = Color { r: 0.56, g: 0.56, b: 0.59, a: 1.0 };
+
+fn is_opencode(theme: Theme) -> bool {
+    theme == Theme::OpenCode
+}
+
+/// Фон корневого окна HUD: у Glass — «стекло», у OpenCode — тёмный плоский.
+fn hud_bg(theme: Theme) -> Color {
+    if is_opencode(theme) { OPENCODE_BG } else { BG }
+}
 
 const TITLE: TextStyle = TextStyle::new(11.0, 700.0).tracking(0.4);
 const LABEL: TextStyle = TextStyle::new(9.5, 600.0).tracking(0.3);
@@ -51,14 +66,14 @@ fn level_color(level: Level, theme: Theme) -> Color {
     }
 }
 
-fn c_text(_theme: Theme) -> Color {
-    TEXT
+fn c_text(theme: Theme) -> Color {
+    if is_opencode(theme) { OPENCODE_TEXT } else { TEXT }
 }
-fn c_dim(_theme: Theme) -> Color {
-    DIM
+fn c_dim(theme: Theme) -> Color {
+    if is_opencode(theme) { OPENCODE_DIM } else { DIM }
 }
-fn c_gold(_theme: Theme) -> Color {
-    GOLD
+fn c_gold(theme: Theme) -> Color {
+    if is_opencode(theme) { OPENCODE_ACCENT } else { GOLD }
 }
 fn c_ok(_theme: Theme) -> Color {
     OK
@@ -72,7 +87,7 @@ fn c_danger(_theme: Theme) -> Color {
 fn c_hover(_theme: Theme) -> Color {
     BTN_HOVER
 }
-/// Стилизует плитку/карточку в стиле «Стекло».
+/// Стилизует плитку/карточку в стиле Glass/OpenCode.
 fn plate_style(el: El, _theme: Theme) -> El {
     el.fill(CARD)
         .linear_gradient(
@@ -116,7 +131,7 @@ pub struct State {
     pub collapsed: bool,
     /// Полноэкранный эффект дорогого дропа.
     pub fx: crate::fx::FxState,
-    /// Тема оформления: стекло или Royal Quest.
+    /// Тема оформления: Glass, OpenCode или Royal Quest.
     pub theme: Theme,
     /// Масштаб интерфейса HUD и панели: 0.5–1.5 с шагом 0.1.
     pub scale: f32,
@@ -949,7 +964,7 @@ fn strip_status(s: &State) -> El {
 }
 
 /// Вертикальный компактный режим: узкая колонка — «Всего», категории, статус, кнопки и пауза.
-fn vstrip_base(_theme: Theme, summary: bool) -> El {
+fn vstrip_base(theme: Theme, summary: bool) -> El {
     let base = row()
         .w_full()
         .h(30.0)
@@ -958,22 +973,39 @@ fn vstrip_base(_theme: Theme, summary: bool) -> El {
         .justify_center()
         .gap(3.0)
         .radius(8.0);
+    let accent = OPENCODE_ACCENT;
     if summary {
-        // Сводные строки «ВСЕГО / В ЧАС» — тёплый золотистый акцент,
-        // чтобы их не путать с обычной категорией «ЗОЛОТО».
-        base.fill(Color { r: 0.96, g: 0.80, b: 0.42, a: 0.10 })
-            .linear_gradient(
-                PI,
-                [
-                    (0.0, Color { r: 0.96, g: 0.80, b: 0.42, a: 0.18 }),
-                    (1.0, Color { r: 0.96, g: 0.80, b: 0.42, a: 0.04 }),
-                ],
-            )
-            .border_gradient(
-                1.0,
-                Color { r: 0.96, g: 0.80, b: 0.42, a: 0.60 },
-                Color { r: 0.96, g: 0.80, b: 0.42, a: 0.14 },
-            )
+        // Сводные строки «ВСЕГО / В ЧАС» — акцент, чтобы их не путать с обычной
+        // категорией «ЗОЛОТО»: у Glass тёплый золотистый, у OpenCode голубой.
+        if is_opencode(theme) {
+            base.fill(Color { r: accent.r, g: accent.g, b: accent.b, a: 0.12 })
+                .border_gradient(
+                    1.0,
+                    Color { r: accent.r, g: accent.g, b: accent.b, a: 0.55 },
+                    Color { r: accent.r, g: accent.g, b: accent.b, a: 0.15 },
+                )
+        } else {
+            base.fill(Color { r: 0.96, g: 0.80, b: 0.42, a: 0.10 })
+                .linear_gradient(
+                    PI,
+                    [
+                        (0.0, Color { r: 0.96, g: 0.80, b: 0.42, a: 0.18 }),
+                        (1.0, Color { r: 0.96, g: 0.80, b: 0.42, a: 0.04 }),
+                    ],
+                )
+                .border_gradient(
+                    1.0,
+                    Color { r: 0.96, g: 0.80, b: 0.42, a: 0.60 },
+                    Color { r: 0.96, g: 0.80, b: 0.42, a: 0.14 },
+                )
+        }
+    } else if is_opencode(theme) {
+        // OpenCode: плоская карточка без «стеклянного» блика.
+        base.fill(CARD).border_gradient(
+            1.0,
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 },
+        )
     } else {
         base.fill(CARD)
             .linear_gradient(
@@ -1044,20 +1076,29 @@ fn strip_view_vertical(s: &State) -> El {
         .radius(14.0)
         .items_center()
         .justify_center();
-    let base = base.fill(BG)
-        .linear_gradient(
-            PI,
-            [
-                (0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }),
-                (0.25, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 }),
-                (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 }),
-            ],
-        )
-        .border_gradient(
+    let base = if is_opencode(theme) {
+        // OpenCode: плоский тёмный фон, тонкая ровная рамка, без блика.
+        base.fill(hud_bg(theme)).border_gradient(
             1.0,
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.38 },
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 },
-        );
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+        )
+    } else {
+        base.fill(BG)
+            .linear_gradient(
+                PI,
+                [
+                    (0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }),
+                    (0.25, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 }),
+                    (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 }),
+                ],
+            )
+            .border_gradient(
+                1.0,
+                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.38 },
+                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 },
+            )
+    };
     let mut rows = col()
         .key("vstrip-rows")
         .w_full()
@@ -1322,8 +1363,29 @@ fn hud_view(s: &State) -> El {
         .padding(10.0)
         .gap(6.0)
         .radius(18.0);
-    let base = base.fill(BG).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }), (0.25, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 })])
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.38 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 });
+    let base = if is_opencode(theme) {
+        // OpenCode: плоский тёмный фон, тонкая ровная рамка, без блика.
+        base.fill(hud_bg(theme)).border_gradient(
+            1.0,
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+        )
+    } else {
+        base.fill(BG)
+            .linear_gradient(
+                PI,
+                [
+                    (0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }),
+                    (0.25, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 }),
+                    (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 }),
+                ],
+            )
+            .border_gradient(
+                1.0,
+                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.38 },
+                Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 },
+            )
+    };
     let hero = col()
         .key("hero")
         .w_full()
@@ -1400,6 +1462,27 @@ fn hud_view(s: &State) -> El {
 mod tests {
     use super::*;
     use crate::protocol::Message;
+
+    #[test]
+    fn opencode_theme_uses_flat_dark_palette() {
+        assert!(is_opencode(Theme::OpenCode));
+        assert!(!is_opencode(Theme::Glass));
+        assert_eq!(hud_bg(Theme::OpenCode), OPENCODE_BG);
+        assert_eq!(hud_bg(Theme::Glass), BG);
+        assert_eq!(c_gold(Theme::OpenCode), OPENCODE_ACCENT);
+        assert_eq!(c_gold(Theme::Glass), GOLD);
+        assert_eq!(c_text(Theme::OpenCode), OPENCODE_TEXT);
+        assert_eq!(c_dim(Theme::OpenCode), OPENCODE_DIM);
+        assert!(OPENCODE_BG.a < 1.0, "фон OpenCode чуть полупрозрачный");
+        assert_eq!(Theme::from_name("opencode"), Theme::OpenCode);
+        // Компактный OpenCode собирается (сводные строки с голубым акцентом).
+        let mut s = State::default();
+        s.theme = Theme::OpenCode;
+        s.collapsed = true;
+        s.stats.total = 1_284_500;
+        s.stats.rate = 185_000;
+        assert!(strip_view_vertical(&s).key_ref().is_some());
+    }
 
     #[test]
     fn ocr_warning_threshold() {
@@ -1558,7 +1641,7 @@ mod tests {
     fn hud_view_with_exp_hud_builds_for_all_themes() {
         use crate::theme::Theme;
 
-        for theme in [Theme::Glass, Theme::Royal] {
+        for theme in [Theme::Glass, Theme::Royal, Theme::OpenCode] {
             for collapsed in [false, true] {
                 for exp_hud in [false, true] {
                     let s = State {
@@ -1626,7 +1709,7 @@ mod tests {
         assert_eq!(modal.key_ref(), Some("session-overlay"));
 
         // Все темы и оба режима HUD собирают view с кнопкой «Предметы».
-        for theme in [Theme::Glass, Theme::Royal] {
+        for theme in [Theme::Glass, Theme::Royal, Theme::OpenCode] {
             for collapsed in [false, true] {
                 let s = State { theme, collapsed, ..State::default() };
                 let root = hud_view(&s);

@@ -11,14 +11,16 @@ use serde_json::{Value, json};
 
 use crate::hud::{self, State};
 
-const AW_BG: Color = Color { r: 0.05, g: 0.055, b: 0.07, a: 0.96 };
-const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 };
-const TEXT: Color = Color { r: 0.90, g: 0.91, b: 0.93, a: 1.0 };
-const DIM: Color = Color { r: 0.58, g: 0.61, b: 0.66, a: 1.0 };
-const GOLD: Color = Color { r: 0.91, g: 0.76, b: 0.35, a: 1.0 };
-const DANGER: Color = Color { r: 0.86, g: 0.36, b: 0.36, a: 1.0 };
-const BTN_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 };
-const TRACK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 };
+// Палитра окна аналитики в стиле OpenCode: тёмный плоский фон, нейтральные
+// поверхности, белый акцент, без «стеклянных» градиентов.
+const AW_BG: Color = Color { r: 0.071, g: 0.071, b: 0.078, a: 1.0 };
+const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.045 };
+const TEXT: Color = Color { r: 0.925, g: 0.925, b: 0.935, a: 1.0 };
+const DIM: Color = Color { r: 0.545, g: 0.545, b: 0.575, a: 1.0 };
+const GOLD: Color = Color { r: 0.949, g: 0.949, b: 0.957, a: 1.0 };
+const DANGER: Color = Color { r: 0.89, g: 0.33, b: 0.30, a: 1.0 };
+const BTN_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
+const TRACK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 
 const TITLE: TextStyle = TextStyle::new(15.0, 700.0);
 const SECTION: TextStyle = TextStyle::new(10.5, 600.0);
@@ -548,8 +550,8 @@ fn panel_card(key: &str, title: &str, children: Vec<El>) -> El {
         .gap(8.0)
         .padding(10.0)
         .radius(10.0)
-        .fill(CARD).linear_gradient(std::f32::consts::PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.05 })
+        .fill(CARD)
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .child(section_title(title));
     for child in children {
         card.push_child(child);
@@ -567,8 +569,8 @@ fn btn(key: &str, label: &str, color: Color) -> El {
         .h(28.0)
         .padding(8.0)
         .radius(9.0)
-        .fill(CARD).linear_gradient(std::f32::consts::PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.20 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.04 })
+        .fill(CARD)
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .hover(BTN_HOVER)
         .child(text(label.to_string()).font(SECTION).color(color))
 }
@@ -591,8 +593,8 @@ fn trunc_btn(key: &str, label: &str, width: f32, color: Color) -> El {
         .padding(5.0)
         .items_center()
         .radius(7.0)
-        .fill(CARD).linear_gradient(std::f32::consts::PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.20 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.04 })
+        .fill(CARD)
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .hover(BTN_HOVER)
         .child(
             text(label.to_string())
@@ -677,8 +679,8 @@ fn kpi_card(key: &str, label: &str, value: String, color: Color) -> El {
         .gap(2.0)
         .padding(8.0)
         .radius(8.0)
-        .fill(CARD).linear_gradient(std::f32::consts::PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.03 })
+        .fill(CARD)
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .child(text(label.to_string()).font(SECTION).color(DIM))
         .child(text(value).font(BODY).color(color).truncate().help(label.to_string()))
 }
@@ -1053,8 +1055,8 @@ fn view_inner(s: &State) -> El {
         .padding(14.0)
         .gap(10.0)
         .radius(18.0)
-        .fill(AW_BG).linear_gradient(std::f32::consts::PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }), (0.25, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 })])
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.38 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 })
+        .fill(AW_BG)
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .on_drag(|_: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::drag_analytics_window(*d));
 
     let mut header = row()
@@ -1185,8 +1187,8 @@ fn view_inner(s: &State) -> El {
             .gap(4.0)
             .padding(10.0)
             .radius(8.0)
-            .fill(CARD).linear_gradient(std::f32::consts::PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
-            .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.16 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.04 })
+            .fill(CARD)
+            .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
             .child(text(format!(
                 "ФИЛЬТР ПО ЛОКАЦИИ · {} {}",
                 plural(w.location_options.len() as i64, "локация", "локации", "локаций"),

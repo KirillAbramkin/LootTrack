@@ -1,5 +1,6 @@
-//! Темы оформления HUD: «стекло» (по умолчанию) и «Royal Quest»
-//! (пергаментная таблица, глянцевые кнопки, тёмно-синие рамки).
+//! Темы оформления HUD: «Glass» (по умолчанию), «Royal Quest» (пергаментная
+//! таблица, глянцевые кнопки, тёмно-синие рамки) и «OpenCode» (тёмный плоский
+//! HUD в стиле OpenCode, чуть полупрозрачный).
 
 use rune::tok::{Family, TextStyle};
 use rune::Color;
@@ -8,12 +9,14 @@ use rune::Color;
 pub enum Theme {
     Glass,
     Royal,
+    OpenCode,
 }
 
 impl Theme {
     pub fn from_name(name: &str) -> Self {
         match name {
             "royal" => Theme::Royal,
+            "opencode" | "open-code" => Theme::OpenCode,
             _ => Theme::Glass,
         }
     }
@@ -22,6 +25,7 @@ impl Theme {
         match self {
             Theme::Glass => "glass",
             Theme::Royal => "royal",
+            Theme::OpenCode => "opencode",
         }
     }
 
@@ -57,21 +61,21 @@ pub const R_MUTED: Color = Color { r: 0.180, g: 0.129, b: 0.067, a: 0.38 };
 
 pub fn title(theme: Theme) -> TextStyle {
     match theme {
-        Theme::Glass => TextStyle::new(11.0, 700.0).tracking(0.4),
+        Theme::Glass | Theme::OpenCode => TextStyle::new(11.0, 700.0).tracking(0.4),
         Theme::Royal => TextStyle::new(13.0, 700.0).tracking(1.6).family(ROYAL_SERIF),
     }
 }
 
 pub fn label(theme: Theme) -> TextStyle {
     match theme {
-        Theme::Glass => TextStyle::new(9.5, 600.0).tracking(0.3),
+        Theme::Glass | Theme::OpenCode => TextStyle::new(9.5, 600.0).tracking(0.3),
         Theme::Royal => TextStyle::new(10.0, 600.0).tracking(1.0).family(ROYAL_SERIF),
     }
 }
 
 pub fn hero(theme: Theme) -> TextStyle {
     match theme {
-        Theme::Glass => TextStyle::new(36.0, 700.0)
+        Theme::Glass | Theme::OpenCode => TextStyle::new(36.0, 700.0)
             .tracking(-0.6)
             .features("'tnum' 1"),
         Theme::Royal => TextStyle::new(38.0, 700.0)
@@ -83,28 +87,28 @@ pub fn hero(theme: Theme) -> TextStyle {
 
 pub fn tiny(theme: Theme) -> TextStyle {
     match theme {
-        Theme::Glass => TextStyle::new(9.0, 600.0),
+        Theme::Glass | Theme::OpenCode => TextStyle::new(9.0, 600.0),
         Theme::Royal => TextStyle::new(9.5, 600.0).tracking(0.5).family(ROYAL_SERIF),
     }
 }
 
 pub fn section(theme: Theme) -> TextStyle {
     match theme {
-        Theme::Glass => TextStyle::new(10.5, 600.0),
+        Theme::Glass | Theme::OpenCode => TextStyle::new(10.5, 600.0),
         Theme::Royal => TextStyle::new(11.0, 600.0).tracking(0.3).family(ROYAL_SERIF),
     }
 }
 
 pub fn body(theme: Theme) -> TextStyle {
     match theme {
-        Theme::Glass => TextStyle::new(12.0, 500.0),
+        Theme::Glass | Theme::OpenCode => TextStyle::new(12.0, 500.0),
         Theme::Royal => TextStyle::new(12.5, 600.0).tracking(0.8).family(ROYAL_SERIF),
     }
 }
 
 pub fn value(theme: Theme) -> TextStyle {
     match theme {
-        Theme::Glass => TextStyle::new(15.0, 600.0).features("'tnum' 1"),
+        Theme::Glass | Theme::OpenCode => TextStyle::new(15.0, 600.0).features("'tnum' 1"),
         Theme::Royal => TextStyle::new(15.5, 700.0)
             .family(ROYAL_SERIF)
             .features("'tnum' 1"),
@@ -113,7 +117,7 @@ pub fn value(theme: Theme) -> TextStyle {
 
 pub fn stat_value(theme: Theme) -> TextStyle {
     match theme {
-        Theme::Glass => TextStyle::new(17.0, 600.0).features("'tnum' 1"),
+        Theme::Glass | Theme::OpenCode => TextStyle::new(17.0, 600.0).features("'tnum' 1"),
         Theme::Royal => TextStyle::new(18.0, 700.0)
             .family(ROYAL_SERIF)
             .features("'tnum' 1"),
@@ -122,7 +126,7 @@ pub fn stat_value(theme: Theme) -> TextStyle {
 
 pub fn compact(theme: Theme) -> TextStyle {
     match theme {
-        Theme::Glass => TextStyle::new(20.0, 700.0).features("'tnum' 1"),
+        Theme::Glass | Theme::OpenCode => TextStyle::new(20.0, 700.0).features("'tnum' 1"),
         Theme::Royal => TextStyle::new(20.0, 700.0)
             .family(ROYAL_SERIF)
             .features("'tnum' 1"),
@@ -182,7 +186,7 @@ mod tests {
     #[test]
     fn theme_names_roundtrip() {
         assert_eq!(Theme::from_name("glass"), Theme::Glass);
-        // Удалённая тема «Фэнтези» и неизвестные имена открываются как «Стекло».
+        // Удалённая тема «Фэнтези» и неизвестные имена открываются как Glass.
         assert_eq!(Theme::from_name("fantasy"), Theme::Glass);
         assert_eq!(Theme::from_name("royal"), Theme::Royal);
         assert_eq!(Theme::from_name("unknown"), Theme::Glass);
@@ -190,5 +194,10 @@ mod tests {
         assert_eq!(Theme::Royal.name(), "royal");
         assert!(Theme::Royal.is_royal());
         assert!(!Theme::Glass.is_royal());
+        assert_eq!(Theme::from_name("opencode"), Theme::OpenCode);
+        assert_eq!(Theme::from_name("open-code"), Theme::OpenCode);
+        assert_eq!(Theme::OpenCode.name(), "opencode");
+        assert!(!Theme::OpenCode.is_royal());
+        assert_eq!(Theme::from_name(Theme::OpenCode.name()), Theme::OpenCode);
     }
 }

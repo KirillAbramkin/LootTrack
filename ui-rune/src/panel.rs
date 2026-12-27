@@ -7,7 +7,6 @@
 //! после любой мутации.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f32::consts::PI;
 
 use rune::tok::TextStyle;
 use rune::{Color, Cx, El, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
@@ -3855,7 +3854,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .gap(8.0)
                 .padding(12.0)
                 .radius(8.0)
-                .fill(Color { r: 0.2, g: 0.16, b: 0.08, a: 1.0 })
+                .fill(Color { r: 0.15, g: 0.15, b: 0.16, a: 1.0 })
+                .border_gradient(
+                    1.0,
+                    Color { r: 1.0, g: 1.0, b: 1.0, a: 12.0 / 255.0 },
+                    Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 },
+                )
                 .child(text(confirm.question.clone()).font(BODY).color(TEXT))
                 .child(
                     row()
