@@ -1,7 +1,9 @@
 ﻿//! Внешний вид HUD: темп в час, золото, трофеи и кнопки разделов.
 
+use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use rune::tok::TextStyle;
 use rune::{Color, Cx, El, IconSource, OwnedIcon, Tx, col, el, icon, row, text, TextEdit};
@@ -121,12 +123,27 @@ impl Level {
     }
 }
 
+/// Лимит очереди анимаций дропа: при переполнении новый дроп перебивает текущую.
+pub const FX_QUEUE_LIMIT: usize = 20;
+
+/// Отложенная анимация дропа (очередь HUD, независимая от очереди звуков движка).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropFx {
+    pub name: String,
+    pub total: i64,
+    pub kind: String,
+}
+
 pub struct State {
     pub stats: Stats,
     pub status: String,
     pub status_level: Level,
     pub notice: String,
     pub drops: Vec<(String, i64)>,
+    /// Очередь анимаций дропа (FIFO, без схлопывания одинаковых, лимит 20).
+    pub fx_queue: VecDeque<DropFx>,
+    /// До какого момента проигрывается текущая анимация (для очереди).
+    pub fx_until: Option<Instant>,
     /// Позиция HUD закреплена (замок в шапке).
     pub pinned: bool,
     /// HUD свёрнут в компактную строку.
@@ -164,6 +181,8 @@ impl Default for State {
             status_level: Level::Info,
             notice: String::new(),
             drops: Vec::new(),
+            fx_queue: VecDeque::new(),
+            fx_until: None,
             pinned: false,
             collapsed: false,
             fx: crate::fx::FxState::default(),
@@ -195,6 +214,56 @@ fn exp_hud_from_engine(engine: &serde_json::Value) -> Option<bool> {
 }
 
 impl State {
+    /// Идёт ли сейчас анимация дропа (её окно/время ещё не закончились).
+    fn fx_active_now(&self) -> bool {
+        self.fx_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Кладёт анимацию дропа в очередь (FIFO). Если анимация сейчас не идёт —
+    /// запускает сразу; при переполнении очереди (20) новый дроп перебивает текущую.
+    fn enqueue_drop_fx(&mut self, name: &str, total: i64, kind: &str) {
+        if self.fx_active_now() {
+            if self.fx_queue.len() >= FX_QUEUE_LIMIT {
+                self.fx_queue.clear();
+                self.start_drop_fx(name, total, kind, true);
+            } else {
+                self.fx_queue.push_back(DropFx {
+                    name: name.to_string(),
+                    total,
+                    kind: kind.to_string(),
+                });
+            }
+        } else {
+            self.start_drop_fx(name, total, kind, false);
+        }
+    }
+
+    fn start_drop_fx(&mut self, name: &str, total: i64, kind: &str, replace: bool) {
+        if self.fx.trigger(name, total, kind) {
+            let ms = self.fx.active_ms.max(500);
+            self.fx_until = Some(Instant::now() + Duration::from_millis(ms));
+            if replace {
+                crate::show_fx_replace(ms);
+            } else {
+                crate::show_fx(ms);
+            }
+        }
+    }
+
+    /// Запускает следующую анимацию из очереди (вызывается из fx_loop по
+    /// окончании текущей). Возвращает её длительность в мс, если запустилась.
+    pub fn start_next_queued_fx(&mut self) -> Option<u64> {
+        while let Some(next) = self.fx_queue.pop_front() {
+            if self.fx.trigger(&next.name, next.total, &next.kind) {
+                let ms = self.fx.active_ms.max(500);
+                self.fx_until = Some(Instant::now() + Duration::from_millis(ms));
+                return Some(ms);
+            }
+        }
+        self.fx_until = None;
+        None
+    }
+
     pub fn apply(&mut self, message: crate::protocol::Message) {
         use crate::protocol::Message;
         match message {
@@ -257,9 +326,7 @@ impl State {
                 }
                 let kind = animation.to_ascii_lowercase();
                 if !kind.is_empty() && kind != "none" {
-                    if self.fx.trigger(&name, total, &kind) {
-                        crate::show_fx(self.fx.active_ms);
-                    }
+                    self.enqueue_drop_fx(&name, total, &kind);
                 }
             }
             Message::SessionSaved(file) => {
@@ -1481,6 +1548,49 @@ mod tests {
 
         state.apply(Message::Stats(Stats { paused: true, window_found: true, ..Stats::default() }));
         assert_eq!(state.status, "пауза");
+    }
+
+    #[test]
+    fn drop_animations_are_queued_fifo_with_limit_20() {
+        let mut st = State::default();
+        let mut drop_item = |st: &mut State, name: &str, anim: &str| {
+            st.apply(Message::Drop {
+                name: name.to_string(),
+                total: 1000,
+                threshold: 0,
+                animation: anim.to_string(),
+            });
+        };
+        // Первый дроп при простое запускается сразу.
+        drop_item(&mut st, "first", "cards");
+        assert!(st.fx_queue.is_empty());
+        assert!(st.fx_until.is_some());
+        // Следующие — в очередь FIFO, одинаковые подряд не схлопываются.
+        drop_item(&mut st, "second", "coins");
+        drop_item(&mut st, "second", "coins");
+        drop_item(&mut st, "third", "rings");
+        drop_item(&mut st, "noanim", "none");
+        let names: Vec<&str> = st.fx_queue.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["second", "second", "third"]);
+        // Добираем очередь до лимита 20.
+        for i in st.fx_queue.len()..FX_QUEUE_LIMIT {
+            drop_item(&mut st, &format!("q{i}"), "coins");
+        }
+        assert_eq!(st.fx_queue.len(), FX_QUEUE_LIMIT);
+        // Переполнение: 21-й дроп перебивает — очередь очищается, анимация стартует сразу.
+        drop_item(&mut st, "overflow", "cards");
+        assert!(st.fx_queue.is_empty());
+        assert!(st.fx_until.is_some());
+        // По окончании текущей запускается следующая по порядку.
+        drop_item(&mut st, "after1", "coins");
+        drop_item(&mut st, "after2", "rings");
+        assert_eq!(st.fx_queue.len(), 2);
+        assert!(st.start_next_queued_fx().is_some());
+        assert_eq!(st.fx_queue.len(), 1);
+        assert_eq!(st.fx_queue.front().map(|d| d.name.as_str()), Some("after2"));
+        assert!(st.start_next_queued_fx().is_some());
+        assert!(st.start_next_queued_fx().is_none());
+        assert!(st.fx_until.is_none());
     }
 
     #[test]

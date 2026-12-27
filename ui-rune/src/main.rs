@@ -563,15 +563,25 @@ fn resize_window_title(title: &str, base_w: f32, base_h: f32, scale: f32) -> boo
 
 /// Переключает размер окна HUD с учётом масштаба, DPI Windows и показа строк опыта.
 pub fn set_hud_size(theme: theme::Theme, collapsed: bool, scale: f32, exp_hud: bool) {
-    let (base_w, base_h) = hud_base_size(theme, collapsed, exp_hud);
-    let scale = hud::clamp_scale(scale);
-    #[cfg(windows)]
-    if resize_window_title("LootTrack", base_w, base_h, scale) {
+    // В unit-тестах не трогаем окна: SetWindowPos по заголовку «LootTrack» мог бы
+    // переставить размер реально запущенного HUD пользователя во время `cargo test`.
+    #[cfg(test)]
+    {
+        let _ = (theme, collapsed, scale, exp_hud);
         return;
     }
-    let Ok(guard) = MAIN_WINDOW.lock() else { return };
-    if let Some(window) = guard.as_ref() {
-        window.resize_instant((base_w * scale, base_h * scale));
+    #[cfg(not(test))]
+    {
+        let (base_w, base_h) = hud_base_size(theme, collapsed, exp_hud);
+        let scale = hud::clamp_scale(scale);
+        #[cfg(windows)]
+        if resize_window_title("LootTrack", base_w, base_h, scale) {
+            return;
+        }
+        let Ok(guard) = MAIN_WINDOW.lock() else { return };
+        if let Some(window) = guard.as_ref() {
+            window.resize_instant((base_w * scale, base_h * scale));
+        }
     }
 }
 
@@ -1080,15 +1090,29 @@ fn open_explorer(path: &str, select: bool) {
 }
 
 fn show_fx(duration_ms: u64) {
+    show_fx_impl(duration_ms, false);
+}
+
+/// Запускает эффект дропа немедленно, перебивая текущую анимацию: дедлайн
+/// заменяется новым (используется при переполнении очереди анимаций).
+pub fn show_fx_replace(duration_ms: u64) {
+    show_fx_impl(duration_ms, true);
+}
+
+fn show_fx_impl(duration_ms: u64, replace: bool) {
     let deadline = std::time::Instant::now()
         + std::time::Duration::from_millis(duration_ms.max(500));
     let mut guard = FX_DEADLINE.lock().unwrap_or_else(|err| err.into_inner());
     let was_active = guard.is_some();
-    *guard = Some(match *guard {
-        Some(old) if old > deadline => old,
-        _ => deadline,
-    });
-    if !was_active {
+    *guard = if replace {
+        Some(deadline)
+    } else {
+        Some(match *guard {
+            Some(old) if old > deadline => old,
+            _ => deadline,
+        })
+    };
+    if !was_active || replace {
         FX_ACTIVE.store(true, Ordering::Relaxed);
         // Окно эффекта создаётся лениво при первом дропе: в простое полноэкранная
         // поверхность (3440×1440) не держит GPU-память.
@@ -1103,6 +1127,11 @@ fn show_fx(duration_ms: u64) {
         }
         FX_WAKE.notify_all();
     }
+}
+
+/// Установлен ли текущий дедлайн эффекта (новая анимация уже запущена).
+fn fx_deadline_set() -> bool {
+    FX_DEADLINE.lock().map(|guard| guard.is_some()).unwrap_or(false)
 }
 
 /// Применяет настройки эффекта без перезапуска.
@@ -1244,23 +1273,45 @@ fn fx_loop(handle: AppHandle<State>) {
         handle.update(|s: &mut State, _| {
             s.fx.frame = s.fx.frame.wrapping_add(1);
         });
-        let finished = {
+        // Текущая анимация доиграла? Сразу запускаем следующую из очереди HUD
+        // (очередь анимаций независима от очереди звуков движка).
+        let due = {
             let mut guard = FX_DEADLINE.lock().unwrap_or_else(|err| err.into_inner());
-            let due = guard.map_or(false, |deadline| std::time::Instant::now() >= deadline);
-            if due {
-                *guard = None;
+            match *guard {
+                Some(deadline) if std::time::Instant::now() >= deadline => {
+                    *guard = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if due {
+            let (tx, rx) = mpsc::channel();
+            handle.update(move |s: &mut State, _| {
+                // Если новый дроп уже запустил эффект сам (show_fx выставил свежий
+                // дедлайн), очередь не трогаем.
+                let started = if fx_deadline_set() { None } else { s.start_next_queued_fx() };
+                let _ = tx.send(started);
+            });
+            let next_ms = rx.recv_timeout(std::time::Duration::from_secs(1)).ok().flatten();
+            let mut guard = FX_DEADLINE.lock().unwrap_or_else(|err| err.into_inner());
+            if guard.is_some() {
+                // Уже запущен новый дроп — оставляем его дедлайн.
+            } else if let Some(ms) = next_ms {
+                *guard = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
+                FX_ACTIVE.store(true, Ordering::Relaxed);
+                FX_WAKE.notify_all();
+            } else {
                 FX_ACTIVE.store(false, Ordering::Relaxed);
-                // Закрываем окно под тем же мьютексом: следующий дроп создаст
-                // его заново, а в простое поверхность не держит GPU-память.
+                // Закрываем окно: следующий дроп создаст его заново, а в простое
+                // поверхность не держит GPU-память.
                 if let Ok(mut fx) = FX.lock() {
                     if let Some(window) = fx.take() {
                         window.close();
                     }
                 }
             }
-            due
-        };
-        let _ = finished;
+        }
     });
 }
 
