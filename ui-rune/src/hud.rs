@@ -21,6 +21,21 @@ pub const COMPACT_WIDTH: f32 = 88.0;
 pub const COMPACT_HEIGHT: f32 = 402.0;
 /// Высота компактного HUD при включённых строках опыта (465 px + 1 px запаса).
 pub const COMPACT_EXP_HEIGHT: f32 = 466.0;
+/// Компактный Royal Quest: свой фон `royal_frame_compact_vertical` 88×446/510 —
+/// размеры окна остаются прежними.
+pub const ROYAL_COMPACT_HEIGHT: f32 = 446.0;
+pub const ROYAL_COMPACT_EXP_HEIGHT: f32 = 510.0;
+
+/// Размер компактного окна HUD с учётом темы: у Glass — 402/466 (без «ONLINE»),
+/// у Royal Quest — 446/510 (под его фоновый PNG).
+pub fn compact_size(theme: Theme, exp_hud: bool) -> (f32, f32) {
+    match (theme, exp_hud) {
+        (Theme::Royal, true) => (COMPACT_WIDTH, ROYAL_COMPACT_EXP_HEIGHT),
+        (Theme::Royal, false) => (COMPACT_WIDTH, ROYAL_COMPACT_HEIGHT),
+        (_, true) => (COMPACT_WIDTH, COMPACT_EXP_HEIGHT),
+        (_, false) => (COMPACT_WIDTH, COMPACT_HEIGHT),
+    }
+}
 
 const BG: Color = Color { r: 0.05, g: 0.055, b: 0.07, a: 0.62 };
 const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 };
@@ -188,7 +203,7 @@ impl State {
                 let exp_hud = self.stats.exp_hud;
                 if exp_hud != self.exp_hud {
                     self.exp_hud = exp_hud;
-                    crate::set_hud_size(self.collapsed, self.scale, self.exp_hud);
+                    crate::set_hud_size(self.theme, self.collapsed, self.scale, self.exp_hud);
                 }
                 // Открытая модалка «Текущая сессия» живёт на каждом новом снимке;
                 // просмотр сохранённой сессии не перезаписываем.
@@ -281,7 +296,7 @@ impl State {
                         }
                     }
                     if resized {
-                        crate::set_hud_size(self.collapsed, self.scale, self.exp_hud);
+                        crate::set_hud_size(self.theme, self.collapsed, self.scale, self.exp_hud);
                     }
                 }
             }
@@ -733,7 +748,7 @@ pub fn format_money_input(edit: &mut TextEdit) {
 
 pub(crate) fn toggle_collapse(s: &mut crate::hud::State) {
     s.collapsed = !s.collapsed;
-    crate::set_hud_size(s.collapsed, s.scale, s.exp_hud);
+    crate::set_hud_size(s.theme, s.collapsed, s.scale, s.exp_hud);
     crate::save_hud_ui(s.pinned, s.collapsed);
 }
 

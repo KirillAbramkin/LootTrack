@@ -3102,7 +3102,7 @@ fn apply_scale(s: &mut State, scale: f32) {
     let scale = crate::hud::clamp_scale(scale);
     s.scale = scale;
     crate::save_hud_scale(scale);
-    crate::set_hud_size(s.collapsed, scale, s.exp_hud);
+    crate::set_hud_size(s.theme, s.collapsed, scale, s.exp_hud);
     crate::set_panel_scale(scale);
 }
 

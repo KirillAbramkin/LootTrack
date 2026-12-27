@@ -455,12 +455,10 @@ fn load_hud_scale(project: &str, data_dir: Option<&str>) -> f32 {
 
 /// Базовый (при масштабе 1.0) размер окна HUD: обычный или компактный вертикальный.
 /// При показе опыта (`exp_hud`) окно выше на две строки «ОПЫТ»/«ОПЫТ В ЧАС».
-fn hud_base_size(collapsed: bool, exp_hud: bool) -> (f32, f32) {
+/// Компактный размер зависит от темы: Glass 402/466, Royal Quest 446/510.
+fn hud_base_size(theme: theme::Theme, collapsed: bool, exp_hud: bool) -> (f32, f32) {
     if collapsed {
-        (
-            hud::COMPACT_WIDTH,
-            if exp_hud { hud::COMPACT_EXP_HEIGHT } else { hud::COMPACT_HEIGHT },
-        )
+        hud::compact_size(theme, exp_hud)
     } else {
         (hud::WIDTH, if exp_hud { hud::EXP_HEIGHT } else { hud::HEIGHT })
     }
@@ -564,8 +562,8 @@ fn resize_window_title(title: &str, base_w: f32, base_h: f32, scale: f32) -> boo
 }
 
 /// Переключает размер окна HUD с учётом масштаба, DPI Windows и показа строк опыта.
-pub fn set_hud_size(collapsed: bool, scale: f32, exp_hud: bool) {
-    let (base_w, base_h) = hud_base_size(collapsed, exp_hud);
+pub fn set_hud_size(theme: theme::Theme, collapsed: bool, scale: f32, exp_hud: bool) {
+    let (base_w, base_h) = hud_base_size(theme, collapsed, exp_hud);
     let scale = hud::clamp_scale(scale);
     #[cfg(windows)]
     if resize_window_title("LootTrack", base_w, base_h, scale) {
@@ -1942,11 +1940,11 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
         None => args.position,
     };
     let max_hud_x = (vs_x + vs_w as i32 - hud_width.ceil() as i32).max(vs_x);
-    let (_, hud_base_height) = hud_base_size(collapsed, exp_hud);
+    let (_, hud_base_height) = hud_base_size(hud_theme, collapsed, exp_hud);
     let max_hud_y = (vs_y + vs_h as i32 - (hud_base_height * hud_scale).ceil() as i32).max(vs_y);
     let hud_x = start.0.clamp(vs_x, max_hud_x);
     let hud_y = start.1.clamp(vs_y, max_hud_y);
-    let (init_w, init_h) = hud_base_size(collapsed, exp_hud);
+    let (init_w, init_h) = hud_base_size(hud_theme, collapsed, exp_hud);
     let init_size = (init_w * hud_scale, init_h * hud_scale);
     let mut app = App::new(spec(init_size))
         .window_options(
@@ -2006,7 +2004,7 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
             std::thread::spawn(move || {
                 for delay in [250u64, 700, 1400] {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
-                    set_hud_size(collapsed, hud_scale, exp_hud);
+                    set_hud_size(hud_theme, collapsed, hud_scale, exp_hud);
                 }
             });
             if with_tray {
@@ -2583,12 +2581,20 @@ mod tests {
 
     #[test]
     fn hud_base_size_is_vertical_only() {
-        assert_eq!(hud_base_size(false, false), (hud::WIDTH, hud::HEIGHT));
-        assert_eq!(hud_base_size(true, false), (hud::COMPACT_WIDTH, hud::COMPACT_HEIGHT));
-        assert_eq!(hud_base_size(false, false), (360.0, 570.0));
-        assert_eq!(hud_base_size(true, false), (88.0, 402.0));
-        assert_eq!(hud_base_size(false, true), (360.0, 640.0));
-        assert_eq!(hud_base_size(true, true), (88.0, 466.0));
+        let g = theme::Theme::Glass;
+        let r = theme::Theme::Royal;
+        assert_eq!(hud_base_size(g, false, false), (hud::WIDTH, hud::HEIGHT));
+        assert_eq!(hud_base_size(g, true, false), (hud::COMPACT_WIDTH, hud::COMPACT_HEIGHT));
+        assert_eq!(hud_base_size(g, false, false), (360.0, 570.0));
+        assert_eq!(hud_base_size(g, true, false), (88.0, 402.0));
+        assert_eq!(hud_base_size(g, false, true), (360.0, 640.0));
+        assert_eq!(hud_base_size(g, true, true), (88.0, 466.0));
+        // Royal Quest compact сохраняет свои 88×446 / 88×510 (фон 88×446/510).
+        assert_eq!(hud_base_size(r, false, false), (360.0, 570.0));
+        assert_eq!(hud_base_size(r, true, false), (88.0, 446.0));
+        assert_eq!(hud_base_size(r, true, true), (88.0, 510.0));
+        assert_eq!(hud::compact_size(r, false), (88.0, 446.0));
+        assert_eq!(hud::compact_size(g, true), (88.0, 466.0));
     }
 
     #[test]
