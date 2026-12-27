@@ -914,7 +914,7 @@ struct RefLocation {
 
 /// Ключ для сравнения с эталоном: нижний регистр, ё→е, латинские двойники →
 /// кириллица, пунктуация → пробел, пробелы схлопнуты.
-fn loose_location_key(name: &str) -> String {
+pub(crate) fn loose_location_key(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
         let lc = ch.to_lowercase().next().unwrap_or(ch);

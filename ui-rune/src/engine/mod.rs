@@ -572,29 +572,29 @@ impl Engine {
     }
 
     /// Минимальное активное время в локации, прежде чем сменить её с сохранением
-/// отдельной сессии (защита от кратковременных ошибок OCR локации).
-const LOCATION_SPLIT_MIN_SECONDS: i64 = 10;
+    /// отдельной сессии (защита от кратковременных ошибок OCR локации).
+    const LOCATION_SPLIT_MIN_SECONDS: i64 = 10;
 
-/// Нужно ли завершить текущую сессию отдельной записью при смене локации.
-/// Мирные локации и «Неизвестно» не считаются локациями фарма.
-pub(crate) fn should_split_location(
-    prev: &str,
-    next: &str,
-    active_seconds: i64,
-    excluded: &std::collections::HashSet<String>,
-) -> bool {
-    let prev = prev.trim();
-    let next = next.trim();
-    if prev.is_empty() || next.is_empty() || prev == next || prev == UNKNOWN_LOCATION {
-        return false;
+    /// Нужно ли завершить текущую сессию отдельной записью при смене локации.
+    /// Мирные локации и «Неизвестно» не считаются локациями фарма.
+    pub(crate) fn should_split_location(
+        prev: &str,
+        next: &str,
+        active_seconds: i64,
+        excluded: &std::collections::HashSet<String>,
+    ) -> bool {
+        let prev = prev.trim();
+        let next = next.trim();
+        if prev.is_empty() || next.is_empty() || prev == next || prev == UNKNOWN_LOCATION {
+            return false;
+        }
+        if excluded.contains(&store::excluded_key(prev)) {
+            return false;
+        }
+        active_seconds >= Self::LOCATION_SPLIT_MIN_SECONDS
     }
-    if excluded.contains(&prev.to_lowercase()) {
-        return false;
-    }
-    active_seconds >= Self::LOCATION_SPLIT_MIN_SECONDS
-}
 
-fn scan_location(&mut self, client_size: (i32, i32), origin: (i32, i32), now: Instant) {
+    fn scan_location(&mut self, client_size: (i32, i32), origin: (i32, i32), now: Instant) {
         let (key, fallback) = if self.town_paused {
             ("engine.location_scan_fast", 3.0)
         } else {
@@ -623,18 +623,34 @@ fn scan_location(&mut self, client_size: (i32, i32), origin: (i32, i32), now: In
             return;
         };
         let excluded = self.settings.excluded_locations();
-        let now_excluded = excluded.contains(&name.trim().to_lowercase());
+        let now_excluded = excluded.contains(&store::excluded_key(&name));
         let prev = self.stats.location.clone();
         let split = Self::should_split_location(&prev, &name, self.stats.elapsed(), &excluded);
         if split {
             // Фарм в предыдущей локации завершён: сохраняем её отдельной сессией
             // и начинаем новую для следующей локации (мирная — сразу на паузе).
-            let saved = self.save();
+            // При ошибке записи сессию НЕ ротируем и НЕ сбрасываем: данные не теряются,
+            // следующая попытка смены локации повторит сохранение.
+            let saved = match self.try_save() {
+                Ok(saved) => saved,
+                Err(err) => {
+                    log_warn(
+                        "engine",
+                        &format!("Разделение локации отменено, сессия не сброшена: {err}"),
+                    );
+                    self.notify("Не удалось сохранить сессию — данные не сброшены", "warn");
+                    return;
+                }
+            };
             self.store.rotate();
             self.stats.reset();
             self.last_save = Instant::now();
             self.notify(
-                if saved { "Локация завершена — сессия сохранена" } else { "Новая локация — начата сессия" },
+                if saved {
+                    "Локация завершена — сессия сохранена"
+                } else {
+                    "Новая локация — начата сессия"
+                },
                 "ok",
             );
             self.push_stats();
@@ -665,21 +681,23 @@ fn scan_location(&mut self, client_size: (i32, i32), origin: (i32, i32), now: In
         }
     }
 
-    fn save(&mut self) -> bool {
+    fn try_save(&mut self) -> Result<bool, String> {
         let snapshot = self.stats.snapshot();
         let events = self.stats.event_log.clone();
-        match self.store.save_nonempty(&snapshot, &events) {
-            Ok(Some(path)) => {
-                let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                log_info("engine", &format!("Сессия сохранена: {}", name));
-                let msg = session_saved_message(&name);
-                self.emit_json(msg);
-                true
-            }
-            Ok(None) => {
-                // Пустую сессию не сохраняем: ни файла, ни записи в истории.
-                false
-            }
+        let Some(path) = self.store.save_nonempty(&snapshot, &events)? else {
+            // Пустую сессию не сохраняем: ни файла, ни записи в истории.
+            return Ok(false);
+        };
+        let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        log_info("engine", &format!("Сессия сохранена: {}", name));
+        let msg = session_saved_message(&name);
+        self.emit_json(msg);
+        Ok(true)
+    }
+
+    fn save(&mut self) -> bool {
+        match self.try_save() {
+            Ok(saved) => saved,
             Err(err) => {
                 log_warn("engine", &format!("Не удалось сохранить сессию: {}", err));
                 false
@@ -1101,9 +1119,9 @@ mod tests {
     #[test]
     fn location_exit_splits_farming_sessions_only() {
         let excluded: std::collections::HashSet<String> =
-            ["столица варлон", "аранта", "башня ксеноса"]
+            ["Столица Варлон", "Аранта", "Башня Ксеноса"]
                 .into_iter()
-                .map(str::to_string)
+                .map(store::excluded_key)
                 .collect();
         assert!(Engine::should_split_location("Адамант", "Столица Варлон", 120, &excluded));
         assert!(Engine::should_split_location("Магдара", "Адамант", 60, &excluded));

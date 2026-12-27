@@ -458,6 +458,11 @@ impl Engine {
         };
         self.settings.patch(&values, true);
         if let Some(engine) = values.get("engine").and_then(Value::as_object) {
+            if engine.contains_key("excluded_locations") {
+                // Пользователь сохранил свой список мирных локаций: фиксируем это,
+                // чтобы список, совпавший со старым дефолтом, не раскрывался снова.
+                self.settings.set("engine.excluded_customized", json!(true), true);
+            }
             if engine.contains_key("fuzzy_threshold") {
                 let threshold = self.settings.get_f64("engine.fuzzy_threshold", 0.82);
                 self.book.threshold = threshold;
@@ -488,6 +493,7 @@ impl Engine {
     fn cmd_reset_settings(&mut self) -> Value {
         self.settings.reset();
         self.capture.reset();
+        self.reload_capture_now();
         let threshold = self.settings.get_f64("engine.fuzzy_threshold", 0.82);
         self.book.threshold = threshold;
         self.book.set_max_distance(self.settings.get_i64("engine.fuzzy_max_distance", 2));
@@ -853,7 +859,7 @@ impl Engine {
             b[4] += session_seconds;
             for loc in &rec.locations {
                 let name = if loc.location.trim().is_empty() { "Неизвестно" } else { loc.location.as_str() };
-                if excluded.contains(&name.trim().to_lowercase()) {
+                if excluded.contains(&super::store::excluded_key(name)) {
                     continue;
                 }
                 if !only_location.is_empty() && name != only_location {
@@ -1087,7 +1093,7 @@ impl Engine {
             b[4] += session_seconds;
             for loc in &rec.locations {
                 let name = if loc.location.trim().is_empty() { "Неизвестно" } else { loc.location.as_str() };
-                if excluded.contains(&name.trim().to_lowercase()) {
+                if excluded.contains(&super::store::excluded_key(name)) {
                     continue;
                 }
                 if !only_location.is_empty() && name != only_location {
@@ -1210,7 +1216,7 @@ impl Engine {
             .store
             .known_locations()
             .into_iter()
-            .filter(|l| !excluded.contains(&l.trim().to_lowercase()))
+            .filter(|l| !excluded.contains(&super::store::excluded_key(l)))
             .collect();
         opts.sort();
         report.location_options = opts;
@@ -1697,6 +1703,14 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
+            dir.join("prices.json"),
+            json!({"Морион": 9900}).to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        std::fs::write(dir.join("sessions").join("seed.json"), json!({"total": 123}).to_string())
+            .unwrap();
+        std::fs::write(
             dir.join("config.json"),
             json!({
                 "game": {"window_title": "Другая игра", "client_size": [1920, 1080]},
@@ -1715,6 +1729,45 @@ mod tests {
         assert_eq!(cfg["game"]["window_title"], "Royal Quest");
         assert!(cfg["regions"]["chat"].is_null());
         assert!(!engine.settings.get_bool("wizard.done", true), "мастер первого запуска возвращён");
+        // Заводские настройки не трогают цены, сессии и БД.
+        assert_eq!(engine.book.price_of("Морион"), Some(9900));
+        assert!(dir.join("sessions").join("seed.json").is_file());
+        assert!(dir.join("loottrack.db").is_file());
+        // После сброса снова действует расширенный список мирных локаций.
+        assert!(engine.settings.excluded_locations().contains("поле боя"));
+        assert!(engine.settings.excluded_locations().contains("варлон"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_settings_excluded_locations_marks_customized() {
+        let dir = temp_dir("excluded_customized");
+        let mut engine = engine_in(&dir);
+        // По умолчанию действует расширенный список мирных локаций.
+        let defaults = engine.settings.excluded_locations();
+        assert!(defaults.contains("поле боя"));
+        assert!(defaults.contains("варлон"));
+        assert!(defaults.contains("арена замка алнор"));
+        assert!(!defaults.contains("адамант"));
+
+        // Явно сохранённый список (даже совпавший со старым дефолтом из трёх
+        // локаций) фиксируется флагом excluded_customized и не раскрывается.
+        engine
+            .router_apply(
+                "set_settings",
+                &json!({"values": {"engine": {"excluded_locations": ["Столица Варлон", "Аранта", "Башня Ксеноса"]}}}),
+            )
+            .unwrap();
+        assert!(engine.settings.get_bool("engine.excluded_customized", false));
+        let custom = engine.settings.excluded_locations();
+        assert_eq!(custom.len(), 3);
+        assert!(custom.contains("варлон"));
+        assert!(!custom.contains("поле боя"));
+
+        // Сброс к заводским снимает флаг и возвращает расширенный набор.
+        engine.router_apply("reset_settings", &json!({})).unwrap();
+        assert!(!engine.settings.get_bool("engine.excluded_customized", false));
+        assert!(engine.settings.excluded_locations().contains("поле боя"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

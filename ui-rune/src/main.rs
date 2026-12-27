@@ -1579,7 +1579,11 @@ fn settings_advanced_scene(s: &mut State) {
     settings_scene(s);
     s.panel.settings_tab = panel::SettingsTab::Advanced;
     s.panel.cfg_volume.text = "80".to_string();
-    s.panel.cfg_excluded.text = "Столица, Таверна".to_string();
+    s.panel.excluded_set = engine::store::DEFAULT_EXCLUDED_LOCATIONS
+        .iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    s.panel.excluded_open = true;
     s.panel.cfg_fx_threshold.text = "5000".to_string();
     s.panel.cfg_fx_duration.text = "1.5".to_string();
     s.panel.cfg_fx_intensity.text = "100".to_string();

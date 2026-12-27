@@ -272,6 +272,130 @@ pub fn default_tiers() -> Vec<Value> {
     ]
 }
 
+/// Старый короткий список мирных локаций по умолчанию (как в Python-эталоне).
+/// Хранится в `default_settings()` для совместимости parity; если пользователь
+/// не сохранял свой список (`engine.excluded_customized != true`), движок
+/// действенно использует `DEFAULT_EXCLUDED_LOCATIONS`.
+pub const LEGACY_DEFAULT_EXCLUDED_LOCATIONS: &[&str] = &["Столица Варлон", "Аранта", "Башня Ксеноса"];
+
+/// Мирные локации по умолчанию (без монстров): столицы, все «Призыв», «Малая»,
+/// «Квестовая», «Квестовая,Ивент» и PvP-арены без фарма.
+pub const DEFAULT_EXCLUDED_LOCATIONS: &[&str] = &[
+    // Столица
+    "Аранта",
+    "Варлон",
+    // Призыв
+    "Арена замка Алнор",
+    "Арена замка Вальден",
+    "Арена замка Гордон",
+    "Арена замка Жоке",
+    "Арена замка Икар",
+    "Арена замка Иф",
+    "Арена замка Литан",
+    "Арена замка Морглес",
+    "Арена замка Фрок",
+    "Арена замка Эйдон",
+    "Таинственный остров",
+    // Призыв,Ивент
+    "Вершина Исфьелля",
+    // Малая
+    "Академия Магии",
+    "Академия Магии (Аранта)",
+    "Академия Точности",
+    "Академия Точности (Аранта)",
+    "Академия силы",
+    "Башня Ксеноса",
+    "Башня Теллура",
+    "Больница имени Лакоты",
+    "Гостиница \"Коталон\"",
+    "Дворец Далавара",
+    "Зал замка Алнор",
+    "Зал замка Вальден",
+    "Зал замка Гордон",
+    "Зал замка Жоке",
+    "Зал замка Икар",
+    "Зал замка Иф",
+    "Зал замка Литан",
+    "Зал замка Морглес",
+    "Зал замка Фрок",
+    "Зал замка Эйдон",
+    "Комната номер 103",
+    "Королевский дворец",
+    "Мельница",
+    "НАФИК",
+    "Подвал мельницы",
+    "Подвал с элениумным очистителем",
+    "Подсобка",
+    "Покои Кардинала",
+    "Проход в покои Кардинала",
+    "Собор Елены Всеслышащей",
+    "Таверна",
+    "Таверна \"Сломанный меч\"",
+    "Тайная Канцелярия (Аранта)",
+    "Тайная канцелярия",
+    "Трактир \"Минога\"",
+    "Тронный зал",
+    "Тюрьма \"Полярный морок\"",
+    "Тюрьма велинга",
+    "Фабрика Ганменов",
+    "Храм даров Ауры",
+    "Центральная Алхимическая Лаборатория",
+    "Экспедиционный Корпус",
+    // Квестовая
+    "Безразмерный сундук",
+    "Внутренняя комната мельницы",
+    "Волчье логово",
+    "Деревня Морток",
+    "Деревня гоблинов",
+    "Деревня шамана",
+    "Жуже-хранилище",
+    "Застенки Инквизитора",
+    "Инкубатор",
+    "Испытание воинов",
+    "Испытание воров",
+    "Испытание лучников",
+    "Испытание магов",
+    "Кваник (квест)",
+    "Королевский дворец (квест)",
+    "Лаборатория Дорфа",
+    "Материализатор желаний",
+    "Мир снов",
+    "Неудачный сон Керки",
+    "Огород Коннора Барра",
+    "Плато вечных льдов",
+    "Подземелье Локера",
+    "Подземный огород",
+    "Подозрительная пещера",
+    "Подпольный завод",
+    "Ритуальный Мир снов Аквы",
+    "Скверна 1",
+    "Скверна 2",
+    "Скверна 3",
+    "Скверна 4",
+    "Скверна 5",
+    "Скверна 6",
+    "Склад алхимических отходов",
+    "Сумрачная пещера. Усмирение восстания",
+    "Тайная пещера магов",
+    "Тайный проход из покоев канцлера",
+    "Тюрьма Тайной Канцелярии",
+    "Тёмная башня",
+    "Убежище Бронни",
+    "Центральная алхимическая лаборатория",
+    "Эндинополис (квест)",
+    // Квестовая,Ивент
+    "Безумный пикник",
+    "Деструкт-о-мания",
+    "Запутанный сад",
+    "Зеркальные миры",
+    "Испорченное время",
+    "Лабиринт Минотавра",
+    "Охота на лягушек",
+    // PvP без фарма
+    "Арена",
+    "Поле боя",
+];
+
 pub fn default_settings() -> Value {
     json!({
         "hud": {
@@ -298,7 +422,7 @@ pub fn default_settings() -> Value {
             "ocr_scale": 2,
             "exp_enabled": true,
             "exp_hud": true,
-            "excluded_locations": ["Столица Варлон", "Аранта", "Башня Ксеноса"]
+            "excluded_locations": LEGACY_DEFAULT_EXCLUDED_LOCATIONS
         },
         "trace": { "ocr": true },
         "alerts": { "enabled": true, "volume": 0.8, "tiers": [] },
@@ -436,16 +560,48 @@ impl Settings {
     }
 
     pub fn excluded_locations(&self) -> HashSet<String> {
-        self.get("engine.excluded_locations")
+        let configured: Vec<String> = self
+            .get("engine.excluded_locations")
             .and_then(|v| v.as_array().cloned())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
                     .filter(|s| !s.is_empty())
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Пока пользователь не сохранял свой список (нет флага
+        // `engine.excluded_customized`), старый дефолтный набор из трёх локаций
+        // раскрывается в расширенный список мирных локаций. Сохранённый
+        // пользователем список (даже совпавший со старым дефолтом) не трогаем.
+        let customized = self.get_bool("engine.excluded_customized", false);
+        let legacy_keys: HashSet<String> = LEGACY_DEFAULT_EXCLUDED_LOCATIONS
+            .iter()
+            .map(|s| excluded_key(s))
+            .collect();
+        let configured_keys: HashSet<String> = configured.iter().map(|s| excluded_key(s)).collect();
+        let is_legacy_default = configured.len() == LEGACY_DEFAULT_EXCLUDED_LOCATIONS.len()
+            && configured_keys == legacy_keys;
+        let effective: Vec<String> = if !customized && is_legacy_default {
+            DEFAULT_EXCLUDED_LOCATIONS.iter().map(|s| s.to_string()).collect()
+        } else {
+            configured
+        };
+        effective
+            .iter()
+            .map(|s| excluded_key(s))
+            .filter(|s| !s.is_empty())
+            .collect()
     }
+}
+
+/// Нормализованный ключ названия локации для списка мирных: как в `LocationBook`
+/// (регистр, ё→е, латинские двойники, пунктуация/пробелы) и без приставки
+/// «Столица » (OCR пишет «Столица Варлон», а справочник — «Варлон»).
+pub fn excluded_key(name: &str) -> String {
+    let loose = crate::engine::parser::loose_location_key(name);
+    let stripped = loose.strip_prefix("столица ").unwrap_or(&loose);
+    stripped.trim().to_string()
 }
 
 pub fn value_as_int(v: Value) -> Option<i64> {
@@ -4316,5 +4472,125 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
         assert_eq!(book.resolve("Зомби воин"), "Зомби Воин");
         assert_eq!(book.resolve("Чёрный скарабей"), "Чёрный Скарабей");
         assert_eq!(book.resolve("Жук Носорог"), "Жук Носорог");
+    }
+
+    #[test]
+    fn default_excluded_locations_cover_peaceful_categories() {
+        let names: Vec<String> = DEFAULT_EXCLUDED_LOCATIONS.iter().map(|s| s.to_lowercase()).collect();
+        let exact: std::collections::BTreeSet<&str> = DEFAULT_EXCLUDED_LOCATIONS.iter().copied().collect();
+        assert_eq!(DEFAULT_EXCLUDED_LOCATIONS.len(), 106);
+        assert_eq!(exact.len(), 106, "дубликаты в списке мирных локаций");
+        // Регистронезависимых ключей 105: в справочнике есть пара названий,
+        // различающихся только регистром («Центральная Алхимическая Лаборатория»).
+        let unique_keys: std::collections::BTreeSet<String> =
+            DEFAULT_EXCLUDED_LOCATIONS.iter().map(|s| excluded_key(s)).collect();
+        assert_eq!(unique_keys.len(), 105);
+        for required in [
+            "Аранта", "Варлон", "Поле боя", "Арена", "Таинственный остров",
+            "Вершина Исфьелля", "Арена замка Алнор", "Академия Магии", "Башня Ксеноса",
+            "Кваник (квест)", "Безумный пикник",
+        ] {
+            assert!(names.contains(&required.to_lowercase()), "нет мирной локации {required}");
+        }
+        for farm in ["Адамант", "Пещеры Загров", "Туманган", "Мёртвый город", "Заброшенные шахты. -3-й этаж"] {
+            assert!(!names.contains(&farm.to_lowercase()), "локация фарма не должна быть мирной: {farm}");
+        }
+        // Все имена списка есть в справочнике locations.db.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("locations.db");
+        let conn = Connection::open(path).unwrap();
+        let mut stmt = conn.prepare("SELECT name FROM locations").unwrap();
+        let known: std::collections::BTreeSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .flatten()
+            .map(|s| s.to_lowercase())
+            .collect();
+        for name in DEFAULT_EXCLUDED_LOCATIONS {
+            assert!(known.contains(&name.to_lowercase()), "нет в locations.db: {name}");
+        }
+    }
+
+    #[test]
+    fn excluded_key_matches_capital_prefix_and_ocr_variants() {
+        assert_eq!(excluded_key("Столица Варлон"), excluded_key("Варлон"));
+        assert_eq!(excluded_key("Столица Варлон"), "варлон");
+        assert_eq!(excluded_key("Мёртвый город"), excluded_key("Мертвый город"));
+        assert_eq!(excluded_key("Поле боя"), "поле боя");
+        assert_eq!(excluded_key("  Арена  "), "арена");
+        assert_ne!(excluded_key("Адамант"), excluded_key("Варлон"));
+    }
+
+    fn temp_settings_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "loottrack_settings_{}_{}_{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn default_excluded_effective_list_is_expanded_until_customized() {
+        // Файла настроек нет: данные хранят старый дефолт (parity), а действующий
+        // список мирных локаций — расширенный (106).
+        let dir = temp_settings_dir("default");
+        let path = dir.join("settings.json");
+        let default = Settings::load(path.clone());
+        assert_eq!(
+            default.get("engine.excluded_locations").unwrap(),
+            json!(["Столица Варлон", "Аранта", "Башня Ксеноса"])
+        );
+        assert!(!default.get_bool("engine.excluded_customized", false));
+        let effective = default.excluded_locations();
+        assert_eq!(effective.len(), 105, "уникальных нормализованных ключей");
+        assert!(effective.contains("варлон"));
+        assert!(effective.contains("поле боя"));
+        assert!(effective.contains("арена замка алнор"));
+        assert!(effective.contains("башня ксеноса"));
+        assert!(!effective.contains("адамант"));
+        // Файл settings.json при загрузке не содержит расширенного списка:
+        // в данных остаётся старый дефолт (для совместимости с parity).
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["engine"]["excluded_locations"].as_array().unwrap().len(),
+            3
+        );
+
+        // Старый settings.json с явным списком из 3 локаций (как у пользователя)
+        // без флага customized тоже даёт расширенный действующий список.
+        fs::write(
+            &path,
+            json!({"engine": {"excluded_locations": ["Столица Варлон", "Аранта", "Башня Ксеноса"]}}).to_string(),
+        )
+        .unwrap();
+        let legacy = Settings::load(path.clone());
+        assert_eq!(legacy.excluded_locations().len(), 105);
+
+        // Пользователь сохранил свой список (флаг customized): действует ровно он.
+        fs::write(
+            &path,
+            json!({"engine": {"excluded_locations": ["Варлон"], "excluded_customized": true}}).to_string(),
+        )
+        .unwrap();
+        let custom = Settings::load(path.clone());
+        assert_eq!(custom.excluded_locations(), ["варлон".to_string()].into_iter().collect());
+
+        // Даже список, совпавший со старым дефолтом, при customized=true не раскрывается.
+        fs::write(
+            &path,
+            json!({"engine": {"excluded_locations": ["Столица Варлон", "Аранта", "Башня Ксеноса"], "excluded_customized": true}}).to_string(),
+        )
+        .unwrap();
+        let explicit = Settings::load(path);
+        let explicit_keys = explicit.excluded_locations();
+        assert_eq!(explicit_keys.len(), 3);
+        assert!(explicit_keys.contains("варлон"));
+        assert!(!explicit_keys.contains("поле боя"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

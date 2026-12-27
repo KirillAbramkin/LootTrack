@@ -6,7 +6,7 @@
 //! неизвестных берутся из снимка `stats` — движок сам присылает новый снимок
 //! после любой мутации.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::PI;
 
 use rune::tok::TextStyle;
@@ -450,7 +450,12 @@ pub struct PanelState {
     pub cfg_fuzzy_distance: TextEdit,
     pub cfg_ocr_lang: TextEdit,
     pub cfg_ocr_workers: TextEdit,
-    pub cfg_excluded: TextEdit,
+    /// Отмеченные мирные локации (имена в нижнем регистре).
+    pub excluded_set: BTreeSet<String>,
+    /// Поиск по названию в списке мирных локаций.
+    pub excluded_filter: TextEdit,
+    /// Список мирных локаций развёрнут в настройках.
+    pub excluded_open: bool,
     pub cfg_card_sign_price: TextEdit,
     pub cfg_volume: TextEdit,
     pub cfg_fx_threshold: TextEdit,
@@ -531,20 +536,290 @@ fn ocr_workers_value(text: &str) -> Value {
     }
 }
 
-fn split_locations(text: &str) -> Vec<String> {
+/// Пути, где может лежать `locations.db`: каталог данных/проекта, каталог exe,
+/// текущий каталог и два родительских (для dev-запуска из `ui-rune`).
+fn locations_db_candidates() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(guard) = crate::PATHS.lock() {
+        if let Some((project, data)) = guard.as_ref() {
+            out.push(std::path::Path::new(data).join("locations.db"));
+            out.push(std::path::Path::new(project).join("locations.db"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join("locations.db"));
+        }
+    }
+    out.push(std::path::PathBuf::from("locations.db"));
+    out.push(std::path::PathBuf::from("..").join("locations.db"));
+    out.push(std::path::PathBuf::from("..").join("..").join("locations.db"));
+    out
+}
+
+/// Справочник локаций из `locations.db` для списка «Мирные локации»:
+/// группы «тип → названия» в удобном порядке. Кэшируется на процесс.
+pub(crate) fn locations_catalog() -> &'static Vec<(String, Vec<String>)> {
+    static CACHE: std::sync::OnceLock<Vec<(String, Vec<String>)>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        const ORDER: [&str; 10] = [
+            "Столица",
+            "Призыв",
+            "Призыв,Ивент",
+            "Малая",
+            "Квестовая",
+            "Квестовая,Ивент",
+            "Ивент",
+            "Обычная",
+            "Подземелье",
+            "PvP",
+        ];
+        for path in locations_db_candidates() {
+            let Ok(conn) = rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ) else {
+                continue;
+            };
+            let Ok(mut stmt) = conn.prepare("SELECT name, types FROM locations ORDER BY name") else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) else {
+                continue;
+            };
+            let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for row in rows.flatten() {
+                groups.entry(row.1).or_default().push(row.0);
+            }
+            if groups.is_empty() {
+                continue;
+            }
+            let mut ordered: Vec<(String, Vec<String>)> = Vec::new();
+            for title in ORDER {
+                if let Some(names) = groups.remove(title) {
+                    ordered.push((title.to_string(), names));
+                }
+            }
+            for (title, names) in groups {
+                ordered.push((title, names));
+            }
+            return ordered;
+        }
+        Vec::new()
+    })
+}
+
+/// Мирные локации для `set_settings`: имена из справочника в исходном регистре,
+/// затем отмеченные имена, которых нет в справочнике (например, свой список).
+fn excluded_locations_value(p: &PanelState) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for part in text.split(',') {
-        let name = part.trim();
-        let key = name.to_lowercase();
-        if !name.is_empty()
-            && !out
-                .iter()
-                .any(|existing: &String| existing.to_lowercase() == key)
-        {
-            out.push(name.to_string());
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (_, names) in locations_catalog() {
+        for name in names {
+            let key = name.to_lowercase();
+            if p.excluded_set.contains(&key) && seen.insert(key) {
+                out.push(name.clone());
+            }
+        }
+    }
+    for name in &p.excluded_set {
+        if seen.insert(name.clone()) {
+            out.push(name.clone());
         }
     }
     out
+}
+
+fn toggle_excluded(p: &mut PanelState, name: &str) {
+    let key = name.trim().to_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    if !p.excluded_set.remove(&key) {
+        p.excluded_set.insert(key);
+    }
+}
+
+fn location_check_row(group: &str, name: &str, checked: bool) -> El {
+    let toggle = name.to_string();
+    row()
+        .key(format!("excluded-{}-{}", group.to_lowercase(), name.to_lowercase()))
+        .label(name)
+        .help(name)
+        .role("checkbox")
+        .checked(checked)
+        .focusable(true)
+        .w_full()
+        .h(22.0)
+        .items_center()
+        .gap(6.0)
+        .padding(3.0)
+        .radius(6.0)
+        .hover(BTN_HOVER)
+        .on_press(move |s: &mut State| toggle_excluded(&mut s.panel, &toggle))
+        .child(
+            el()
+                .w(14.0)
+                .h(14.0)
+                .radius(3.0)
+                .fill(if checked { GOLD } else { Color { r: 0.0, g: 0.0, b: 0.0, a: 0.25 } })
+                .border_gradient(
+                    1.0,
+                    if checked { GOLD } else { DIM },
+                    if checked { GOLD } else { DIM },
+                )
+                .padding(if checked { 3.0 } else { 0.0 })
+                .child(if checked {
+                    el().w_full().h_full().radius(1.5).fill(BG)
+                } else {
+                    el()
+                }),
+        )
+        .child(
+            text(name.to_string())
+                .font(BODY)
+                .color(if checked { TEXT } else { DIM }),
+        )
+}
+
+/// Карточка «Мирные локации»: все локации справочника с галочками (отмечено = мирная).
+fn excluded_card(s: &State) -> El {
+    let p = &s.panel;
+    let catalog = locations_catalog();
+    let total: usize = catalog.iter().map(|(_, names)| names.len()).sum();
+    if total == 0 {
+        return settings_card(
+            "card-excluded",
+            "МИРНЫЕ ЛОКАЦИИ",
+            vec![text(
+                "Справочник locations.db не найден рядом с приложением — список мирных локаций недоступен.",
+            )
+            .font(SECTION)
+            .color(DIM)],
+        );
+    }
+    let checked_total = catalog
+        .iter()
+        .flat_map(|(_, names)| names.iter())
+        .filter(|name| p.excluded_set.contains(&name.to_lowercase()))
+        .count();
+    let filter = p.excluded_filter.text.trim().to_lowercase();
+    let mut children: Vec<El> = Vec::new();
+    children.push(
+        text(format!(
+            "Отмечено {checked_total} из {total}. Галочки применяются кнопкой «Сохранить настройки»."
+        ))
+        .font(SECTION)
+        .color(DIM),
+    );
+    children.push(
+        text("В мирных локациях чат не читается, время сессии стоит, и они не становятся локацией сохранённой сессии.")
+            .font(SECTION)
+            .color(DIM),
+    );
+    children.push(
+        row()
+            .key("excluded-toolbar")
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                small_btn(
+                    "excluded-toggle",
+                    if p.excluded_open { "Свернуть список" } else { "Настроить список" },
+                    GOLD,
+                )
+                .help("Показать или скрыть список всех локаций с галочками «мирная»")
+                .on_press(|s: &mut State| s.panel.excluded_open = !s.panel.excluded_open),
+            )
+            .child(text("Поиск:").font(SECTION).color(DIM))
+            .child(
+                field("excluded-filter-input", &p.excluded_filter, 200.0)
+                    .on_edit(|s: &mut State| &mut s.panel.excluded_filter),
+            )
+            .child(el().grow(1.0))
+            .child(
+                small_btn("excluded-clear", "Снять все", DIM)
+                    .help("Снять все галочки")
+                    .on_press(|s: &mut State| s.panel.excluded_set.clear()),
+            )
+            .child(
+                small_btn("excluded-recommended", "Рекомендуемые", GOLD)
+                    .help("Отметить мирные локации по умолчанию: столицы, «Призыв», «Малая», «Квестовая», PvP-арены")
+                    .on_press(|s: &mut State| {
+                        s.panel.excluded_set =
+                            loottrack_ui::engine::store::DEFAULT_EXCLUDED_LOCATIONS
+                                .iter()
+                                .map(|name| name.to_lowercase())
+                                .collect();
+                    }),
+            ),
+    );
+    if !p.excluded_open && filter.is_empty() {
+        return settings_card("card-excluded", "МИРНЫЕ ЛОКАЦИИ", children);
+    }
+    let mut shown = 0usize;
+    let mut groups_el = col().key("excluded-groups").w_full().gap(10.0);
+    for (title, names) in catalog {
+        let visible: Vec<&String> = names
+            .iter()
+            .filter(|name| filter.is_empty() || name.to_lowercase().contains(&filter))
+            .collect();
+        if visible.is_empty() {
+            continue;
+        }
+        shown += visible.len();
+        let checked_in_group = visible
+            .iter()
+            .filter(|name| p.excluded_set.contains(&name.to_lowercase()))
+            .count();
+        let mut left = col().grow(1.0).gap(1.0);
+        let mut right = col().grow(1.0).gap(1.0);
+        for (i, name) in visible.iter().enumerate() {
+            let item =
+                location_check_row(title, name, p.excluded_set.contains(&name.to_lowercase()));
+            if i % 2 == 0 {
+                left = left.child(item);
+            } else {
+                right = right.child(item);
+            }
+        }
+        groups_el = groups_el.child(
+            col()
+                .key(format!("excluded-group-{}", title))
+                .w_full()
+                .gap(2.0)
+                .child(
+                    row()
+                        .key(format!("excluded-group-title-{}", title))
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .child(text(title.to_uppercase()).font(SECTION).color(GOLD))
+                        .child(
+                            text(format!("{checked_in_group} из {}", visible.len()))
+                                .font(SECTION)
+                                .color(DIM),
+                        ),
+                )
+                .child(row().w_full().gap(8.0).child(left).child(right)),
+        );
+    }
+    if shown == 0 {
+        children.push(
+            text(format!(
+                "По запросу «{}» локаций не найдено.",
+                p.excluded_filter.text.trim()
+            ))
+            .font(SECTION)
+            .color(DIM),
+        );
+    } else {
+        children.push(groups_el);
+    }
+    settings_card("card-excluded", "МИРНЫЕ ЛОКАЦИИ", children)
 }
 
 /// Отправка команды движку; id запоминается для разбора ответа.
@@ -847,17 +1122,41 @@ fn apply_settings_fields(p: &mut PanelState, settings: &Value) {
         Some(Value::Number(value)) => value.to_string(),
         _ => "auto".to_string(),
     };
-    p.cfg_excluded.text = engine
+    let raw_excluded: BTreeSet<String> = engine
         .and_then(|e| e.get("excluded_locations"))
         .and_then(Value::as_array)
         .map(|items| {
             items
                 .iter()
                 .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
+                .map(|name| name.trim().to_lowercase())
+                .filter(|name| !name.is_empty())
+                .collect()
         })
         .unwrap_or_default();
+    // Пока список не сохранён пользователем (нет `engine.excluded_customized`),
+    // старый дефолт из трёх локаций показываем как расширенный набор мирных.
+    let customized = engine
+        .and_then(|e| e.get("excluded_customized"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let legacy_keys: BTreeSet<String> =
+        loottrack_ui::engine::store::LEGACY_DEFAULT_EXCLUDED_LOCATIONS
+            .iter()
+            .map(|name| loottrack_ui::engine::store::excluded_key(name))
+            .collect();
+    let is_legacy_default = raw_excluded.len() == legacy_keys.len()
+        && raw_excluded
+            .iter()
+            .all(|name| legacy_keys.contains(&loottrack_ui::engine::store::excluded_key(name)));
+    p.excluded_set = if !customized && is_legacy_default {
+        loottrack_ui::engine::store::DEFAULT_EXCLUDED_LOCATIONS
+            .iter()
+            .map(|name| name.to_lowercase())
+            .collect()
+    } else {
+        raw_excluded
+    };
     p.cfg_card_sign_price.text = hud::money(
         settings
             .get("cards")
@@ -2304,7 +2603,6 @@ fn setting_line(label: &str, key: &str, edit: &TextEdit, width: f32, hint: &str)
                             "cfg-loc-scan" => &mut s.panel.cfg_loc_scan,
                             "cfg-ocr-lang" => &mut s.panel.cfg_ocr_lang,
                             "cfg-ocr-workers" => &mut s.panel.cfg_ocr_workers,
-                            "cfg-excluded" => &mut s.panel.cfg_excluded,
                             "cfg-autosave" => &mut s.panel.cfg_autosave,
                             "cfg-fuzzy" => &mut s.panel.cfg_fuzzy,
                             "cfg-fuzzy-distance" => &mut s.panel.cfg_fuzzy_distance,
@@ -2839,7 +3137,7 @@ fn settings_save_values(p: &PanelState) -> Value {
                 "fuzzy_max_distance": fuzzy_distance_value(&p.cfg_fuzzy_distance.text),
                 "ocr_lang": p.cfg_ocr_lang.text.trim().to_string(),
                 "ocr_workers": ocr_workers_value(&p.cfg_ocr_workers.text),
-                "excluded_locations": split_locations(&p.cfg_excluded.text),
+                "excluded_locations": excluded_locations_value(p),
                 "exp_enabled": p.cfg_exp_enabled,
                 "exp_hud": p.cfg_exp_hud,
             },
@@ -3325,13 +3623,6 @@ fn settings_view(s: &State) -> El {
                 90.0,
                 "auto — 1, до 5 при нагрузке; или 1..5",
             ),
-            setting_line(
-                "Мирные локации",
-                "cfg-excluded",
-                &p.cfg_excluded,
-                430.0,
-                "через запятую; там чат не читается и время стоит",
-            ),
             text(if s.stats.paused {
                 "OCR: пауза".to_string()
             } else if s.stats.ocr_lag >= 10 {
@@ -3444,6 +3735,7 @@ fn settings_view(s: &State) -> El {
         }
         SettingsTab::Advanced => {
             root.push_child(ocr_card);
+            root.push_child(excluded_card(s));
             root.push_child(session_card);
             root.push_child(fx_card);
             root.push_child(service_card);
@@ -3817,16 +4109,62 @@ mod tests {
     }
 
     #[test]
-    fn excluded_locations_parse() {
-        assert_eq!(
-            split_locations(" Столица Варлон, Аранта ,, Башня Ксеноса, аранта "),
-            vec![
-                "Столица Варлон".to_string(),
-                "Аранта".to_string(),
-                "Башня Ксеноса".to_string()
-            ]
+    fn excluded_locations_toggle_and_serialize_canonical() {
+        let mut p = PanelState::default();
+        toggle_excluded(&mut p, "Варлон");
+        toggle_excluded(&mut p, "варлон");
+        assert!(p.excluded_set.is_empty());
+        toggle_excluded(&mut p, "варлон");
+        toggle_excluded(&mut p, "Пещеры Междуречья");
+        toggle_excluded(&mut p, "Мой город");
+        let value = excluded_locations_value(&p);
+        assert!(value.contains(&"Варлон".to_string()), "{value:?}");
+        assert!(value.contains(&"Пещеры Междуречья".to_string()), "{value:?}");
+        assert!(value.contains(&"мой город".to_string()), "{value:?}");
+        assert!(!value.contains(&"варлон".to_string()));
+
+        // Справочник читается из locations.db: 223 локации, группы в удобном порядке.
+        let catalog = locations_catalog();
+        let total: usize = catalog.iter().map(|(_, names)| names.len()).sum();
+        assert_eq!(total, 223, "локаций в справочнике");
+        assert_eq!(catalog.first().map(|(title, _)| title.as_str()), Some("Столица"));
+
+        // «Рекомендуемые» отмечают 106 мирных локаций (105 уникальных ключей из-за
+        // пары названий, различающихся только регистром).
+        p.excluded_set = loottrack_ui::engine::store::DEFAULT_EXCLUDED_LOCATIONS
+            .iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+        let recommended = excluded_locations_value(&p);
+        assert_eq!(recommended.len(), 105);
+        assert!(recommended.contains(&"Варлон".to_string()));
+        assert!(recommended.contains(&"Поле боя".to_string()));
+        assert!(recommended.contains(&"Арена".to_string()));
+        assert!(recommended.contains(&"Арена замка Алнор".to_string()));
+        assert!(!recommended.contains(&"Адамант".to_string()));
+
+        // Старый дефолт из трёх локаций без флага customized показывается как
+        // расширенный список рекомендованных мирных локаций.
+        apply_settings_fields(
+            &mut p,
+            &json!({"engine": {"excluded_locations": ["Столица Варлон", "Аранта", "Башня Ксеноса"]}}),
         );
-        assert!(split_locations("   ").is_empty());
+        assert!(p.excluded_set.contains("поле боя"));
+        assert!(p.excluded_set.contains("варлон"));
+        assert!(!p.excluded_set.contains("адамант"));
+        // С флагом customized действует ровно сохранённый список.
+        apply_settings_fields(
+            &mut p,
+            &json!({"engine": {"excluded_locations": ["Столица Варлон", "Аранта", "Башня Ксеноса"], "excluded_customized": true}}),
+        );
+        assert_eq!(p.excluded_set.len(), 3);
+        assert!(!p.excluded_set.contains("поле боя"));
+
+        // apply_settings_fields читает сохранённый список в excluded_set (нижний регистр).
+        apply_settings_fields(&mut p, &json!({"engine": {"excluded_locations": ["Аранта", " Варлон "]}}));
+        assert!(p.excluded_set.contains("аранта"));
+        assert!(p.excluded_set.contains("варлон"));
+        assert!(!p.excluded_set.contains("столица варлон"));
     }
 
     #[test]
@@ -4502,6 +4840,20 @@ mod tests {
         s.panel.cfg_fuzzy_distance.text = "2".to_string();
         s.panel.cfg_card_sign_price.text = "50 000".to_string();
         assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
+        assert_eq!(excluded_card(&s).key_ref(), Some("card-excluded"));
+
+        // Вкладка «Расширенные»: список мирных локаций с галочками (фильтр и пустой список).
+        s.panel.cfg_ocr_workers.text = "auto".to_string();
+        s.panel.excluded_open = true;
+        s.panel.excluded_filter.text = "адамант".to_string();
+        s.panel.excluded_set.insert("адамант".to_string());
+        let root = excluded_card(&s);
+        assert_eq!(root.key_ref(), Some("card-excluded"));
+        s.panel.excluded_filter.text = "нет-такой-локации".to_string();
+        assert_eq!(excluded_card(&s).key_ref(), Some("card-excluded"));
+        s.panel.excluded_open = false;
+        s.panel.excluded_filter.text.clear();
+        assert_eq!(excluded_card(&s).key_ref(), Some("card-excluded"));
     }
 
     #[test]
@@ -4544,7 +4896,10 @@ mod tests {
         s.panel.cfg_fuzzy_distance.text = "1".into();
         s.panel.cfg_ocr_lang.text = "rus+eng".into();
         s.panel.cfg_ocr_workers.text = "auto".into();
-        s.panel.cfg_excluded.text = "Столица, Таверна, столица".into();
+        s.panel.excluded_set = ["варлон", "таверна"]
+            .into_iter()
+            .map(String::from)
+            .collect();
         s.panel.cfg_card_sign_price.text = "50 000".into();
         s.panel.cfg_volume.text = "80".into();
         s.panel.cfg_fx_threshold.text = "5 000".into();
@@ -4565,7 +4920,7 @@ mod tests {
         assert_eq!(v["engine"]["fuzzy_max_distance"], json!(1));
         assert_eq!(v["engine"]["ocr_lang"], json!("rus+eng"));
         assert_eq!(v["engine"]["ocr_workers"], json!("auto"));
-        assert_eq!(v["engine"]["excluded_locations"], json!(["Столица", "Таверна"]));
+        assert_eq!(v["engine"]["excluded_locations"], json!(["Варлон", "Таверна"]));
         assert_eq!(v["engine"]["exp_enabled"], json!(true));
         assert_eq!(v["engine"]["exp_hud"], json!(false));
         assert_eq!(v["alerts"]["volume"], json!(0.8));
