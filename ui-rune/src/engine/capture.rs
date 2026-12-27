@@ -259,6 +259,12 @@ impl CaptureConfig {
         }
     }
 
+    /// Сброс областей захвата и заголовка окна к заводским значениям (config.json).
+    pub fn reset(&mut self) {
+        self.data = default_capture_config();
+        self.save();
+    }
+
     pub fn save(&self) {
         write_json(&self.path, &self.data);
     }

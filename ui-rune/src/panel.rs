@@ -3422,11 +3422,11 @@ fn settings_view(s: &State) -> El {
                     }),
             )
             .child(
-                btn("settings-reset", "Сбросить всё", DANGER)
-                    .help("Вернуть все настройки к значениям по умолчанию (с подтверждением)")
+                btn("settings-reset", "Заводские настройки", DANGER)
+                    .help("Сбросить настройки и области захвата к заводским (с подтверждением)")
                     .on_press(|s: &mut State| {
                         s.panel.confirm = Some(Confirm {
-                            question: "Вернуть все настройки к значениям по умолчанию?".to_string(),
+                            question: "Сбросить настройки и области захвата до заводских? База цен, сессии и аналитика сохранятся.".to_string(),
                             action: ConfirmAction::ResetSettings,
                         });
                     }),

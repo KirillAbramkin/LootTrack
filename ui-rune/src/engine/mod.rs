@@ -28,7 +28,7 @@ use capture::{CaptureConfig, ChangeDetector, GameWindow, ScreenGrabber};
 use commands::{is_mutation, CommandError};
 use exp::ExpParser;
 pub use ocr::OcrEngine;
-use parser::{ChatParser, Event, ItemEvent, LocationBook, SessionStats};
+use parser::{ChatParser, Event, ItemEvent, LocationBook, SessionStats, UNKNOWN_LOCATION};
 use sessions::SessionStore;
 use store::{open_database, CardBook, Database, MonsterBook, Paths, PriceBook, Settings, TypeBook};
 
@@ -571,7 +571,30 @@ impl Engine {
         self.emit_json(msg);
     }
 
-    fn scan_location(&mut self, client_size: (i32, i32), origin: (i32, i32), now: Instant) {
+    /// Минимальное активное время в локации, прежде чем сменить её с сохранением
+/// отдельной сессии (защита от кратковременных ошибок OCR локации).
+const LOCATION_SPLIT_MIN_SECONDS: i64 = 10;
+
+/// Нужно ли завершить текущую сессию отдельной записью при смене локации.
+/// Мирные локации и «Неизвестно» не считаются локациями фарма.
+pub(crate) fn should_split_location(
+    prev: &str,
+    next: &str,
+    active_seconds: i64,
+    excluded: &std::collections::HashSet<String>,
+) -> bool {
+    let prev = prev.trim();
+    let next = next.trim();
+    if prev.is_empty() || next.is_empty() || prev == next || prev == UNKNOWN_LOCATION {
+        return false;
+    }
+    if excluded.contains(&prev.to_lowercase()) {
+        return false;
+    }
+    active_seconds >= Self::LOCATION_SPLIT_MIN_SECONDS
+}
+
+fn scan_location(&mut self, client_size: (i32, i32), origin: (i32, i32), now: Instant) {
         let (key, fallback) = if self.town_paused {
             ("engine.location_scan_fast", 3.0)
         } else {
@@ -601,7 +624,22 @@ impl Engine {
         };
         let excluded = self.settings.excluded_locations();
         let now_excluded = excluded.contains(&name.trim().to_lowercase());
-        let changed = self.stats.set_location(&name);
+        let prev = self.stats.location.clone();
+        let split = Self::should_split_location(&prev, &name, self.stats.elapsed(), &excluded);
+        if split {
+            // Фарм в предыдущей локации завершён: сохраняем её отдельной сессией
+            // и начинаем новую для следующей локации (мирная — сразу на паузе).
+            let saved = self.save();
+            self.store.rotate();
+            self.stats.reset();
+            self.last_save = Instant::now();
+            self.notify(
+                if saved { "Локация завершена — сессия сохранена" } else { "Новая локация — начата сессия" },
+                "ok",
+            );
+            self.push_stats();
+        }
+        let changed = self.stats.set_location(&name) || split;
         if now_excluded {
             if !self.town_paused {
                 self.town_paused = true;
@@ -1059,6 +1097,23 @@ pub fn sounds_dir_for_open(project: &str, data_dir: Option<&str>) -> PathBuf {
 mod tests {
     use super::*;
     use audio::NullAudio;
+
+    #[test]
+    fn location_exit_splits_farming_sessions_only() {
+        let excluded: std::collections::HashSet<String> =
+            ["столица варлон", "аранта", "башня ксеноса"]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+        assert!(Engine::should_split_location("Адамант", "Столица Варлон", 120, &excluded));
+        assert!(Engine::should_split_location("Магдара", "Адамант", 60, &excluded));
+        assert!(!Engine::should_split_location("Адамант", "Адамант", 600, &excluded));
+        assert!(!Engine::should_split_location(UNKNOWN_LOCATION, "Адамант", 600, &excluded));
+        assert!(!Engine::should_split_location("Адамант", "Столица Варлон", 9, &excluded));
+        assert!(!Engine::should_split_location("Столица Варлон", "Адамант", 600, &excluded));
+        // Если мирная локация не перечислена в исключениях, она не считается мирной.
+        assert!(Engine::should_split_location("Адамант", "Столица Варлон", 600, &std::collections::HashSet::new()));
+    }
     use parser::GoldEvent;
 
     fn temp_dir(name: &str) -> PathBuf {

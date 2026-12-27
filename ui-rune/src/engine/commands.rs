@@ -487,6 +487,7 @@ impl Engine {
 
     fn cmd_reset_settings(&mut self) -> Value {
         self.settings.reset();
+        self.capture.reset();
         let threshold = self.settings.get_f64("engine.fuzzy_threshold", 0.82);
         self.book.threshold = threshold;
         self.book.set_max_distance(self.settings.get_i64("engine.fuzzy_max_distance", 2));
@@ -1684,6 +1685,36 @@ mod tests {
         assert_eq!(engine.book.max_distance, 2);
         assert_eq!(engine.book.threshold, 0.82);
         assert_eq!(engine.book.resolve("Ключ Кмнный").canonical, "Ключ Каменный");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_settings_restores_factory_capture_config() {
+        let dir = temp_dir("reset_factory");
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({"wizard": {"done": true}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            json!({
+                "game": {"window_title": "Другая игра", "client_size": [1920, 1080]},
+                "regions": {"chat": {"rect": [0, 0, 10, 10], "client_size": [1920, 1080]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut engine = engine_in(&dir);
+        assert_eq!(engine.capture.as_json()["game"]["window_title"], "Другая игра");
+        assert!(engine.settings.get_bool("wizard.done", false));
+
+        engine.router_apply("reset_settings", &json!({})).unwrap();
+        let cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(cfg["game"]["window_title"], "Royal Quest");
+        assert!(cfg["regions"]["chat"].is_null());
+        assert!(!engine.settings.get_bool("wizard.done", true), "мастер первого запуска возвращён");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
