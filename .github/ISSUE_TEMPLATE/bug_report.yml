@@ -32,7 +32,6 @@ body:
       label: Тема HUD
       options:
         - Glass (по умолчанию)
-        - OpenCode
         - Royal Quest
         - Не важно / не знаю
   - type: textarea

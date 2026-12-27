@@ -208,16 +208,17 @@ cargo test
 in-process протокол. Рендер можно смотреть headless:
 
 ```
-cargo run -- --snap hud.png --size 300x214
-cargo run -- --snap panel_prices.png --scene prices --size 860x600
-cargo run -- --snap panel_unknown.png --scene unknown --size 860x600
+cargo run -- --snap hud.png --size 360x570
+cargo run -- --snap panel_prices.png --scene prices --size 1000x700
+cargo run -- --snap panel_unknown.png --scene unknown --size 1000x700
+cargo run -- --snap analytics.png --scene analytics-window --size 1160x780
 cargo run -- --list-scenes
 ```
 
 Сцены HUD: `demo`, `reset`, `status-long`, `fx`.
-Сцены панели (headless `panel::view`, размер 860×600): `unknown`, `prices`,
+Сцены панели (headless `panel::view`, размер 1000×700): `unknown`, `prices`,
 `history`, `session-modal`, `current`, `analytics`, `items`, `settings`
 («Основные»), `settings-advanced` («Расширенные»).
-Сцены окна аналитики (headless `analytics_window::view`, размер 1000×680):
+Сцены окна аналитики (headless `analytics_window::view`, размер 1160×780):
 `analytics-window`, `analytics-sessions`, `analytics-trophies`,
 `analytics-monsters`, `analytics-locations`, `analytics-location-picker`.
