@@ -412,6 +412,7 @@ pub fn save_hud_ui(pinned: bool, collapsed: bool) {
 pub fn save_hud_theme(theme: &str) {
     let theme = match theme {
         "royal" => "royal",
+        "opencode" => "opencode",
         _ => "glass",
     };
     let _ = send_cmd(

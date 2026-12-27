@@ -19,16 +19,18 @@ use crate::theme::Theme;
 pub const WIDTH: f32 = 860.0;
 pub const HEIGHT: f32 = 600.0;
 
-const BG: Color = Color { r: 0.05, g: 0.055, b: 0.07, a: 0.96 };
-const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 };
-const TEXT: Color = Color { r: 0.90, g: 0.91, b: 0.93, a: 1.0 };
-const DIM: Color = Color { r: 0.58, g: 0.61, b: 0.66, a: 1.0 };
-const GOLD: Color = Color { r: 0.91, g: 0.76, b: 0.35, a: 1.0 };
-const OK: Color = Color { r: 0.37, g: 0.82, b: 0.54, a: 1.0 };
-const DANGER: Color = Color { r: 0.86, g: 0.36, b: 0.36, a: 1.0 };
-const WARN: Color = Color { r: 0.88, g: 0.64, b: 0.23, a: 1.0 };
-const BTN_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 };
-const TRACK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 };
+// Палитра панели в стиле OpenCode: тёмный плоский фон, нейтральные поверхности,
+// белый акцент, без «стеклянных» градиентов.
+const BG: Color = Color { r: 0.071, g: 0.071, b: 0.078, a: 1.0 };
+const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.045 };
+const TEXT: Color = Color { r: 0.925, g: 0.925, b: 0.935, a: 1.0 };
+const DIM: Color = Color { r: 0.545, g: 0.545, b: 0.575, a: 1.0 };
+const GOLD: Color = Color { r: 0.949, g: 0.949, b: 0.957, a: 1.0 };
+const OK: Color = Color { r: 0.32, g: 0.76, b: 0.50, a: 1.0 };
+const DANGER: Color = Color { r: 0.89, g: 0.33, b: 0.30, a: 1.0 };
+const WARN: Color = Color { r: 0.85, g: 0.65, b: 0.26, a: 1.0 };
+const BTN_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
+const TRACK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 
 const TITLE: TextStyle = TextStyle::new(15.0, 700.0);
 const SECTION: TextStyle = TextStyle::new(10.5, 600.0);
@@ -1532,8 +1534,8 @@ fn btn(key: &str, label: &str, color: Color) -> El {
         .h(28.0)
         .padding(8.0)
         .radius(9.0)
-        .fill(CARD).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.20 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.04 })
+        .fill(CARD)
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .hover(BTN_HOVER)
         .child(text(label).font(SECTION).color(color))
 }
@@ -1544,7 +1546,7 @@ fn field(key: &str, edit: &TextEdit, width: f32) -> El {
         .single_line()
         .w(width)
         .h(30.0)
-        .fill(CARD).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
+        .fill(CARD)
         .radius(6.0)
         .padding(6.0)
 }
@@ -1570,8 +1572,8 @@ fn panel_card(key: &str, title: &str, children: Vec<El>) -> El {
         .gap(8.0)
         .padding(10.0)
         .radius(10.0)
-        .fill(CARD).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.05 })
+        .fill(CARD)
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .child(section_title(title));
     for child in children {
         card.push_child(child);
@@ -1661,8 +1663,8 @@ fn unknown_view(s: &State) -> El {
             .gap(8.0)
             .padding(10.0)
             .radius(10.0)
-            .fill(CARD).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
-            .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.18 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.04 })
+            .fill(CARD)
+            .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
             .child(text(format!("Выбрано: {sel}")).font(SECTION).color(GOLD))
             .child(
                 row()
@@ -2342,7 +2344,7 @@ fn analytics_view(s: &State) -> El {
             .gap(4.0)
             .padding(10.0)
             .radius(8.0)
-            .fill(CARD).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.01 })])
+            .fill(CARD)
             .child(text("Фильтр по локации").font(SECTION).color(DIM))
             .child(
                 btn("loc-all", "Все локации", DIM).on_press(|s: &mut State| {
@@ -2759,7 +2761,7 @@ fn session_modal(s: &State) -> El {
                             .gap(8.0)
                             .padding(4.0)
                             .items_center()
-                            .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 })
+                            .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
                             .child(text(item.name.clone()).font(BODY).color(TEXT).grow(1.0))
                             .child(
                                 text(item.qty.to_string())
@@ -2844,7 +2846,7 @@ fn session_modal(s: &State) -> El {
         .padding(12.0)
         .radius(10.0)
         .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.05 })
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .child(
             row()
                 .w_full()
@@ -2992,7 +2994,7 @@ fn picker_modal(s: &State) -> El {
                 .padding(12.0)
                 .radius(10.0)
                 .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
-                .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.05 })
+                .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
                 .child(
                     row()
                         .w_full()
@@ -3422,6 +3424,18 @@ fn settings_view(s: &State) -> El {
                 )
                 .child(
                     btn(
+                        "theme-opencode",
+                        "OpenCode",
+                        if s.theme == Theme::OpenCode { GOLD } else { DIM },
+                    )
+                    .help("Тёмный плоский HUD в стиле OpenCode (чуть полупрозрачный)")
+                    .on_press(|s: &mut State| {
+                        s.theme = Theme::OpenCode;
+                        crate::save_hud_theme("opencode");
+                    }),
+                )
+                .child(
+                    btn(
                         "theme-royal",
                         "Royal Quest",
                         if s.theme == Theme::Royal { GOLD } else { DIM },
@@ -3433,6 +3447,9 @@ fn settings_view(s: &State) -> El {
                     }),
                 ),
             text("Glass — полупрозрачный HUD (по умолчанию).")
+                .font(SECTION)
+                .color(DIM),
+            text("OpenCode — тёмный плоский HUD в стиле OpenCode, чуть полупрозрачный.")
                 .font(SECTION)
                 .color(DIM),
             text("Royal Quest — пергаментная таблица, крупные иконки, красная «Пауза» и зелёная «Продолжить»")
@@ -3786,8 +3803,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .padding(14.0)
         .gap(10.0)
         .radius(18.0)
-        .fill(BG).linear_gradient(PI, [(0.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }), (0.25, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.02 }), (1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 })])
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.38 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 })
+        .fill(BG)
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .on_drag(|_: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::drag_panel(*d))
         .child(
             row()
