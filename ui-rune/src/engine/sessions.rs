@@ -360,9 +360,10 @@ impl SessionStore {
 
     /// Полная очистка неизвестных: история и упоминания в сохранённых сессиях.
     /// Возвращает число удалённых записей истории (в БД — строк session_unknowns).
-    pub fn clear_unknown_history(&mut self) -> i64 {
+    pub fn clear_unknown_history(&mut self) -> Result<i64, String> {
         if let Some(db) = &self.db {
-            return db.lock().unwrap().clear_unknown_history().unwrap_or(0);
+            let mut guard = db.lock().map_err(|e| format!("БД недоступна: {}", e))?;
+            return guard.clear_unknown_history().map_err(|e| e.to_string());
         }
         let mut removed = 0i64;
         let mut files: Vec<String> = self
@@ -373,9 +374,10 @@ impl SessionStore {
         if let Ok(rd) = fs::read_dir(&self.dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
+                // Экспортные копии (`*_export.json`, `*_export_1.json`, …) не трогаем.
                 if name.starts_with("session_")
                     && name.ends_with(".json")
-                    && !name.ends_with("_export.json")
+                    && !name.contains("_export")
                     && !files.contains(&name)
                 {
                     files.push(name);
@@ -402,6 +404,15 @@ impl SessionStore {
                 continue;
             }
             removed += names;
+            let known_qty: i64 = match obj.get("items").and_then(Value::as_object) {
+                Some(items) => items.values().map(|v| v.as_i64().unwrap_or(0).max(0)).sum(),
+                None => {
+                    let total = obj.get("items_count").and_then(Value::as_i64).unwrap_or(0);
+                    let unknown = obj.get("unknown_count").and_then(Value::as_i64).unwrap_or(0);
+                    (total - unknown).max(0)
+                }
+            };
+            obj.insert("items_count".to_string(), json!(known_qty));
             obj.insert("unknown".to_string(), json!({}));
             obj.insert("unknown_items".to_string(), json!(0));
             obj.insert("unknown_count".to_string(), json!(0));
@@ -416,7 +427,7 @@ impl SessionStore {
             }
         }
         let _ = write_json(&self.dir.join("history.json"), &Value::Array(self.history.clone()));
-        removed
+        Ok(removed)
     }
 
     pub fn known_locations(&self) -> HashSet<String> {
@@ -708,6 +719,61 @@ mod tests {
         assert_eq!(hist[0].qty, 2);
         assert_eq!(hist[0].sessions, 1);
         assert!(!hist[0].last_date.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_unknown_history_json_fallback_skips_exports() {
+        let dir = temp_dir("clear_unknown_json");
+        let store_dir = dir.join("sessions");
+        fs::create_dir_all(&store_dir).unwrap();
+        let payload = json!({
+            "saved_at": "2026-12-01T10:00:00", "elapsed_seconds": 60,
+            "gold_picked": 10, "items_value": 0, "total": 10, "per_hour": 600,
+            "items_count": 3, "unknown_items": 2, "unknown_count": 3,
+            "location": "Пещеры", "items": {"Морион": 1}, "unknown": {"Шкура": 2, "Кость": 1},
+            "event_log": [
+                {"type": "item", "name": "Морион", "quantity": 1, "price": 100, "total": 100},
+                {"type": "item_unknown", "name": "Шкура", "quantity": 2, "price": null, "total": 0}
+            ]
+        });
+        let src = store_dir.join("session_20261201_100000.json");
+        fs::write(&src, payload.to_string()).unwrap();
+        let export = store_dir.join("session_20261201_100000_export.json");
+        let export_1 = store_dir.join("session_20261201_100000_export_1.json");
+        fs::write(&export, payload.to_string()).unwrap();
+        fs::write(&export_1, payload.to_string()).unwrap();
+        let history = json!([{
+            "file": "session_20261201_100000.json", "date": "2026-12-01 10:00",
+            "duration_seconds": 60, "gold_picked": 10, "items_value": 0, "total": 10,
+            "per_hour": 600, "items_count": 3, "unknown_items": 2, "location": "Пещеры"
+        }]);
+        fs::write(store_dir.join("history.json"), history.to_string()).unwrap();
+        let mut store = SessionStore::new(store_dir.clone(), None);
+        assert_eq!(store.unknown_history().len(), 2, "история из JSON-фолбэка до очистки");
+        let removed = store.clear_unknown_history().expect("JSON-фолбэк очистки");
+        assert_eq!(removed, 2);
+        assert!(store.unknown_history().is_empty());
+        let cleaned: Value = serde_json::from_str(&fs::read_to_string(&src).unwrap()).unwrap();
+        assert_eq!(cleaned["unknown"], json!({}));
+        assert_eq!(cleaned["unknown_items"], json!(0));
+        assert_eq!(cleaned["unknown_count"], json!(0));
+        assert_eq!(cleaned["items_count"], json!(1));
+        assert!(cleaned["event_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e.get("type").and_then(Value::as_str) != Some("item_unknown")));
+        // Экспортные копии (`*_export.json`, `*_export_1.json`) не изменены.
+        for path in [&export, &export_1] {
+            let copy: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(
+                copy["unknown"],
+                json!({"Шкура": 2, "Кость": 1}),
+                "{} не должен изменяться",
+                path.display()
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

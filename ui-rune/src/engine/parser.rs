@@ -1711,6 +1711,16 @@ impl SessionStats {
         count
     }
 
+    /// Полная очистка неизвестных текущей сессии: вместе с событиями
+    /// `item_unknown` в журнале (после сохранения упоминания не возвращаются,
+    /// а сессия только из неизвестных становится пустой).
+    pub fn clear_unknown_with_log(&mut self) -> i64 {
+        let count = self.clear_unknown();
+        self.event_log
+            .retain(|e| e.get("type").and_then(Value::as_str) != Some("item_unknown"));
+        count
+    }
+
     pub fn snapshot(&mut self) -> StatsSnapshot {
         let unknown_total: i64 = self.unknown.values().sum();
         let items_count = self.items.values().sum::<i64>() + unknown_total;

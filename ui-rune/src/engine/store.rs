@@ -2305,17 +2305,28 @@ impl Database {
 
     /// Полная очистка неизвестных: история (`session_unknowns`) и упоминания
     /// неизвестных в сохранённых сессиях (payload.unknown, события item_unknown,
-    /// unknown_items/unknown_count). Возвращает число удалённых фактов истории.
+    /// unknown_items/unknown_count; `items_count` пересчитывается по известным
+    /// предметам, чтобы сессии только из неизвестных не оставались «нулевыми»).
+    /// Возвращает число удалённых фактов истории.
     pub fn clear_unknown_history(&mut self) -> rusqlite::Result<i64> {
         let tx = self.conn.transaction()?;
         let removed: i64 = tx
             .query_row("SELECT count(*) FROM session_unknowns", [], |r| r.get(0))
             .unwrap_or(0);
         tx.execute("DELETE FROM session_unknowns", [])?;
-        let rows: Vec<(i64, Option<String>)> = {
-            let mut stmt = tx.prepare("SELECT id, payload FROM sessions")?;
+        type Row = (i64, Option<String>, i64, i64, i64);
+        let rows: Vec<Row> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, payload, items_count, unknown_items, unknown_count FROM sessions",
+            )?;
             let mapped = stmt.query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
             })?;
             let mut out = Vec::new();
             for row in mapped {
@@ -2323,45 +2334,77 @@ impl Database {
             }
             out
         };
-        for (id, raw) in rows {
-            let Some(raw) = raw else { continue };
-            let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else { continue };
-            let Some(obj) = payload.as_object_mut() else { continue };
-            let has_unknown_map = obj
-                .get("unknown")
-                .and_then(Value::as_object)
-                .map(|m| !m.is_empty())
-                .unwrap_or(false);
-            let has_unknown_events = obj
-                .get("event_log")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .any(|e| e.get("type").and_then(Value::as_str) == Some("item_unknown"))
-                })
-                .unwrap_or(false);
-            let nonzero = obj
-                .get("unknown_count")
-                .map(|v| as_int(Some(v)) != 0)
-                .unwrap_or(false)
-                || obj
-                    .get("unknown_items")
-                    .map(|v| as_int(Some(v)) != 0)
-                    .unwrap_or(false);
-            if !(has_unknown_map || has_unknown_events || nonzero) {
-                continue;
+        for (id, raw, items_count_col, unknown_items_col, unknown_count_col) in rows {
+            let mut handled_payload = false;
+            if let Some(raw) = raw {
+                if let Ok(mut payload) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(obj) = payload.as_object_mut() {
+                        handled_payload = true;
+                        let has_unknown_map = obj
+                            .get("unknown")
+                            .and_then(Value::as_object)
+                            .map(|m| !m.is_empty())
+                            .unwrap_or(false);
+                        let has_unknown_events = obj
+                            .get("event_log")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter().any(|e| {
+                                    e.get("type").and_then(Value::as_str) == Some("item_unknown")
+                                })
+                            })
+                            .unwrap_or(false);
+                        let payload_nonzero = obj
+                            .get("unknown_count")
+                            .map(|v| as_int(Some(v)) != 0)
+                            .unwrap_or(false)
+                            || obj
+                                .get("unknown_items")
+                                .map(|v| as_int(Some(v)) != 0)
+                                .unwrap_or(false);
+                        let cols_nonzero = unknown_items_col != 0 || unknown_count_col != 0;
+                        if !(has_unknown_map || has_unknown_events || payload_nonzero || cols_nonzero) {
+                            continue;
+                        }
+                        // Количество известных предметов: сумма из items (если есть),
+                        // иначе items_count минус неизвестные.
+                        let unknown_from_map: i64 = obj
+                            .get("unknown")
+                            .and_then(Value::as_object)
+                            .map(|m| m.values().map(|v| as_int(Some(v)).max(0)).sum())
+                            .unwrap_or(0);
+                        let old_unknown_qty = if unknown_from_map > 0 {
+                            unknown_from_map
+                        } else {
+                            unknown_count_col.max(0)
+                        };
+                        let known_qty: i64 = match obj.get("items").and_then(Value::as_object) {
+                            Some(items) => items.values().map(|v| as_int(Some(v)).max(0)).sum(),
+                            None => (items_count_col - old_unknown_qty).max(0),
+                        };
+                        obj.insert("unknown".to_string(), json!({}));
+                        obj.insert("unknown_items".to_string(), json!(0));
+                        obj.insert("unknown_count".to_string(), json!(0));
+                        obj.insert("items_count".to_string(), json!(known_qty));
+                        if let Some(events) = obj.get_mut("event_log").and_then(Value::as_array_mut) {
+                            events.retain(|e| {
+                                e.get("type").and_then(Value::as_str) != Some("item_unknown")
+                            });
+                        }
+                        let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+                        tx.execute(
+                            "UPDATE sessions SET payload = ?1, items_count = ?2, unknown_items = 0, unknown_count = 0 WHERE id = ?3",
+                            params![text, known_qty, id],
+                        )?;
+                    }
+                }
             }
-            obj.insert("unknown".to_string(), json!({}));
-            obj.insert("unknown_items".to_string(), json!(0));
-            obj.insert("unknown_count".to_string(), json!(0));
-            if let Some(events) = obj.get_mut("event_log").and_then(Value::as_array_mut) {
-                events.retain(|e| e.get("type").and_then(Value::as_str) != Some("item_unknown"));
+            if !handled_payload && (unknown_items_col != 0 || unknown_count_col != 0) {
+                tx.execute(
+                    "UPDATE sessions SET items_count = MAX(items_count - unknown_count, 0), unknown_items = 0, unknown_count = 0 WHERE id = ?1",
+                    params![id],
+                )?;
             }
-            let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-            tx.execute(
-                "UPDATE sessions SET payload = ?1, unknown_items = 0, unknown_count = 0 WHERE id = ?2",
-                params![text, id],
-            )?;
         }
         tx.commit()?;
         Ok(removed)
@@ -5211,6 +5254,93 @@ INSERT INTO meta(key, value) VALUES('schema_version', '2');
         assert_eq!(book.price_of("Видящий истину (2 слота)"), Some(2500));
         let m = book.resolve_slots("Видящий истину", 2);
         assert_eq!(m.price, Some(2500));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_unknown_history_cleans_payload_items_count_and_legacy_rows() {
+        let dir = temp_dir("clear_unknown_history_db");
+        let db_path = dir.join("loottrack.db");
+        let mut db = Database::open(&db_path).unwrap();
+        // 1) Сессия только с неизвестными (после очистки должна стать пустой).
+        db.save_session(
+            "session_20261201_100000.json",
+            &json!({
+                "saved_at": "2026-12-01T10:00:00", "elapsed_seconds": 60,
+                "gold_picked": 0, "items_value": 0, "total": 0, "per_hour": 0,
+                "items_count": 2, "unknown_items": 1, "unknown_count": 2,
+                "location": "Пещеры", "items": {}, "unknown": {"Шкура": 2},
+                "event_log": [
+                    {"type": "item_unknown", "name": "Шкура", "quantity": 2, "price": null, "total": 0, "location": "Пещеры", "time": "10:00:01"}
+                ]
+            }),
+        )
+        .unwrap();
+        // 2) Сессия с известным предметом и неизвестным.
+        db.save_session(
+            "session_20261202_100000.json",
+            &json!({
+                "saved_at": "2026-12-02T10:00:00", "elapsed_seconds": 60,
+                "gold_picked": 50, "items_value": 100, "total": 150, "per_hour": 9000,
+                "items_count": 3, "unknown_items": 1, "unknown_count": 2,
+                "location": "Пещеры", "items": {"Морион": 1}, "unknown": {"Шкура": 2},
+                "event_log": [
+                    {"type": "item", "name": "Морион", "quantity": 1, "price": 100, "total": 100, "location": "Пещеры", "time": "10:00:01"},
+                    {"type": "item_unknown", "name": "Шкура", "quantity": 2, "price": null, "total": 0, "location": "Пещеры", "time": "10:00:02"}
+                ]
+            }),
+        )
+        .unwrap();
+        // 3) Legacy-строка с битым payload и ненулевыми колонками неизвестных.
+        db.conn
+            .execute(
+                "INSERT INTO sessions(file, date, duration, gold, items_value, total, per_hour, items_count, \
+                 unknown_items, unknown_count, location, payload) \
+                 VALUES('session_legacy.json', '2026-11-01 10:00', 10, 0, 0, 0, 0, 4, 1, 2, 'Пещеры', 'not-json')",
+                [],
+            )
+            .unwrap();
+        let hist_before = db.unknown_history(None);
+        assert_eq!(hist_before.len(), 1, "одно имя «Шкура» из двух сессий");
+        assert_eq!(hist_before[0].qty, 4);
+        assert_eq!(hist_before[0].sessions, 2);
+        let removed = db.clear_unknown_history().unwrap();
+        assert_eq!(removed, 2, "2 строки session_unknowns");
+        assert!(db.unknown_history(None).is_empty());
+        // Сессия только с неизвестными стала пустой: не видна в истории/аналитике
+        // (legacy-строка с битым payload остаётся как есть, но без неизвестных).
+        let hist = db.history(10);
+        let files: Vec<String> = hist
+            .iter()
+            .filter_map(|e| e.get("file").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(files.len(), 2, "история: {files:?}");
+        assert!(files.contains(&"session_20261202_100000.json".to_string()));
+        assert!(files.contains(&"session_legacy.json".to_string()));
+        assert!(!files.contains(&"session_20261201_100000.json".to_string()));
+        assert!(db.analytics_sessions().iter().all(|s| s.file != "session_20261201_100000.json"));
+        // Сессия с известным предметом: items_count = 1 (только известные).
+        let p2 = db.load_session("session_20261202_100000.json").expect("сессия 2");
+        assert_eq!(p2["unknown"], json!({}));
+        assert_eq!(p2["unknown_items"], json!(0));
+        assert_eq!(p2["unknown_count"], json!(0));
+        assert_eq!(p2["items_count"], json!(1));
+        let events = p2["event_log"].as_array().cloned().unwrap_or_default();
+        assert_eq!(events.len(), 1, "осталось только событие item: {events:?}");
+        assert_eq!(events[0]["type"], json!("item"));
+        // Legacy-строка: колонки обнулены, items_count уменьшен на unknown_count.
+        let (ic, ui, uc): (i64, i64, i64) = db
+            .conn
+            .query_row(
+                "SELECT items_count, unknown_items, unknown_count FROM sessions WHERE file = 'session_legacy.json'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((ic, ui, uc), (2, 0, 0));
+        // Повторная очистка безопасна.
+        assert_eq!(db.clear_unknown_history().unwrap(), 0);
+        drop(db);
         let _ = fs::remove_dir_all(&dir);
     }
 }

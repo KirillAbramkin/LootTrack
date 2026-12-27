@@ -1219,6 +1219,7 @@ impl PanelState {
             return;
         }
         self.error.clear();
+        let prev_status = self.status.clone();
         self.status = match cmd.as_str() {
             "set_price" => "цена сохранена".to_string(),
             "delete_price" => "цена удалена".to_string(),
@@ -1229,6 +1230,9 @@ impl PanelState {
             "clear_aliases" => "синонимы очищены".to_string(),
             "remove_unknown" => "трофей убран из неизвестных".to_string(),
             "clear_unknown" => "неизвестные очищены".to_string(),
+            // Фоновое перечитывание истории после «Очистить всё» не затирает
+            // статус «неизвестные и история очищены».
+            "get_unknowns_after_clear" => prev_status,
             "set_settings" => "настройки сохранены".to_string(),
             "reset_settings" => "настройки сброшены".to_string(),
             "create_profile" => "профиль создан".to_string(),
@@ -1289,15 +1293,23 @@ impl PanelState {
                 self.analytics_stale = true;
             }
             "clear_unknown" => {
+                // Выбранный неизвестный и форма привязки больше не актуальны.
+                self.sel_unknown = None;
+                self.unknown_suggestions.clear();
+                self.unknown_target.text.clear();
+                self.unknown_price.text.clear();
+                self.unknown_slots = 0;
                 if data.get("history_cleared").is_some() {
                     self.unknown_history.clear();
-                    self.unknown_suggestions.clear();
                     self.status = "неизвестные и история очищены".to_string();
                 }
-                // Перечитываем историю неизвестных из движка (и после полной очистки тоже).
-                self.queue_follow_up("get_unknowns", "get_unknowns", None);
+                // Перечитываем историю неизвестных из движка (и после полной очистки тоже);
+                // отдельное имя pending сохраняет статус после ответа.
+                self.queue_follow_up("get_unknowns", "get_unknowns_after_clear", None);
             }
-            "get_unknowns" => self.unknown_history = parse_unknown_history(data),
+            "get_unknowns" | "get_unknowns_after_clear" => {
+                self.unknown_history = parse_unknown_history(data)
+            }
             "get_price_suggestions" => self.unknown_suggestions = parse_price_suggestions(data),
             "get_prices" | "get_prices_after_set" | "get_prices_after_delete" => {
                 let (rows, total, shown) = parse_price_response(data);
@@ -1515,6 +1527,7 @@ impl PanelState {
 fn display_cmd(cmd: &str) -> &str {
     match cmd {
         "get_prices_after_set" | "get_prices_after_delete" => "get_prices",
+        "get_unknowns_after_clear" => "get_unknowns",
         other => other,
     }
 }
@@ -2359,7 +2372,7 @@ fn history_view(s: &State) -> El {
                         .items_center()
                         .child(
                             small_btn(&format!("history-open-{}", row_data.file), "Просмотр", DIM)
-                                .help("Открыть окно сессии с трофеями и монстрами")
+                                .help("Открыть сессию во вкладке «Текущая сессия»")
                                 .on_press(move |s: &mut State| {
                                     request(
                                         s,
@@ -4151,11 +4164,20 @@ mod tests {
             sessions: 1,
         }];
         s.panel.unknown_suggestions = vec![("Шкура".to_string(), 100)];
+        s.panel.sel_unknown = Some("Шкура".to_string());
+        s.panel.unknown_slots = 2;
         s.panel.pending.push((1, "clear_unknown".to_string()));
         s.panel.apply_result(1, true, &json!({"cleared": 3, "history_cleared": 2}), "");
         assert!(s.panel.unknown_history.is_empty());
         assert!(s.panel.unknown_suggestions.is_empty());
+        assert!(s.panel.sel_unknown.is_none(), "выбранный неизвестный сброшен");
+        assert_eq!(s.panel.unknown_slots, 0);
         assert_eq!(s.panel.status, "неизвестные и история очищены");
+        // Ответ фонового get_unknowns_after_clear не затирает статус.
+        s.panel.pending.push((10, "get_unknowns_after_clear".to_string()));
+        s.panel.apply_result(10, true, &json!({"current": [], "history": []}), "");
+        assert_eq!(s.panel.status, "неизвестные и история очищены");
+        assert!(s.panel.unknown_history.is_empty());
         // Без флага history — прежний статус, история не трогается локально.
         s.panel.unknown_history = vec![UnknownHistoryRow {
             name: "Шкура".to_string(),

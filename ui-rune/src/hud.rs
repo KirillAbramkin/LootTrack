@@ -167,7 +167,7 @@ pub struct State {
     /// Headless-сцены панели: главное окно рисует `panel::view` вместо HUD.
     /// В живом приложении всегда false.
     pub panel_preview: bool,
-    /// Состояние отдельного окна «Аналитика и история».
+    /// Состояние вкладки «Аналитика» (встроенной в единое окно панели).
     pub analytics_win: crate::analytics_window::AnalyticsWindowState,
 }
 
@@ -278,8 +278,8 @@ impl State {
                     self.exp_hud = exp_hud;
                     crate::set_hud_size(self.theme, self.collapsed, self.scale, self.exp_hud);
                 }
-                // Открытая модалка «Текущая сессия» живёт на каждом новом снимке;
-                // просмотр сохранённой сессии не перезаписываем.
+                // Открытая вкладка «Текущая сессия» (живая) обновляется на каждом
+                // новом снимке; просмотр сохранённой сессии не перезаписываем.
                 if self
                     .panel
                     .session_view
@@ -1626,7 +1626,7 @@ mod tests {
     }
 
     #[test]
-    fn current_session_modal_refreshes_on_every_stats() {
+    fn current_session_tab_refreshes_on_every_stats() {
         let mut state = State::default();
         state.apply(Message::Stats(Stats {
             total: 100,
@@ -1733,7 +1733,7 @@ mod tests {
     }
 
     #[test]
-    fn session_modal_and_hud_buttons_build() {
+    fn session_tab_and_hud_buttons_build() {
         use crate::theme::Theme;
 
         let mut state = State::default();
@@ -1782,5 +1782,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn analytics_refreshes_after_session_delete() {
+        let mut state = State::default();
+        state.panel.pending.push((1, "delete_session".to_string()));
+        state.apply(Message::Result {
+            id: 1,
+            ok: true,
+            data: serde_json::json!({"deleted": true, "file": "session_x.json", "reset": false}),
+            error: String::new(),
+        });
+        // Флаг обработан: hud вызывает request_refresh для встроенной аналитики.
+        assert!(!state.panel.analytics_stale);
+        // Движка нет — request_refresh фиксирует попытку перечитать аналитику.
+        assert_eq!(state.analytics_win.error, "движок не запущен");
+        // Неуспешное удаление аналитику не перечитывает.
+        state.analytics_win.error.clear();
+        state.panel.pending.push((2, "delete_session".to_string()));
+        state.apply(Message::Result {
+            id: 2,
+            ok: true,
+            data: serde_json::json!({"deleted": false, "file": "session_x.json", "reset": false}),
+            error: String::new(),
+        });
+        assert!(state.analytics_win.error.is_empty());
     }
 }

@@ -682,13 +682,15 @@ impl Engine {
     /// неизвестных в сохранённых сессиях.
     fn cmd_clear_unknown(&mut self, data: &Value) -> Result<Value, CommandError> {
         let _ = data_obj(data)?;
-        let cleared = self.stats.clear_unknown();
         let with_history = data.get("history").and_then(Value::as_bool).unwrap_or(false);
         if with_history {
-            let history_cleared = self.store.clear_unknown_history();
+            // Полная очистка: неизвестные текущей сессии + события item_unknown
+            // в её журнале + история и упоминания в сохранённых сессиях.
+            let cleared = self.stats.clear_unknown_with_log();
+            let history_cleared = self.store.clear_unknown_history().map_err(CommandError)?;
             Ok(json!({"cleared": cleared, "history_cleared": history_cleared}))
         } else {
-            Ok(json!({"cleared": cleared}))
+            Ok(json!({"cleared": self.stats.clear_unknown()}))
         }
     }
 
@@ -1793,10 +1795,38 @@ mod tests {
         assert_eq!(stored["unknown"], json!({}), "payload.unknown очищен");
         assert_eq!(stored["unknown_items"], json!(0));
         assert_eq!(stored["unknown_count"], json!(0));
+        assert_eq!(stored["items_count"], json!(0), "items_count пересчитан по известным предметам");
         let events = stored["event_log"].as_array().cloned().unwrap_or_default();
         assert!(
             events.iter().all(|e| e.get("type").and_then(Value::as_str) != Some("item_unknown")),
             "события item_unknown удалены: {events:?}"
+        );
+        // Журнал текущей сессии тоже очищен от item_unknown — после сохранения
+        // упоминания неизвестных не возвращаются.
+        assert!(
+            engine
+                .stats
+                .event_log
+                .iter()
+                .all(|e| e.get("type").and_then(Value::as_str) != Some("item_unknown")),
+            "в event_log текущей сессии не осталось item_unknown"
+        );
+        let current_file = engine.store.current_file().to_string();
+        engine.handle_command(EngineCommand {
+            name: "save".to_string(),
+            data: json!({}),
+            id: Some(7),
+        });
+        assert!(
+            engine
+                .db
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .load_session(&current_file)
+                .is_none(),
+            "сессия только с неизвестными после очистки считается пустой и не сохраняется"
         );
         // Повторная очистка безопасна.
         let res = engine.router_apply("clear_unknown", &json!({"history": true})).unwrap();
