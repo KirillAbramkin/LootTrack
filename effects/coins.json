@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "id": "coins",
+  "name": "Монеты",
+  "duration_ms": 2200,
+  "layers": [
+    {
+      "type": "coins",
+      "delay_ms": 0,
+      "seed": 0,
+      "count": 24,
+      "speed_min": 0.7,
+      "speed_max": 1.4,
+      "size_min": 18,
+      "size_max": 30,
+      "alpha": 1.0,
+      "fade": 0.5,
+      "safe_radius": 300
+    }
+  ]
+}

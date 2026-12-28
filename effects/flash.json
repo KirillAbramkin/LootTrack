@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "id": "flash",
+  "name": "Вспышка",
+  "duration_ms": 1400,
+  "layers": [
+    {
+      "type": "flash",
+      "delay_ms": 0,
+      "seed": 0,
+      "color": "#ffffff",
+      "alpha": 0.35,
+      "fade_p": 0.4
+    }
+  ]
+}

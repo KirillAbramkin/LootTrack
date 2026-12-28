@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "id": "meteors",
+  "name": "Метеоры",
+  "duration_ms": 2200,
+  "layers": [
+    {
+      "type": "meteors",
+      "delay_ms": 0,
+      "seed": 0,
+      "count": 14,
+      "angle_deg": 32,
+      "speed_min": 950,
+      "speed_max": 1500,
+      "length": 180,
+      "thickness": 6,
+      "color": "#ffd88a",
+      "alpha": 1.0,
+      "spawn_ms": 700,
+      "life_ms": 1500,
+      "trail_dots": 6
+    }
+  ]
+}

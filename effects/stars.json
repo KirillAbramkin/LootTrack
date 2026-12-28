@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "id": "stars",
+  "name": "Звёзды",
+  "duration_ms": 2200,
+  "layers": [
+    {
+      "type": "stars",
+      "delay_ms": 0,
+      "seed": 0,
+      "count": 42,
+      "colors": ["#ffffff", "#ffe9a8", "#f2c954", "#cfe8ff"],
+      "size_min": 5,
+      "size_max": 14,
+      "spawn_ms": 900,
+      "life_ms": 800,
+      "x_min": 0.05,
+      "x_max": 0.95,
+      "y_min": 0.08,
+      "y_max": 0.85,
+      "alpha": 1.0
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "id": "confetti",
+  "name": "Конфетти",
+  "duration_ms": 2200,
+  "layers": [
+    {
+      "type": "confetti",
+      "delay_ms": 0,
+      "seed": 0,
+      "count": 80,
+      "colors": ["#f2c954", "#ff6b6b", "#66ccff", "#88e08a", "#ff9ff3", "#ffffff"],
+      "size_min": 7,
+      "size_max": 16,
+      "speed_min": 0.55,
+      "speed_max": 1.1,
+      "sway_px": 40,
+      "sway_cycles": 2.0,
+      "alpha": 0.95,
+      "fade": 0.5,
+      "ratio": 0.55
+    }
+  ]
+}

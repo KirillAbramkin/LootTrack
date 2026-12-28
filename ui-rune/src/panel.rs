@@ -2931,13 +2931,8 @@ fn send_tiers(s: &mut State, tiers: &[(i64, String, String)]) {
     );
 }
 
-fn anim_label(kind: &str) -> &'static str {
-    match kind {
-        "cards" => "карты",
-        "coins" => "монеты",
-        "rings" | "sparks" | "cards2" => "кольца",
-        _ => "нет",
-    }
+fn anim_label(kind: &str) -> String {
+    crate::fx::label_for_ids(kind)
 }
 
 fn preview_fx(s: &mut State, kind: &str) {
@@ -3249,30 +3244,43 @@ fn picker_modal(s: &State) -> El {
             );
         }
     } else {
-        for (kind, label) in [
-            ("none", "Нет"),
-            ("rings", "Кольца"),
-            ("cards", "Карты"),
-            ("coins", "Монеты"),
-        ] {
-            if !query.is_empty() && !label.to_lowercase().contains(&query) {
+        // Галочки: можно отметить несколько эффектов — при срабатывании порога
+        // все выбранные запустятся одновременно.
+        for (id, name) in crate::fx::catalog_info() {
+            if !query.is_empty()
+                && !name.to_lowercase().contains(&query)
+                && !id.to_lowercase().contains(&query)
+            {
                 continue;
             }
-            let kind_value = kind.to_string();
+            let selected = crate::fx::has_id(&p.new_animation, &id);
+            let toggle_id = id.clone();
+            let preview_id = id.clone();
             list.push_child(
                 row()
-                    .key(format!("pick-anim-{kind}"))
+                    .key(format!("pick-anim-{id}"))
                     .w_full()
                     .gap(8.0)
                     .items_center()
-                    .child(text(label.to_string()).font(BODY).color(TEXT))
+                    .child(
+                        btn(
+                            &format!("pick-anim-toggle-{id}"),
+                            if selected { "☑" } else { "☐" },
+                            if selected { OK } else { DIM },
+                        )
+                        .help("Отметить эффект (можно несколько — сработают вместе)")
+                        .on_press(move |s: &mut State| {
+                            s.panel.new_animation = crate::fx::toggle_id(&s.panel.new_animation, &toggle_id);
+                        }),
+                    )
+                    .child(text(name).font(BODY).color(if selected { TEXT } else { DIM }))
                     .child(el().grow(1.0))
                     .child(
-                        btn(&format!("pick-anim-take-{kind}"), "Посмотреть и выбрать", GOLD).on_press(move |s: &mut State| {
-                            s.panel.new_animation = kind_value.clone();
-                            s.panel.picker = None;
-                            preview_fx(s, &kind_value);
-                        }),
+                        btn(&format!("pick-anim-play-{id}"), "▶", OK)
+                            .help("Посмотреть эффект")
+                            .on_press(move |s: &mut State| {
+                                preview_fx(s, &preview_id);
+                            }),
                     ),
             );
         }
@@ -3280,8 +3288,49 @@ fn picker_modal(s: &State) -> El {
     let title = if kind == "sound" {
         "Выбор звука"
     } else {
-        "Выбор анимации"
+        "Выбор анимации (можно несколько)"
     };
+    let mut card = col()
+        .key("picker-card")
+        .w(480.0)
+        .max_h(470.0)
+        .gap(8.0)
+        .padding(12.0)
+        .radius(10.0)
+        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(text(title).font(BODY).color(TEXT))
+                .child(el().grow(1.0))
+                .child(
+                    btn("picker-close", "×", DIM).on_press(|s: &mut State| {
+                        s.panel.picker = None;
+                    }),
+                ),
+        )
+        .child(
+            field("picker-search", &p.picker_filter, 440.0).on_edit(|s: &mut State| &mut s.panel.picker_filter),
+        );
+    if kind != "sound" {
+        card = card.child(
+            text("Отметь галочками одну или несколько анимаций — при срабатывании порога они запустятся одновременно.")
+                .font(SECTION)
+                .color(DIM),
+        );
+    }
+    card = card.child(list);
+    if kind != "sound" {
+        card = card.child(
+            row().w_full().items_center().child(el().grow(1.0)).child(
+                btn("picker-done", "Готово", OK).on_press(|s: &mut State| {
+                    s.panel.picker = None;
+                }),
+            ),
+        );
+    }
     col()
         .key("picker-overlay")
         .absolute(0.0, 0.0)
@@ -3290,33 +3339,7 @@ fn picker_modal(s: &State) -> El {
         .items_center()
         .justify_center()
         .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
-        .child(
-            col()
-                .key("picker-card")
-                .w(480.0)
-                .max_h(430.0)
-                .gap(8.0)
-                .padding(12.0)
-                .radius(10.0)
-                .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
-                .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .child(text(title).font(BODY).color(TEXT))
-                        .child(el().grow(1.0))
-                        .child(
-                            btn("picker-close", "×", DIM).on_press(|s: &mut State| {
-                                s.panel.picker = None;
-                            }),
-                        ),
-                )
-                .child(
-                    field("picker-search", &p.picker_filter, 440.0).on_edit(|s: &mut State| &mut s.panel.picker_filter),
-                )
-                .child(list),
-        )
+        .child(card)
 }
 
 fn finish_wizard(s: &mut State) {
@@ -3803,7 +3826,7 @@ fn settings_view(s: &State) -> El {
             ),
     );
     tier_card_rows.push(
-        text("порог — сумма в голде, звук — файл из sounds, анимация — эффект на весь экран")
+        text("порог — сумма в голде, звук — файл из sounds, анимация — один или несколько эффектов (галочки, срабатывают одновременно)")
             .font(SECTION)
             .color(DIM),
     );
@@ -6175,6 +6198,33 @@ mod tests {
         let _ = prices_view(&s);
         s.panel.section = Section::Unknown;
         let _ = unknown_view(&s);
+    }
+
+    #[test]
+    fn animation_picker_allows_multiple_effects_and_labels() {
+        let mut s = state();
+        assert_eq!(anim_label("cards"), "карты");
+        assert_eq!(anim_label("cards,coins"), "карты + монеты");
+        assert_eq!(anim_label("rings,sparks,flash"), "кольца + искры + вспышка");
+        assert_eq!(anim_label("none"), "нет");
+        assert_eq!(anim_label(""), "нет");
+
+        // Пикер анимации строится с галочками; отмеченные id сохраняются в строке.
+        s.panel.picker = Some("animation".to_string());
+        s.panel.new_animation = "cards,coins".to_string();
+        let modal = picker_modal(&s);
+        assert_eq!(modal.key_ref(), Some("picker-overlay"));
+        let toggled = crate::fx::toggle_id(&s.panel.new_animation, "cards");
+        assert_eq!(toggled, "coins");
+        let added = crate::fx::toggle_id(&toggled, "stars");
+        assert_eq!(added, "coins,stars");
+
+        // Форма порога с несколькими эффектами и подписью собирается.
+        s.panel.picker = None;
+        s.panel.section = Section::Settings;
+        s.panel.alert_tiers = vec![(5000, "game.mp3".to_string(), "cards,coins".to_string())];
+        s.panel.new_animation = added;
+        assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
     }
 }
 

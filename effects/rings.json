@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "id": "rings",
+  "name": "Кольца",
+  "duration_ms": 2200,
+  "layers": [
+    {
+      "type": "rings",
+      "delay_ms": 0,
+      "seed": 0,
+      "count": 3,
+      "start_radius": 90,
+      "end_radius": 700,
+      "width": 2,
+      "color": "#f2c954",
+      "alpha": 0.45,
+      "stagger": 0.08
+    }
+  ]
+}
