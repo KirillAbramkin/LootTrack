@@ -307,6 +307,17 @@ impl State {
                 } else {
                     Level::Warn
                 };
+                if self.stats.location_pending {
+                    self.status = if self.stats.location_raw.trim().is_empty() {
+                        "локация не распознана — уточните в панели".to_string()
+                    } else {
+                        format!(
+                            "локация не распознана: {} — уточните в панели",
+                            self.stats.location_raw.trim()
+                        )
+                    };
+                    self.status_level = Level::Warn;
+                }
             }
             Message::Window { found, .. } => {
                 self.stats.window_found = found;
@@ -396,6 +407,22 @@ impl State {
                                 self.panel.error = format!("горячие клавиши: {err}");
                                 self.panel.status.clear();
                             }
+                        }
+                    }
+                    // После успешного уточнения локации выполняем отложенное действие:
+                    // сброс сессии или закрытие приложения (сессия уже с валидной локацией).
+                    if pending_cmd == "clarify_location" {
+                        let action = self.panel.clarify_action;
+                        self.panel.clarify_action = crate::panel::ClarifyAction::ClarifyOnly;
+                        match action {
+                            crate::panel::ClarifyAction::Reset => {
+                                let _ = crate::send_cmd("reset", None);
+                            }
+                            crate::panel::ClarifyAction::Quit => {
+                                crate::snapshot_positions();
+                                crate::quit_app();
+                            }
+                            crate::panel::ClarifyAction::ClarifyOnly => {}
                         }
                     }
                 }
@@ -774,6 +801,27 @@ fn dialog_btn(key: &str, label: &str, color: Color, theme: Theme) -> El {
     )
 }
 
+/// Закрытие приложения: при нераспознанной локации сначала открывает панель
+/// с выбором локации из справочника; после выбора приложение закроется.
+pub fn request_quit(s: &mut State, tx: &mut Tx) {
+    if s.stats.location_pending {
+        crate::panel::open_clarify(s, crate::panel::ClarifyAction::Quit);
+    } else {
+        crate::snapshot_positions();
+        tx.quit();
+    }
+}
+
+/// Сброс сессии: при нераспознанной локации сначала просит выбрать её из
+/// справочника, затем движок получает `reset` (сохранение с новой локацией).
+pub fn reset_session(s: &mut State) {
+    if s.stats.location_pending {
+        crate::panel::open_clarify(s, crate::panel::ClarifyAction::Reset);
+    } else {
+        crate::send_cmd("reset", None);
+    }
+}
+
 pub(crate) fn reset_dialog(theme: Theme, compact: bool) -> El {
     let card = plate_style(
         col()
@@ -798,7 +846,7 @@ pub(crate) fn reset_dialog(theme: Theme, compact: bool) -> El {
                             .padding(4.0)
                             .on_press(|s: &mut State| {
                                 s.confirm_reset = false;
-                                crate::send_cmd("reset", None);
+                                reset_session(s);
                             }),
                     )
                     .child(
@@ -821,7 +869,7 @@ pub(crate) fn reset_dialog(theme: Theme, compact: bool) -> El {
                 .gap(8.0)
                 .child(dialog_btn("reset-yes", "Да", c_ok(theme), theme).on_press(|s: &mut State| {
                     s.confirm_reset = false;
-                    crate::send_cmd("reset", None);
+                    reset_session(s);
                 }))
                 .child(
                     dialog_btn("reset-no", "Отмена", c_dim(theme), theme).on_press(|s: &mut State| {
@@ -956,10 +1004,7 @@ fn header_row(s: &State, status_text: &str, status_color: Color) -> El {
         )
         .child(
             icon_btn("hud-close", "Закрыть LootTrack", &ICONS.close, c_danger(theme), 12.0, theme)
-                .on_press(|_: &mut State, tx: &mut Tx| {
-                    crate::snapshot_positions();
-                    tx.quit();
-                }),
+                .on_press(|s: &mut State, tx: &mut Tx| request_quit(s, tx)),
         )
 }
 
@@ -1301,10 +1346,7 @@ fn strip_view_vertical(s: &State) -> El {
                                 .w(26.0)
                                 .h(26.0)
                                 .padding(4.0)
-                                .on_press(|_: &mut State, tx: &mut Tx| {
-                    crate::snapshot_positions();
-                    tx.quit();
-                }),
+                                .on_press(|s: &mut State, tx: &mut Tx| request_quit(s, tx)),
                         ),
                 )
                 // Нижний ряд: пауза 38 px + «О программе» 24 px (38 + 6 + 24 = 68 ≤ 76 px),
@@ -1446,8 +1488,10 @@ fn hud_view(s: &State) -> El {
         return strip_view_vertical(s);
     }
     let theme = s.theme;
-    // Уведомление важнее статуса: показываем его в шапке, пока оно не угасло.
-    let (status_text, status_color) = if !s.notice.is_empty() {
+    // Нераспознанная локация важнее уведомлений; иначе уведомление важнее статуса.
+    let (status_text, status_color) = if s.stats.location_pending {
+        (s.status.clone(), c_warn(theme))
+    } else if !s.notice.is_empty() {
         (s.notice.clone(), level_color(s.status_level, theme))
     } else {
         (s.status.clone(), level_color(s.status_level, theme))
@@ -1853,6 +1897,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn location_pending_status_and_clarify_action() {
+        use crate::theme::Theme;
+        let mut state = State::default();
+        state.apply(Message::Stats(Stats {
+            location_pending: true,
+            location_raw: "Пес Теней".to_string(),
+            ..Stats::default()
+        }));
+        assert!(state.status.contains("локация не распознана"));
+        assert!(state.status.contains("Пес Теней"));
+        for theme in [Theme::Glass, Theme::Royal] {
+            for collapsed in [false, true] {
+                let s = State {
+                    theme,
+                    collapsed,
+                    stats: Stats {
+                        location_pending: true,
+                        location_raw: "Пес Теней".to_string(),
+                        ..Stats::default()
+                    },
+                    ..State::default()
+                };
+                assert!(hud_view(&s).key_ref().is_some());
+            }
+        }
+        // После успешного clarify_location отложенный Reset сбрасывается и
+        // отправляется reset (в тесте без движка send_cmd — no-op).
+        let mut s = State::default();
+        s.panel.location_clarify = Some(crate::panel::LocationClarify {
+            raw: "Пес Теней".to_string(),
+            ..Default::default()
+        });
+        s.panel.clarify_action = crate::panel::ClarifyAction::Reset;
+        s.panel.pending.push((9, "clarify_location".to_string()));
+        s.apply(Message::Result {
+            id: 9,
+            ok: true,
+            data: serde_json::json!({"location": "Лес Теней", "pending": false}),
+            error: String::new(),
+        });
+        assert!(s.panel.location_clarify.is_none());
+        assert_eq!(s.panel.clarify_action, crate::panel::ClarifyAction::ClarifyOnly);
+        // Ошибка clarify_location оставляет модалку и отложенное действие.
+        s.panel.location_clarify = Some(crate::panel::LocationClarify::default());
+        s.panel.clarify_action = crate::panel::ClarifyAction::Reset;
+        s.panel.pending.push((10, "clarify_location".to_string()));
+        s.apply(Message::Result {
+            id: 10,
+            ok: false,
+            data: serde_json::Value::Null,
+            error: "нет такой локации".to_string(),
+        });
+        assert!(s.panel.location_clarify.is_some());
+        assert_eq!(s.panel.clarify_action, crate::panel::ClarifyAction::Reset);
     }
 
     #[test]

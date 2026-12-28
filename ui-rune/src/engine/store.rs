@@ -283,7 +283,7 @@ pub const LEGACY_DEFAULT_EXCLUDED_LOCATIONS: &[&str] = &["Столица Вар�
 pub const DEFAULT_EXCLUDED_LOCATIONS: &[&str] = &[
     // Столица
     "Аранта",
-    "Варлон",
+    "Столица Варлон",
     // Призыв
     "Арена замка Алнор",
     "Арена замка Вальден",
@@ -597,7 +597,7 @@ impl Settings {
 
 /// Нормализованный ключ названия локации для списка мирных: как в `LocationBook`
 /// (регистр, ё→е, латинские двойники, пунктуация/пробелы) и без приставки
-/// «Столица » (OCR пишет «Столица Варлон», а справочник — «Варлон»).
+/// «Столица » (на случай старого написания «Варлон» без приставки).
 pub fn excluded_key(name: &str) -> String {
     let loose = crate::engine::parser::loose_location_key(name);
     let stripped = loose.strip_prefix("столица ").unwrap_or(&loose);
@@ -4857,7 +4857,7 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
             DEFAULT_EXCLUDED_LOCATIONS.iter().map(|s| excluded_key(s)).collect();
         assert_eq!(unique_keys.len(), 105);
         for required in [
-            "Аранта", "Варлон", "Поле боя", "Арена", "Таинственный остров",
+            "Аранта", "Столица Варлон", "Поле боя", "Арена", "Таинственный остров",
             "Вершина Исфьелля", "Арена замка Алнор", "Академия Магии", "Башня Ксеноса",
             "Кваник (квест)", "Безумный пикник",
         ] {

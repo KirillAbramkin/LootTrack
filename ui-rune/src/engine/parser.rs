@@ -1095,6 +1095,108 @@ impl LocationBook {
         self.reference.len()
     }
 
+    /// Загружен ли эталонный справочник локаций.
+    pub fn has_reference(&self) -> bool {
+        !self.reference.is_empty()
+    }
+
+    /// Каноническое имя локации из справочника (для уточнения пользователем).
+    /// Без справочника возвращает исходную строку (fallback).
+    pub fn canonical(&self, name: &str) -> Option<String> {
+        let text = name.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if self.reference.is_empty() {
+            return Some(text.to_string());
+        }
+        let loose = loose_location_key(text);
+        if let Some(exact) = self.ref_index.get(&loose) {
+            return Some(exact.clone());
+        }
+        if let Some(found) = self.match_reference_structured(&loose) {
+            return Some(found);
+        }
+        self.match_reference_prefix(&loose)
+    }
+
+    /// Уникальные канонические названия из справочника (в порядке БД) для пикера.
+    pub fn reference_names(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for r in &self.reference {
+            if seen.insert(r.loose.clone()) {
+                out.push(
+                    self.ref_index
+                        .get(&r.loose)
+                        .cloned()
+                        .unwrap_or_else(|| r.name.clone()),
+                );
+            }
+        }
+        out
+    }
+
+    /// Похожие локации из справочника для сырого OCR-текста (топ `limit`).
+    pub fn suggestions(&self, raw: &str, limit: usize) -> Vec<String> {
+        if raw.trim().is_empty() || self.reference.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let loose = loose_location_key(raw);
+        if loose.is_empty() {
+            return Vec::new();
+        }
+        let mut scored: Vec<(f64, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        for name in self.reference_names() {
+            let key = loose_location_key(&name);
+            if !seen.insert(key.clone()) || key == loose {
+                continue;
+            }
+            let mut m = SequenceMatcher::new(&loose, &key);
+            let mut ratio = m.ratio();
+            if key.starts_with(&loose) || loose.starts_with(&key) {
+                ratio = ratio.max(0.82);
+            }
+            if ratio > 0.0 {
+                scored.push((ratio, name));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.1.cmp(&b.1))
+        });
+        scored
+            .into_iter()
+            .filter(|(score, _)| *score >= 0.35)
+            .take(limit)
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    /// Уникальное начало эталонного названия (например, обрезанное OCR
+    /// «Центральная Алхимическая» → «Центральная Алхимическая Лаборатория»).
+    fn match_reference_prefix(&self, loose: &str) -> Option<String> {
+        if self.reference.is_empty() || loose.chars().count() < 8 {
+            return None;
+        }
+        let prefix = format!("{loose} ");
+        let mut found: Option<&str> = None;
+        for r in &self.reference {
+            if !r.loose.starts_with(&prefix) {
+                continue;
+            }
+            match found {
+                Some(existing) if existing != r.loose.as_str() => return None,
+                None => found = Some(r.loose.as_str()),
+                _ => {}
+            }
+        }
+        let key = found?;
+        self.ref_index.get(key).cloned()
+    }
+
     fn read_reference(path: &std::path::Path) -> Result<Vec<String>, String> {
         if !path.is_file() {
             return Err("файл не найден".to_string());
@@ -1161,7 +1263,10 @@ impl LocationBook {
     /// `plausible()` кандидатов длиной ≥ 5 и без числовых эталонных имён
     /// («Скверна 7» и «Скверна» не должны становиться «Скверна 1»).
     fn match_reference_fuzzy(&self, loose: &str) -> Option<String> {
-        if self.reference.is_empty() || loose.chars().count() < LOC_REF_FUZZY_MIN_LEN {
+        if self.reference.is_empty()
+            || loose.chars().count() < LOC_REF_FUZZY_MIN_LEN
+            || loose.chars().any(|c| c.is_ascii_digit())
+        {
             return None;
         }
         let mut best_name: Option<String> = None;
@@ -1190,18 +1295,35 @@ impl LocationBook {
             .trim_matches(|c: char| matches!(c, ' ' | '.' | ':' | '-' | '—' | '_'))
             .to_string();
         let key = Self::key(&name);
+        let loose = loose_location_key(&name);
+        // Со справочником: только эталонные локации, без добавления новых имён
+        // и без приоритета старых «known» (там могли остаться OCR-ошибки).
+        if !self.reference.is_empty() {
+            if !loose.is_empty() {
+                if let Some(exact) = self.ref_index.get(&loose) {
+                    return Some(exact.clone());
+                }
+                if let Some(found) = self.match_reference_structured(&loose) {
+                    return Some(found);
+                }
+                if let Some(found) = self.match_reference_prefix(&loose) {
+                    return Some(found);
+                }
+                if let Some(found) = self.match_reference_fuzzy(&loose) {
+                    return Some(found);
+                }
+            }
+            self.rejected += 1;
+            return None;
+        }
+        // Без справочника (файл отсутствует/не прочитан) — прежнее поведение.
         if let Some(exact) = self.index.get(&key) {
             return Some(exact.clone());
         }
-        let loose = loose_location_key(&name);
-        // Известные локации из сессий имеют приоритет (в т.ч. латинские двойники/пунктуация).
         if !loose.is_empty() {
             if let Some(exact_known) = self.known.iter().find(|known| loose_location_key(known) == loose) {
                 return Some(exact_known.clone());
             }
-        }
-        if let Some(found) = self.match_reference_structured(&loose) {
-            return Some(found);
         }
         if !Self::plausible(&name) {
             self.rejected += 1;
@@ -1224,9 +1346,6 @@ impl LocationBook {
             if best_ratio >= LOC_FUZZY_THRESHOLD {
                 return Some(best);
             }
-        }
-        if let Some(found) = self.match_reference_fuzzy(&loose) {
-            return Some(found);
         }
         self.known.push(name.clone());
         self.index.insert(key, name.clone());
@@ -1586,6 +1705,21 @@ impl SessionStats {
         self.loc_items_base = self.items_value;
         super::log_info("domain.stats", &format!("Локация: {}", name));
         true
+    }
+
+    /// Подтверждение локации пользователем/валидным OCR, когда текущая локация
+    /// ещё «Неизвестно»: ставит имя, не сбрасывая уже накопленные за сессию
+    /// золото/предметы/время — они относятся к подтверждённой локации.
+    pub fn confirm_location(&mut self, name: &str) -> bool {
+        if name.is_empty() || name == UNKNOWN_LOCATION || name == self.location {
+            return false;
+        }
+        if self.location == UNKNOWN_LOCATION {
+            self.location = name.to_string();
+            super::log_info("domain.stats", &format!("Локация подтверждена: {}", name));
+            return true;
+        }
+        self.set_location(name)
     }
 
     pub fn location_summary(&self) -> Vec<LocationStat> {
@@ -2188,10 +2322,12 @@ mod tests {
 
     #[test]
     fn location_book_matches_reference_and_floors() {
+        // Старые known (включая мусор) не должны влиять при загруженном справочнике.
         let known = vec![
             "Столица Варлон".to_string(),
             "Мертвый город".to_string(),
             "Адамант".to_string(),
+            "а ФФ Снк".to_string(),
         ];
         let reference: Vec<String> = [
             "Заброшенные шахты. -1-й этаж",
@@ -2199,17 +2335,22 @@ mod tests {
             "Заброшенные шахты. -3-й этаж",
             "Пирамида. 1-й этаж",
             "Пирамида. 2-й этаж",
-            "Варлон",
+            "Столица Варлон",
             "Аранта",
+            "Адамант",
             "Скверна 1",
             "Скверна 2",
             "Мёртвый город",
+            "Лес Теней",
+            "Эльтан",
+            "Центральная Алхимическая Лаборатория",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
         let mut book = LocationBook::new(known);
         book.set_reference(&reference);
+        assert!(book.has_reference());
         assert_eq!(book.reference_len(), reference.len());
         // OCR без слова «этаж» и с мусорным хвостом.
         assert_eq!(
@@ -2225,23 +2366,36 @@ mod tests {
             book.accept("Заброшенные шахты. -2-й этаж").as_deref(),
             Some("Заброшенные шахты. -2-й этаж")
         );
-        // Известные локации сохраняются (не подменяются эталоном «Варлон»).
+        // Канонические имена справочника (включая «Столица Варлон» и ё→е).
         assert_eq!(book.accept("Столица Варлон").as_deref(), Some("Столица Варлон"));
-        assert_eq!(book.accept("Мёртвый город").as_deref(), Some("Мертвый город"));
+        assert_eq!(book.accept("СТОЛИЦА ВАРЛОН").as_deref(), Some("Столица Варлон"));
+        assert_eq!(book.accept("Мёртвый город").as_deref(), Some("Мёртвый город"));
+        assert_eq!(book.accept("Мертвый город").as_deref(), Some("Мёртвый город"));
         assert_eq!(book.accept("Адамант").as_deref(), Some("Адамант"));
         assert_eq!(book.accept("Аранта").as_deref(), Some("Аранта"));
         assert_eq!(book.accept("Скверна 1").as_deref(), Some("Скверна 1"));
+        // OCR-ошибки и обрезанные названия ведут к эталону.
+        assert_eq!(book.accept("Пес Теней").as_deref(), Some("Лес Теней"));
+        assert_eq!(book.accept("Эльан").as_deref(), Some("Эльтан"));
+        assert_eq!(
+            book.accept("Центральная Алхимическая").as_deref(),
+            Some("Центральная Алхимическая Лаборатория")
+        );
         // Числовые/короткие имена не подменяются эталонным фаззи.
         assert_eq!(book.accept("Скверна 7"), None);
         assert_eq!(book.accept("Скверна 8"), None);
         let skipped = book.accept("Скверна");
         assert_ne!(skipped.as_deref(), Some("Скверна 1"));
         assert_eq!(book.accept("Ирис 2"), None);
-        // Мусор по-прежнему отбрасывается, чистое новое имя добавляется.
+        // Мусор и любые новые имена отклоняются: только справочник.
+        let rejected_before = book.rejected;
         assert_eq!(book.accept("О"), None);
         assert_eq!(book.accept("???"), None);
         assert_eq!(book.accept("Sew Срхс"), None);
-        assert_eq!(book.accept("Новая пещера").as_deref(), Some("Новая пещера"));
+        assert_eq!(book.accept("а ФФ Снк"), None);
+        assert_eq!(book.accept("рр - МИ"), None);
+        assert_eq!(book.accept("Новая пещера"), None);
+        assert!(book.rejected >= rejected_before + 5);
         // Короткие имена не уводятся фаззи в «Ирис».
         let mut short = LocationBook::new(Vec::<String>::new());
         short.set_reference(&["Ирис".to_string()]);
@@ -2251,27 +2405,64 @@ mod tests {
     }
 
     #[test]
-    fn location_book_known_locations_take_priority() {
+    fn location_book_reference_ignores_old_known_and_builds_suggestions() {
         let known = vec![
             "Эльан".to_string(),
             "Мертвый город".to_string(),
+            "Пес Теней".to_string(),
+            "а ФФ Снк".to_string(),
             "Столица Варлон".to_string(),
         ];
-        let reference: Vec<String> = ["Эльтан", "Мёртвый город", "Варлон"]
+        let reference: Vec<String> = ["Эльтан", "Мёртвый город", "Лес Теней", "Столица Варлон"]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let mut book = LocationBook::new(known);
         book.set_reference(&reference);
-        // OCR-опечатка/латиница у известной локации остаётся известной, а не уходит в «Эльтан».
-        assert_eq!(book.accept("Эльанн").as_deref(), Some("Эльан"));
-        assert_eq!(book.accept("Эльaн").as_deref(), Some("Эльан"));
-        assert_eq!(book.accept("Эльан").as_deref(), Some("Эльан"));
+        // Старые known игнорируются: опечатки уходят в эталон, мусор отклоняется.
+        assert_eq!(book.accept("Эльан").as_deref(), Some("Эльтан"));
+        assert_eq!(book.accept("Эльанн").as_deref(), Some("Эльтан"));
+        assert_eq!(book.accept("Эльaн").as_deref(), Some("Эльтан"));
         assert_eq!(book.accept("Эльтан").as_deref(), Some("Эльтан"));
-        // ё в верхнем регистре и латинская o в известной локации.
-        assert_eq!(book.accept("МЁРТВЫЙ ГОРОД").as_deref(), Some("Мертвый город"));
-        assert_eq!(book.accept("Мёртвый гoрод").as_deref(), Some("Мертвый город"));
+        assert_eq!(book.accept("МЁРТВЫЙ ГОРОД").as_deref(), Some("Мёртвый город"));
+        assert_eq!(book.accept("Мёртвый гoрод").as_deref(), Some("Мёртвый город"));
         assert_eq!(book.accept("Столица Варлон").as_deref(), Some("Столица Варлон"));
+        assert_eq!(book.accept("Пес Теней").as_deref(), Some("Лес Теней"));
+        assert_eq!(book.accept("а ФФ Снк"), None);
+        // canonical / reference_names / suggestions.
+        assert_eq!(book.canonical("лес теней").as_deref(), Some("Лес Теней"));
+        assert_eq!(book.canonical("столица варлон").as_deref(), Some("Столица Варлон"));
+        assert_eq!(book.canonical("мусор"), None);
+        let mut names = book.reference_names();
+        names.sort();
+        let mut expected = reference.clone();
+        expected.sort();
+        assert_eq!(names, expected);
+        let hints = book.suggestions("Пес Теней", 3);
+        assert_eq!(hints.first().map(String::as_str), Some("Лес Теней"));
+        assert!(book.suggestions("а ФФ Снк", 3).iter().all(|n| n != "а ФФ Снк"));
+        assert!(book.suggestions("", 3).is_empty());
+    }
+
+    #[test]
+    fn confirm_location_keeps_accrued_unknown_segment() {
+        let mut stats = SessionStats::new(None);
+        stats.apply(&Event::Gold(GoldEvent {
+            amount: 777,
+            time: "12:00:00".to_string(),
+            location: UNKNOWN_LOCATION.to_string(),
+        }));
+        assert_eq!(stats.total(), 777);
+        assert!(stats.confirm_location("Лес Теней"));
+        assert_eq!(stats.location, "Лес Теней");
+        let summary = stats.location_summary();
+        let row = summary
+            .iter()
+            .find(|s| s.location == "Лес Теней")
+            .expect("подтверждённая локация в сводке");
+        assert_eq!(row.total, 777);
+        assert!(!stats.confirm_location("Лес Теней"));
+        assert!(!stats.confirm_location(UNKNOWN_LOCATION));
     }
 
     #[test]
@@ -2288,10 +2479,28 @@ mod tests {
             .join("locations.db");
         let mut book = LocationBook::new(Vec::<String>::new());
         book.load_reference(&path);
+        assert!(book.has_reference());
         assert_eq!(book.reference_len(), 223);
+        let names = book.reference_names();
+        assert!(names.iter().any(|n| n == "Столица Варлон"), "в справочнике Столица Варлон");
+        assert!(!names.iter().any(|n| n == "Варлон"), "старого Варлона нет");
+        for name in &names {
+            assert_eq!(book.accept(name).as_deref(), Some(name.as_str()), "эталон {name}");
+        }
         assert_eq!(
             book.accept("Заброшенные шахты -3-Й 9").as_deref(),
             Some("Заброшенные шахты. -3-й этаж")
+        );
+        assert_eq!(book.accept("Пес Теней").as_deref(), Some("Лес Теней"));
+        assert_eq!(book.accept("Эльан").as_deref(), Some("Эльтан"));
+        assert_eq!(
+            book.accept("Центральная Алхимическая").as_deref(),
+            Some("Центральная Алхимическая Лаборатория")
+        );
+        assert_eq!(book.canonical("столица варлон").as_deref(), Some("Столица Варлон"));
+        assert_eq!(
+            book.suggestions("Пес Теней", 3).first().map(String::as_str),
+            Some("Лес Теней")
         );
         assert_eq!(book.accept("Пирамида 1-Й 9").as_deref(), Some("Пирамида. 1-й этаж"));
         assert_eq!(book.accept("Пирамида 2-Й 9").as_deref(), Some("Пирамида. 2-й этаж"));
@@ -2307,7 +2516,18 @@ mod tests {
             let name = format!("Скверна {n}");
             assert_eq!(book.accept(&name).as_deref(), Some(name.as_str()), "{name}");
         }
-        for bad in ["Скверна 7", "Скверна 8", "Ирис 2", "Адамант 2", "О", "???", "Sew Срхс"] {
+        for bad in [
+            "Скверна 7",
+            "Скверна 8",
+            "Ирис 2",
+            "Адамант 2",
+            "О",
+            "???",
+            "Sew Срхс",
+            "а ФФ Снк",
+            "рр - МИ",
+            "бобр а",
+        ] {
             assert_eq!(book.accept(bad), None, "{bad}");
         }
         assert_ne!(book.accept("Скверна").as_deref(), Some("Скверна 1"));

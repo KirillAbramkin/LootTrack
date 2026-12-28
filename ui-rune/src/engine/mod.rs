@@ -150,7 +150,7 @@ pub fn trace_frame_num() -> u64 {
 
 pub const PROTOCOL_VERSION: i64 = 2;
 
-pub const DATA_COMMANDS: [&str; 37] = [
+pub const DATA_COMMANDS: [&str; 39] = [
     "reset", "save", "set_settings", "reset_settings", "get_settings", "get_prices",
     "get_price_suggestions", "set_price", "delete_price", "get_aliases", "clear_aliases",
     "set_alias", "bind_price", "remove_unknown", "clear_unknown", "get_unknowns",
@@ -159,6 +159,7 @@ pub const DATA_COMMANDS: [&str; 37] = [
     "get_regions", "reload_regions", "check_regions", "preview_sound", "pick_regions",
     "pause", "resume",
     "get_profiles", "create_profile", "rename_profile", "delete_profile", "switch_profile",
+    "get_locations", "clarify_location",
 ];
 
 fn legacy_arg_count(name: &str) -> Option<usize> {
@@ -257,6 +258,8 @@ fn stats_message(
     item_values: &std::collections::BTreeMap<String, i64>,
     exp_enabled: bool,
     exp_hud: bool,
+    location_pending: bool,
+    location_raw: &str,
 ) -> Value {
     let mut obj = match snapshot.to_dict() {
         Value::Object(map) => map,
@@ -270,6 +273,8 @@ fn stats_message(
     obj.insert("item_values".to_string(), json!(item_values));
     obj.insert("exp_enabled".to_string(), json!(exp_enabled));
     obj.insert("exp_hud".to_string(), json!(exp_hud));
+    obj.insert("location_pending".to_string(), json!(location_pending));
+    obj.insert("location_raw".to_string(), json!(location_raw));
     if let Some(ocr) = ocr {
         obj.insert("ocr".to_string(), ocr);
     }
@@ -342,6 +347,11 @@ pub struct Engine {
     pub window_found: bool,
     pub last_ocr: Option<Instant>,
     pub last_loc_scan: Option<Instant>,
+    /// Локация не подтверждена по справочнику: сохранение сессии заблокировано
+    /// до выбора правильной локации пользователем (или валидного OCR).
+    pub location_pending: bool,
+    /// Сырой текст OCR последней нераспознанной локации (для подсказки в UI).
+    pub location_raw: String,
     pub last_exp_ocr: Option<Instant>,
     pub exp_primed: bool,
     pub silent_streak: usize,
@@ -512,6 +522,9 @@ impl Engine {
         }
         // Имя профиля в HUD не показываем (решение пользователя): никаких notice
         // с именем профиля; статус — только в ответе команды для панели.
+        if self.location_save_blocked() {
+            return Err("локация не подтверждена — уточните локацию перед сменой профиля".to_string());
+        }
         let prev_location = self.stats.location.clone();
         let saved = self.try_save()?;
         self.activate_profile_storage(id)?;
@@ -611,6 +624,8 @@ impl Engine {
             window_found: false,
             last_ocr: None,
             last_loc_scan: None,
+            location_pending: false,
+            location_raw: String::new(),
             last_exp_ocr: None,
             exp_primed: false,
             silent_streak: 0,
@@ -637,6 +652,21 @@ impl Engine {
 
     pub fn push_stats(&mut self) {
         let snapshot = self.stats.snapshot();
+        // Если в сессии уже есть данные, а локация ещё не подтверждена
+        // (например, OCR не успел её прочитать) — включаем ожидание уточнения,
+        // чтобы UI показал предупреждение и не дал сохранить сессию без локации.
+        if self.locations.has_reference()
+            && self.stats.location == UNKNOWN_LOCATION
+            && !self.location_pending
+            && !store::payload_is_empty(&snapshot.to_dict())
+        {
+            self.location_pending = true;
+            self.location_raw.clear();
+            log_warn(
+                "engine",
+                "Локация не подтверждена (в сессии есть данные) — сохранение ждёт подтверждения",
+            );
+        }
         let last_event = self.stats.last_event().to_string();
         let item_values = self.stats.item_values();
         let paused = self.town_paused || self.paused_flag;
@@ -654,6 +684,8 @@ impl Engine {
             &item_values,
             exp_enabled,
             exp_hud,
+            self.location_pending,
+            &self.location_raw,
         );
         self.emit_json(msg);
         self.last_emit = Instant::now();
@@ -765,6 +797,120 @@ impl Engine {
     /// отдельной сессии (защита от кратковременных ошибок OCR локации).
     const LOCATION_SPLIT_MIN_SECONDS: i64 = 10;
 
+    /// Сессия с данными не может сохраняться, пока локация не подтверждена по
+    /// справочнику (pending или «Неизвестно»/не из списка). Пустая сессия не
+    /// блокирует reset/save (сохранять нечего).
+    pub(crate) fn location_save_blocked(&mut self) -> bool {
+        if !self.locations.has_reference() {
+            return false;
+        }
+        let loc_ok = self.locations.canonical(&self.stats.location).is_some();
+        if !self.location_pending && loc_ok {
+            return false;
+        }
+        !store::payload_is_empty(&self.stats.snapshot().to_dict())
+    }
+
+    /// Запоминает нераспознанную локацию (сырой текст OCR) и переводит движок в
+    /// режим ожидания подтверждения; сохранение сессии блокируется.
+    fn mark_location_unresolved(&mut self, text: &str) {
+        if !self.locations.has_reference() {
+            return;
+        }
+        let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let raw: String = cleaned.chars().take(80).collect();
+        let changed = !self.location_pending || self.location_raw != raw;
+        self.location_pending = true;
+        self.location_raw = raw;
+        if changed {
+            let shown = if self.location_raw.is_empty() {
+                "текст не распознан".to_string()
+            } else {
+                format!("«{}»", self.location_raw)
+            };
+            log_warn(
+                "engine",
+                &format!(
+                    "Локация не распознана по справочнику: {} — сохранение сессии ждёт подтверждения",
+                    shown
+                ),
+            );
+            self.push_stats();
+        }
+    }
+
+    /// Применяет подтверждённую локацию (из OCR или выбора пользователя),
+    /// снимает pending и при необходимости разделяет сессию как при смене локации.
+    fn apply_confirmed_location(
+        &mut self,
+        canonical: String,
+        allow_split: bool,
+    ) -> Result<(bool, bool), String> {
+        let was_pending = self.location_pending;
+        let prev = self.stats.location.clone();
+        let excluded = self.settings.excluded_locations();
+        let split = allow_split
+            && prev != UNKNOWN_LOCATION
+            && self.locations.canonical(&prev).is_some()
+            && Self::should_split_location(&prev, &canonical, self.stats.elapsed(), &excluded);
+        let mut saved = false;
+        if split {
+            // Сначала проверяем, что сохранение разрешено (pending уже снят
+            // вызывающим) и не потеряем данные при ошибке записи.
+            saved = match self.try_save() {
+                Ok(saved) => saved,
+                Err(err) => return Err(format!("Не удалось сохранить сессию: {err}")),
+            };
+            self.store.rotate();
+            self.stats.reset();
+            self.last_save = Instant::now();
+        }
+        let changed = if prev == UNKNOWN_LOCATION || split {
+            self.stats.confirm_location(&canonical)
+        } else if prev != canonical {
+            self.stats.set_location(&canonical)
+        } else {
+            false
+        };
+        if split {
+            let text = if was_pending {
+                if saved {
+                    "Локация подтверждена — сессия сохранена, начата новая"
+                } else {
+                    "Локация подтверждена — начата новая сессия"
+                }
+            } else if saved {
+                "Локация завершена — сессия сохранена"
+            } else {
+                "Новая локация — начата сессия"
+            };
+            self.notify(text, "ok");
+        } else if changed && was_pending {
+            self.notify(&format!("Локация подтверждена: {}", canonical), "ok");
+        }
+        // Мирные локации — пауза; выход из мирной — продолжить.
+        let now_excluded = excluded.contains(&store::excluded_key(&canonical));
+        if now_excluded {
+            if !self.town_paused {
+                self.town_paused = true;
+                if !self.paused_flag {
+                    self.stats.pause();
+                }
+                self.notify(&format!("пауза: {}", canonical), "info");
+            }
+        } else if self.town_paused {
+            self.town_paused = false;
+            if !self.paused_flag {
+                self.stats.resume();
+            }
+            self.notify("фарм продолжен", "ok");
+        }
+        self.location_pending = false;
+        self.location_raw.clear();
+        self.push_stats();
+        Ok((saved, split))
+    }
+
     /// Нужно ли завершить текущую сессию отдельной записью при смене локации.
     /// Мирные локации и «Неизвестно» не считаются локациями фарма.
     pub(crate) fn should_split_location(
@@ -810,64 +956,17 @@ impl Engine {
             if self.locations.rejected % 10 == 1 {
                 log_debug("engine", &format!("Отброшено название локации: {:?}", text));
             }
+            self.mark_location_unresolved(&text);
             return;
         };
-        let excluded = self.settings.excluded_locations();
-        let now_excluded = excluded.contains(&store::excluded_key(&name));
-        let prev = self.stats.location.clone();
-        let split = Self::should_split_location(&prev, &name, self.stats.elapsed(), &excluded);
-        if split {
-            // Фарм в предыдущей локации завершён: сохраняем её отдельной сессией
-            // и начинаем новую для следующей локации (мирная — сразу на паузе).
-            // При ошибке записи сессию НЕ ротируем и НЕ сбрасываем: данные не теряются,
-            // следующая попытка смены локации повторит сохранение.
-            let saved = match self.try_save() {
-                Ok(saved) => saved,
-                Err(err) => {
-                    log_warn(
-                        "engine",
-                        &format!("Разделение локации отменено, сессия не сброшена: {err}"),
-                    );
-                    self.notify("Не удалось сохранить сессию — данные не сброшены", "warn");
-                    return;
-                }
-            };
-            self.store.rotate();
-            self.stats.reset();
-            self.last_save = Instant::now();
-            self.notify(
-                if saved {
-                    "Локация завершена — сессия сохранена"
-                } else {
-                    "Новая локация — начата сессия"
-                },
-                "ok",
+        // Валидное название из справочника (или fallback без справочника):
+        // обычная смена локации; если до этого ждали подтверждения — снимаем pending.
+        if let Err(err) = self.apply_confirmed_location(name, true) {
+            log_warn(
+                "engine",
+                &format!("Разделение локации отменено, сессия не сброшена: {err}"),
             );
-            self.push_stats();
-        }
-        let changed = self.stats.set_location(&name) || split;
-        if now_excluded {
-            if !self.town_paused {
-                self.town_paused = true;
-                if !self.paused_flag {
-                    self.stats.pause();
-                }
-                self.notify(&format!("пауза: {}", name), "info");
-                self.push_stats();
-            }
-            return;
-        }
-        if self.town_paused {
-            self.town_paused = false;
-            if !self.paused_flag {
-                self.stats.resume();
-            }
-            self.notify("фарм продолжен", "ok");
-            self.push_stats();
-            return;
-        }
-        if changed {
-            self.push_stats();
+            self.notify("Не удалось сохранить сессию — данные не сброшены", "warn");
         }
     }
 
@@ -886,6 +985,13 @@ impl Engine {
     }
 
     fn save(&mut self) -> bool {
+        if self.location_save_blocked() {
+            log_warn(
+                "engine",
+                "Сохранение отложено: локация не подтверждена по справочнику",
+            );
+            return false;
+        }
         match self.try_save() {
             Ok(saved) => saved,
             Err(err) => {
@@ -896,6 +1002,9 @@ impl Engine {
     }
 
     fn autosave(&mut self) {
+        if self.location_save_blocked() {
+            return;
+        }
         let interval = self.settings.get_f64("engine.autosave_seconds", 300.0);
         if self.last_save.elapsed().as_secs_f64() < interval {
             return;
@@ -1108,14 +1217,34 @@ impl Engine {
             return;
         }
         if name == "save" {
+            if self.location_save_blocked() {
+                self.emit_result(
+                    id,
+                    false,
+                    None,
+                    "локация не подтверждена — уточните локацию в панели",
+                );
+                return;
+            }
             let saved = self.save();
             self.emit_result(id, true, Some(json!({"saved": saved})), "");
             return;
         }
         if name == "reset" {
+            if self.location_save_blocked() {
+                self.emit_result(
+                    id,
+                    false,
+                    None,
+                    "локация не подтверждена — уточните локацию перед сбросом сессии",
+                );
+                return;
+            }
             let saved = self.save();
             self.store.rotate();
             self.stats.reset();
+            self.location_pending = false;
+            self.location_raw.clear();
             self.last_save = Instant::now();
             if saved {
                 self.notify("Сессия сохранена, начата новая", "ok");
@@ -1348,6 +1477,109 @@ mod tests {
             .iter()
             .find(|m| m["t"] == "result" && m["id"] == id)
             .unwrap_or_else(|| panic!("нет result для id={id}: {messages:?}"))
+    }
+
+    #[test]
+    fn unconfirmed_location_blocks_save_and_clarify_unlocks() {
+        let dir = temp_dir("location_clarify");
+        let dir_text = dir.to_string_lossy().to_string();
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let paths = Paths::new(&dir_text, Some(&dir_text));
+        let mut engine = Engine::new(
+            paths,
+            Box::new(NullAudio::new(0.8)),
+            None,
+            Box::new(move |value: Value| sink.lock().unwrap().push(value)),
+        )
+        .unwrap();
+        engine.locations.set_reference(&[
+            "Лес Теней".to_string(),
+            "Адамант".to_string(),
+            "Столица Варлон".to_string(),
+        ]);
+        engine.stats.apply(&Event::Gold(GoldEvent {
+            amount: 500,
+            time: "12:00:00".to_string(),
+            location: UNKNOWN_LOCATION.to_string(),
+        }));
+        engine.mark_location_unresolved("Пес Теней");
+        assert!(engine.location_pending);
+        assert_eq!(engine.location_raw, "Пес Теней");
+        assert_eq!(engine.stats.location, UNKNOWN_LOCATION);
+        assert!(engine.location_save_blocked());
+
+        // Пока локация не подтверждена — save/reset отклоняются, сессия не теряется.
+        engine.handle_command(cmd("save", 1));
+        engine.handle_command(cmd("reset", 2));
+        {
+            let messages = captured.lock().unwrap();
+            assert_eq!(result_for(&messages, 1)["ok"], false);
+            assert!(result_for(&messages, 1)["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("локация не подтверждена"));
+            assert_eq!(result_for(&messages, 2)["ok"], false);
+            assert!(messages.iter().all(|m| m["t"] != "session_saved"));
+        }
+        assert_eq!(engine.stats.total(), 500, "reset не сбросил сессию");
+
+        // Справочник и подсказки для модалки уточнения.
+        let listed = engine
+            .router_apply("get_locations", &json!({"raw": "Пес Теней"}))
+            .unwrap();
+        assert!(listed["locations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Лес Теней"));
+        assert_eq!(listed["suggestions"][0], "Лес Теней");
+        // Неверное имя отклоняется, ожидание сохраняется.
+        assert!(engine
+            .router_apply("clarify_location", &json!({"location": "а ФФ Снк"}))
+            .is_err());
+        assert!(engine.location_pending);
+        // Подтверждение канонической локации снимает блокировку.
+        let clarified = engine
+            .router_apply("clarify_location", &json!({"location": "лес теней"}))
+            .unwrap();
+        assert_eq!(clarified["location"], "Лес Теней");
+        assert_eq!(clarified["pending"], false);
+        assert!(!engine.location_pending);
+        assert_eq!(engine.stats.location, "Лес Теней");
+        assert!(!engine.location_save_blocked());
+
+        // Теперь сохранение проходит, локация в истории каноническая.
+        engine.handle_command(cmd("save", 3));
+        {
+            let messages = captured.lock().unwrap();
+            assert_eq!(result_for(&messages, 3)["ok"], true);
+            assert_eq!(result_for(&messages, 3)["data"]["saved"], true);
+            assert!(messages.iter().any(|m| m["t"] == "session_saved"));
+        }
+        let rows = engine.store.history(10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["location"], "Лес Теней");
+
+        // Валидный OCR тоже снимает ожидание (apply_confirmed_location).
+        engine.store.clear_history(true);
+        engine.stats.reset();
+        engine.mark_location_unresolved("???");
+        assert!(engine.location_pending);
+        engine
+            .apply_confirmed_location("Адамант".to_string(), true)
+            .unwrap();
+        assert!(!engine.location_pending);
+        assert_eq!(engine.stats.location, "Адамант");
+        assert!(engine.location_raw.is_empty());
+
+        // Пустая сессия не блокирует reset (сохранять нечего).
+        engine.stats.reset();
+        engine.location_pending = true;
+        engine.handle_command(cmd("reset", 4));
+        let messages = captured.lock().unwrap();
+        assert_eq!(result_for(&messages, 4)["ok"], true);
+        assert_eq!(result_for(&messages, 4)["data"]["reset"], true);
     }
 
     #[test]

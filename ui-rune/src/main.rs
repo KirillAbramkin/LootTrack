@@ -332,6 +332,16 @@ pub fn open_panel() {
     }
 }
 
+/// Закрывает приложение (после подтверждения локации/из трея).
+pub fn quit_app() {
+    snapshot_positions();
+    if let Ok(guard) = HANDLE.lock() {
+        if let Some(handle) = guard.as_ref() {
+            handle.quit();
+        }
+    }
+}
+
 /// Открывает окно «О программе» (кнопка «i» на HUD). Повторное нажатие
 /// показывает и фокусирует уже открытое окно, закрытое — пересоздаёт.
 pub fn open_info_window() {
@@ -1646,6 +1656,8 @@ fn demo(s: &mut State) {
         unknown_count: 4,
         elapsed: 870,
         location: "Пещеры голбинов".to_string(),
+        location_pending: false,
+        location_raw: String::new(),
         window_found: true,
         paused: false,
         last_event: "+1 500 голд".to_string(),
@@ -2037,10 +2049,7 @@ fn install_tray(handle: AppHandle<State>) {
             "analytics" => open_panel_analytics(),
             "pause" => toggle_pause(),
             "data" => open_data_dir(),
-            "quit" => {
-                snapshot_positions();
-                handle.quit();
-            }
+            "quit" => handle.update(|s: &mut State, tx: &mut Tx| hud::request_quit(s, tx)),
             _ => {}
         },
         _ => {}

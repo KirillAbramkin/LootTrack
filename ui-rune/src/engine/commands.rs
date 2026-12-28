@@ -23,7 +23,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T, CommandError> {
     Err(CommandError(msg.into()))
 }
 
-pub const MUTATIONS: [&str; 16] = [
+pub const MUTATIONS: [&str; 17] = [
     "reset",
     "delete_session",
     "clear_history",
@@ -40,6 +40,7 @@ pub const MUTATIONS: [&str; 16] = [
     "rename_profile",
     "delete_profile",
     "switch_profile",
+    "clarify_location",
 ];
 
 pub fn is_mutation(name: &str) -> bool {
@@ -473,6 +474,8 @@ impl Engine {
             "get_analytics" => self.cmd_get_analytics(data),
             "get_analytics_full" => self.cmd_get_analytics_full(data),
             "export_analytics" => self.cmd_export_analytics(data),
+            "get_locations" => self.cmd_get_locations(data),
+            "clarify_location" => self.cmd_clarify_location(data),
             "get_regions" => Ok(self.cmd_get_regions()),
             "reload_regions" => {
                 self.capture.reload();
@@ -487,6 +490,51 @@ impl Engine {
             "delete_profile" => self.cmd_delete_profile(data),
             "switch_profile" => self.cmd_switch_profile(data),
             _ => err(format!("неизвестная команда: {}", name)),
+        }
+    }
+
+    /// Справочник локаций для модалки уточнения + подсказки по сырому OCR-тексту.
+    fn cmd_get_locations(&self, data: &Value) -> Result<Value, CommandError> {
+        let raw = data
+            .get("raw")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.location_raw.clone());
+        let locations = self.locations.reference_names();
+        let suggestions = self.locations.suggestions(&raw, 6);
+        Ok(json!({
+            "locations": locations,
+            "suggestions": suggestions,
+            "raw": raw,
+        }))
+    }
+
+    /// Подтверждение локации пользователем: только каноническое имя из справочника.
+    fn cmd_clarify_location(&mut self, data: &Value) -> Result<Value, CommandError> {
+        let requested = cmd_as_text(data.get("location"), "location")?;
+        let Some(canonical) = self.locations.canonical(&requested) else {
+            return err("location: нет такой локации в справочнике");
+        };
+        if !self.locations.has_reference() {
+            return err("location: справочник локаций не загружен");
+        }
+        let prev_pending = self.location_pending;
+        let prev_raw = self.location_raw.clone();
+        match self.apply_confirmed_location(canonical.clone(), true) {
+            Ok((saved, split)) => Ok(json!({
+                "location": canonical,
+                "pending": false,
+                "saved": saved,
+                "split": split,
+            })),
+            Err(err_msg) => {
+                // Ошибка сохранения/применения — оставляем состояние ожидания.
+                self.location_pending = prev_pending;
+                self.location_raw = prev_raw;
+                err(err_msg)
+            }
         }
     }
 

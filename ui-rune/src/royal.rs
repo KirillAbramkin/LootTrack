@@ -84,12 +84,8 @@ fn pin_btn(s: &State, sz: f32, isz: f32) -> El {
 }
 
 fn close_btn(sz: f32, isz: f32) -> El {
-    ctrl_btn("hud-close", "Закрыть LootTrack", assets::royal_icon_close(), sz, isz).on_press(
-        |_: &mut State, tx: &mut Tx| {
-            crate::snapshot_positions();
-            tx.quit();
-        },
-    )
+    ctrl_btn("hud-close", "Закрыть LootTrack", assets::royal_icon_close(), sz, isz)
+        .on_press(|s: &mut State, tx: &mut Tx| hud::request_quit(s, tx))
 }
 
 /// Кнопка «О программе» в стиле квадратной плитки slotN.png (развёрнутый Royal).
