@@ -1268,6 +1268,11 @@ impl PanelState {
         if !ok {
             self.status.clear();
             self.error = format!("{}: {error}", display_cmd(&cmd));
+            if cmd == "get_locations" {
+                if let Some(clarify) = self.location_clarify.as_mut() {
+                    clarify.loading = false;
+                }
+            }
             return;
         }
         self.error.clear();
@@ -4013,7 +4018,12 @@ fn location_clarify_modal(s: &State) -> El {
             );
         }
         if shown == 0 {
-            list.push_child(text("Ничего не найдено — измените запрос").font(SECTION).color(DIM));
+            let empty = if c.locations.is_empty() {
+                "Список локаций недоступен: справочник не загружен или ошибка"
+            } else {
+                "Ничего не найдено — измените запрос"
+            };
+            list.push_child(text(empty).font(SECTION).color(DIM));
         }
     }
 

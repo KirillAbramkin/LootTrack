@@ -530,6 +530,10 @@ impl Engine {
         self.activate_profile_storage(id)?;
         self.profiles.set_active(id)?;
         self.stats.reset();
+        // Пустая сессия не блокирует переключение; старое ожидание локации
+        // сбрасываем, чтобы баннер не висел в новом профиле.
+        self.location_pending = false;
+        self.location_raw.clear();
         // Локация не сбрасывается: дропы нового профиля до следующего скана
         // локации не должны попадать в «Неизвестно».
         if prev_location != UNKNOWN_LOCATION {
@@ -1240,7 +1244,13 @@ impl Engine {
                 );
                 return;
             }
-            let saved = self.save();
+            let saved = match self.try_save() {
+                Ok(saved) => saved,
+                Err(err) => {
+                    self.emit_result(id, false, None, &format!("Не удалось сохранить сессию: {err}"));
+                    return;
+                }
+            };
             self.store.rotate();
             self.stats.reset();
             self.location_pending = false;

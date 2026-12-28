@@ -1175,6 +1175,28 @@ impl LocationBook {
             .collect()
     }
 
+    /// Неоднозначное начало: `loose + " "` — префикс двух и более разных
+    /// эталонов (например, «Зал замка» → 10 залов). Такое OCR-название должно
+    /// уходить в pending, а не выбираться по первому в БД/fuzzy.
+    fn has_ambiguous_prefix(&self, loose: &str) -> bool {
+        if loose.is_empty() || self.reference.is_empty() {
+            return false;
+        }
+        let prefix = format!("{loose} ");
+        let mut found: Option<&str> = None;
+        for r in &self.reference {
+            if !r.loose.starts_with(&prefix) {
+                continue;
+            }
+            match found {
+                Some(prev) if prev != r.loose.as_str() => return true,
+                None => found = Some(r.loose.as_str()),
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Уникальное начало эталонного названия (например, обрезанное OCR
     /// «Центральная Алхимическая» → «Центральная Алхимическая Лаборатория»).
     fn match_reference_prefix(&self, loose: &str) -> Option<String> {
@@ -1259,9 +1281,11 @@ impl LocationBook {
         None
     }
 
-    /// Нестрогий фаззи по не-этажным названиям эталона: только для прошедших
-    /// `plausible()` кандидатов длиной ≥ 5 и без числовых эталонных имён
-    /// («Скверна 7» и «Скверна» не должны становиться «Скверна 1»).
+    /// Нестрогий фаззи по не-этажным названиям эталона: кандидат длиной ≥ 5,
+    /// без цифр; эталонные имена с цифрами/этажами не участвуют («Скверна 7» и
+    /// «Скверна» не должны становиться «Скверна 1»). Ничья или слишком малый
+    /// отрыв от второго кандидата (< 0.03) отклоняются, чтобы не выбирать по
+    /// порядку БД.
     fn match_reference_fuzzy(&self, loose: &str) -> Option<String> {
         if self.reference.is_empty()
             || loose.chars().count() < LOC_REF_FUZZY_MIN_LEN
@@ -1271,18 +1295,26 @@ impl LocationBook {
         }
         let mut best_name: Option<String> = None;
         let mut best_ratio = 0.0f64;
+        let mut second_ratio = 0.0f64;
+        let mut seen: HashSet<&str> = HashSet::new();
         for r in &self.reference {
             if r.floor.is_some() || r.loose.chars().any(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if !seen.insert(r.loose.as_str()) {
                 continue;
             }
             let mut m = SequenceMatcher::new(loose, &r.loose);
             let ratio = m.ratio();
             if ratio > best_ratio {
+                second_ratio = best_ratio;
                 best_ratio = ratio;
                 best_name = Some(r.name.clone());
+            } else if ratio > second_ratio {
+                second_ratio = ratio;
             }
         }
-        if best_ratio >= LOC_REF_FUZZY_THRESHOLD {
+        if best_ratio >= LOC_REF_FUZZY_THRESHOLD && best_ratio - second_ratio >= 0.03 {
             best_name
         } else {
             None
@@ -1305,6 +1337,10 @@ impl LocationBook {
                 }
                 if let Some(found) = self.match_reference_structured(&loose) {
                     return Some(found);
+                }
+                if self.has_ambiguous_prefix(&loose) {
+                    self.rejected += 1;
+                    return None;
                 }
                 if let Some(found) = self.match_reference_prefix(&loose) {
                     return Some(found);
@@ -2496,6 +2532,14 @@ mod tests {
         assert_eq!(
             book.accept("Центральная Алхимическая").as_deref(),
             Some("Центральная Алхимическая Лаборатория")
+        );
+        // Неоднозначные обрезанные названия не выбираются по первому в БД/fuzzy.
+        for ambiguous in ["Зал замка", "Арена замка", "Замковое подземелье"] {
+            assert_eq!(book.accept(ambiguous), None, "{ambiguous}");
+        }
+        assert_eq!(
+            book.accept("Замковое подземелье Торкип").as_deref(),
+            Some("Замковое подземелье Торкил")
         );
         assert_eq!(book.canonical("столица варлон").as_deref(), Some("Столица Варлон"));
         assert_eq!(

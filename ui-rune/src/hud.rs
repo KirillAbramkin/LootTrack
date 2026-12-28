@@ -419,7 +419,6 @@ impl State {
                                 let _ = crate::send_cmd("reset", None);
                             }
                             crate::panel::ClarifyAction::Quit => {
-                                crate::snapshot_positions();
                                 crate::quit_app();
                             }
                             crate::panel::ClarifyAction::ClarifyOnly => {}
