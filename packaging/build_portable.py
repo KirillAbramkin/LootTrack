@@ -189,6 +189,9 @@ def assemble() -> None:
         source = ROOT / name
         if source.is_file():
             shutil.copy2(source, TARGET / name)
+    supporters_src = ROOT / "supporters.json"
+    if supporters_src.is_file():
+        shutil.copy2(supporters_src, TARGET / "supporters.json")
     for name in ("LootTrack.vbs", "README.txt", "INSTALL.txt"):
         shutil.copy2(PACK / name, TARGET / name)
     size = sum(p.stat().st_size for p in TARGET.rglob("*") if p.is_file())
@@ -329,6 +332,21 @@ def check() -> int:
             print(f"битый эффект {path.name}: нет layers")
             return 1
     print(f"effects: {len(effects)}")
+    supporters_path = TARGET / "supporters.json"
+    if not supporters_path.is_file():
+        print("нет supporters.json")
+        return 1
+    try:
+        supporters = json.loads(supporters_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"битый supporters.json: {exc}")
+        return 1
+    if not isinstance(supporters, list) or not all(
+        isinstance(x, str) and x.strip() for x in supporters
+    ):
+        print("supporters.json: нужен JSON-массив непустых ников")
+        return 1
+    print(f"supporters: {len(supporters)}")
     size_mb = sum(path.stat().st_size for path in TARGET.rglob("*") if path.is_file()) / 1024 / 1024
     print(f"portable: {size_mb:.1f} МБ")
     if size_mb > PORTABLE_TARGET_MB:

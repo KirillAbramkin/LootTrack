@@ -20,6 +20,7 @@ mod panel;
 mod analytics_window;
 mod protocol;
 mod royal;
+mod supporters;
 mod theme;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1406,11 +1407,12 @@ fn fx_deadline_set() -> bool {
 }
 
 /// Применяет настройки эффекта без перезапуска.
-pub fn apply_fx_settings(threshold: i64, duration_seconds: f32, intensity: f32, monitor: usize) {
+pub fn apply_fx_settings(threshold: i64, duration_seconds: f32, intensity: f32, monitor: usize, thanks_enabled: bool) {
     if let Ok(guard) = HANDLE.lock() {
         if let Some(handle) = guard.as_ref() {
             handle.update(move |s: &mut State, _| {
                 s.fx.configure(threshold, duration_seconds, intensity);
+                s.fx.set_thanks_enabled(thanks_enabled);
             });
         }
     }
@@ -2137,6 +2139,24 @@ fn load_fx_settings(project: &str, data_dir: Option<&str>) -> (i64, f32, f32, us
     )
 }
 
+/// Показывать ли ники поддержки при ценном дропе (`supporters.thanks`, по умолчанию да).
+fn load_supporters_thanks(project: &str, data_dir: Option<&str>) -> bool {
+    let dir = data_dir.unwrap_or(project);
+    let path = std::path::Path::new(dir).join("settings.json");
+    let Ok(bytes) = std::fs::read(path) else {
+        return true;
+    };
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return true;
+    };
+    value
+        .get("supporters")
+        .and_then(|v| v.get("thanks"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
 /// Позиции из settings.json (hud.x/y, panel.x/y), если сохранены.
 fn load_positions(project: &str, data_dir: Option<&str>) -> Option<((i32, i32), (i32, i32))> {
     let dir = data_dir.unwrap_or(project);
@@ -2349,6 +2369,7 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
     logo_loop();
     let (fx_threshold, fx_duration, fx_intensity, fx_monitor) =
         load_fx_settings(&args.project, args.data_dir.as_deref());
+    let supporters_thanks = load_supporters_thanks(&args.project, args.data_dir.as_deref());
     FX_MONITOR.store(fx_monitor, Ordering::Relaxed);
     let (_, _, fx_w, fx_h) = fx_monitor_rect(fx_monitor);
     let fx_w = fx_w.max(1) as u32;
@@ -2360,6 +2381,7 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
     });
     app.handle().update(move |s: &mut State, _| {
         s.fx.configure(fx_threshold, fx_duration, fx_intensity);
+        s.fx.set_thanks_enabled(supporters_thanks);
     });
     app.handle().update(move |s: &mut State, _| {
         s.pinned = pinned;
@@ -2590,8 +2612,9 @@ fn run_sidecar(args: Args) {
     if let Ok(mut guard) = PATHS.lock() {
         *guard = Some((args.project.clone(), data_dir.clone()));
     }
-    // Внешние эффекты дропа ищем и в --data-dir/effects.
+    // Внешние эффекты дропа и supporters.json ищем и в --data-dir.
     fx::set_data_dir(Path::new(&data_dir));
+    supporters::set_data_dir(Path::new(&data_dir));
     let app = build_app(&args, true, Some(previous));
     let handle = app.handle();
     // Штатный выход: Rune должен вернуть управление из app.run(), чтобы

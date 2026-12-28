@@ -30,6 +30,7 @@
     showBanner: true,
     sampleName: "Карта Борозубки",
     bannerIcon: "auto",
+    sampleThanks: "Murder, Разлом, WitherBlade",
   };
 
   const canvas = $("stage");
@@ -105,6 +106,9 @@
         name: state.sampleName,
         icon,
       });
+    }
+    if (state.sampleThanks.trim()) {
+      FX.thanks(ctx, state.elapsed, W, H, state.sampleThanks);
     }
     // таймлайн
     const tl = $("timeline");
@@ -500,6 +504,7 @@
     $("show-banner").addEventListener("change", () => { state.showBanner = $("show-banner").checked; });
     $("sample-name").addEventListener("input", () => { state.sampleName = $("sample-name").value; });
     $("banner-icon").addEventListener("change", () => { state.bannerIcon = $("banner-icon").value; });
+    $("sample-thanks").addEventListener("input", () => { state.sampleThanks = $("sample-thanks").value; });
 
     // мета
     $("eff-id").addEventListener("change", () => {

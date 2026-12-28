@@ -194,7 +194,7 @@
         { key: "speed_min", label: "Скорость мин, px/с", min: 0, max: 3000, step: 10, def: 620 },
         { key: "speed_max", label: "Скорость макс, px/с", min: 0, max: 3000, step: 10, def: 1150 },
         { key: "gravity", label: "Гравитация, px/с²", min: -3000, max: 4000, step: 20, def: 1400 },
-        { key: "size_min", label: "Размер монеты мин, px", min: 8, max: 120, step: 1, def: 30 },
+        { key: "size_min", label: "Размер монеты мин, px", min: 8, max: 160, step: 1, def: 30 },
         { key: "size_max", label: "Размер монеты макс, px", min: 8, max: 160, step: 1, def: 54 },
         { key: "spin_speed", label: "Скорость вращения, рад/с", min: 0, max: 20, step: 0.1, def: 5.0 },
         { key: "glow", label: "Свечение монет", min: 0, max: 1, step: 0.01, def: 0.55 },
@@ -1142,14 +1142,16 @@
 
   // ---------- карточка дропа в стиле Royal Quest (как в приложении) ----------
   function bannerIcon(effect) {
+    // Как в fx.rs: приоритет — id эффекта, затем порядок слоёв.
     const layers = (effect && effect.layers) || [];
+    const id = (effect && effect.id) || "";
+    if (id === "cards" || id === "card_vortex") return "card";
+    if (id === "coins" || id === "coin_fountain") return "gold";
+    if (id === "loot_rain") return "items";
     for (const l of layers) {
       if (l.type === "cards" || l.type === "vortex") return "card";
-      if (l.type === "fountain") return "gold";
+      if (l.type === "coins" || l.type === "fountain") return "gold";
       if (l.type === "loot") return "items";
-    }
-    for (const l of layers) {
-      if (l.type === "coins") return "gold";
     }
     return "trophy";
   }
@@ -1166,7 +1168,7 @@
     const icon = sample.icon || "trophy";
     const accents = { gold: "#ffd166", card: "#a9dcff", gear: "#a6c7f2", consumable: "#f27a6b", resource: "#9edb8c" };
     const accent = accents[icon] || "#f2c954";
-    const cardW = 700, cardH = 128;
+    const cardW = 700, cardH = 120;
     const pulse = 0.55 + 0.45 * Math.sin(elapsedMs * 0.008);
 
     ctx.save();
@@ -1215,6 +1217,8 @@
       const k = Math.min(box / im.naturalWidth, box / im.naturalHeight);
       const iw = im.naturalWidth * k, ih = im.naturalHeight * k;
       ctx.drawImage(im, icx - iw / 2, icy - ih / 2, iw, ih);
+    } else {
+      drawIconAt(ctx, icon, icx, icy, 54, 54, 0, 1);
     }
 
     // тексты
@@ -1225,14 +1229,14 @@
     ctx.fillStyle = GOLD;
     ctx.font = "700 15px " + SERIF;
     try { ctx.letterSpacing = "2.4px"; } catch (_e) { /* старый canvas */ }
-    ctx.fillText("ДОРОГОЙ ДРОП", tx, -38);
+    ctx.fillText("ДОРОГОЙ ДРОП", tx, -25);
     try { ctx.letterSpacing = "0px"; } catch (_e2) { /* ignore */ }
     ctx.fillStyle = "rgba(242,201,84,0.32)";
-    ctx.fillRect(tx, -27, cardW / 2 - 20 - tx, 1);
+    ctx.fillRect(tx, -12, 544, 1);
 
     // Только название предмета (без стоимости), шрифт Royal Quest, вписываем по ширине.
     const name = sample.name || "";
-    const maxW = cardW / 2 - 20 - tx;
+    const maxW = 544;
     let nameSize = 34;
     ctx.font = "700 " + nameSize + "px " + SERIF;
     while (nameSize > 16 && ctx.measureText(name).width > maxW) {
@@ -1240,8 +1244,55 @@
       ctx.font = "700 " + nameSize + "px " + SERIF;
     }
     ctx.fillStyle = "#fff6dc";
-    ctx.fillText(name, tx, 8);
+    ctx.fillText(name, tx, 14);
     ctx.restore();
+  }
+
+  // ---------- надписи «Спасибо, <ник>!» без фона (до 3 ников в разных местах, 2.6 с) ----------
+  const THANKS_TOTAL_MS = 2600;
+  const THANKS_SHOW_MS = 1700;
+  const THANKS_STAGGER_MS = 260;
+  const THANKS_ANCHORS = [[0.86, 0.20], [0.14, 0.42], [0.88, 0.66]];
+  const THANKS_MAX_ALPHA = 0.62;
+
+  function thanks(ctx, elapsedMs, W, H, nicks) {
+    const names = String(nicks || "").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 3);
+    if (!names.length || elapsedMs < 0 || elapsedMs >= THANKS_TOTAL_MS) return;
+    const SERIF = '"Palatino Linotype", Georgia, "Times New Roman", serif';
+    for (let slot = 0; slot < names.length; slot++) {
+      const start = slot * THANKS_STAGGER_MS;
+      if (elapsedMs < start) continue;
+      const local = elapsedMs - start;
+      if (local >= THANKS_SHOW_MS) continue;
+      const e = easeOutCubic(clamp(local / 250, 0, 1));
+      const out = clamp((THANKS_SHOW_MS - local) / 500, 0, 1);
+      const alpha = Math.min(e, out) * THANKS_MAX_ALPHA;
+      if (alpha <= 0.004) continue;
+      const drift = -(local / THANKS_SHOW_MS) * 10;
+      const [ax, ay] = THANKS_ANCHORS[slot % 3];
+      const boxW = 360, boxH = 44;
+      const cx = clamp(W * ax, boxW / 2 + 8, W - boxW / 2 - 8);
+      const cy = clamp(H * ay + drift, boxH / 2 + 8, H - boxH / 2 - 8);
+      const label = "Спасибо, " + names[slot] + "!";
+      let size = 23;
+      ctx.font = "700 " + size + "px " + SERIF;
+      while (size > 14 && ctx.measureText(label).width > boxW - 8 - 16 - 8) {
+        size -= 1;
+        ctx.font = "700 " + size + "px " + SERIF;
+      }
+      const textW = ctx.measureText(label).width;
+      const totalW = 16 + 8 + textW;
+      const x0 = cx - totalW / 2;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      // звёздочка (без фона)
+      drawStar4(ctx, x0 + 8, cy, 16, GOLD, 0.95, 0);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "#fff3d6";
+      ctx.fillText(label, x0 + 24, cy + 1);
+      ctx.restore();
+    }
   }
 
   global.FX = {
@@ -1261,6 +1312,7 @@
     renderKinds,
     banner,
     bannerIcon,
+    thanks,
     clamp,
     isIntKey,
   };

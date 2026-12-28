@@ -3,7 +3,7 @@
 //! Формат и формулы совпадают с офлайн-студией `tools/fx-studio/` (renderer.js):
 //! один и тот же детерминированный RNG (`hash32`/`rnd`), одинаковые параметры слоёв
 //! (`rings`, `cards`, `coins`, `sparks`, `fireworks`, `meteors`, `lightning`,
-//! `confetti`, `stars`, `flash`). Встроенные эффекты зашиты в exe (`include_str!`),
+//! `confetti`, `stars`, `fountain`, `loot`, `vortex`, `flash`). Встроенные эффекты зашиты в exe (`include_str!`),
 //! внешние `effects/*.json` рядом с exe / в `data_dir` / `effects` их дополняют или
 //! заменяют по `id`.
 
@@ -1118,6 +1118,8 @@ pub struct FxBurst {
     pub effects: Vec<Effect>,
     /// Категория предмета из движка (Карта/Трофей/Экипировка/…); None — неизвестна.
     pub category: Option<String>,
+    /// Ники поддержавших для плашек «Спасибо, <ник>!» (до 3, если включено).
+    pub thanks: Vec<String>,
 }
 
 impl FxBurst {
@@ -1150,6 +1152,8 @@ pub struct FxState {
     pub seed: u64,
     /// Строка kind текущего burst (id через запятую).
     pub kind: String,
+    /// Показывать ли плашку «Спасибо, <ник>!» при ценном дропе.
+    pub thanks_enabled: bool,
     /// Активные вспышки.
     pub bursts: Vec<FxBurst>,
 }
@@ -1168,6 +1172,7 @@ impl Default for FxState {
             intensity: 1.0,
             seed: 0x9E3779B97F4A7C15,
             kind: String::new(),
+            thanks_enabled: true,
             bursts: Vec::new(),
         }
     }
@@ -1182,6 +1187,11 @@ impl FxState {
         self.intensity = intensity.clamp(0.5, 2.0);
     }
 
+    /// Включает/выключает плашки «Спасибо, <ник>!» (настройка `supporters.thanks`).
+    pub fn set_thanks_enabled(&mut self, enabled: bool) {
+        self.thanks_enabled = enabled;
+    }
+
     /// Запускает эффект(ы) по строке `kind` (id через запятую); `false` — сумма ниже порога.
     /// Новый дроп добавляется к текущим, а не сбрасывает их.
     pub fn trigger(&mut self, name: &str, total: i64, kind: &str) -> bool {
@@ -1190,6 +1200,18 @@ impl FxState {
 
     /// Как `trigger`, но с категорией предмета из движка (иконка типа в карточке дропа).
     pub fn trigger_with_category(&mut self, name: &str, total: i64, kind: &str, category: Option<&str>) -> bool {
+        self.trigger_with_category_thanks(name, total, kind, category, &[])
+    }
+
+    /// Полный запуск: категория предмета + ники для плашек «Спасибо, <ник>!».
+    pub fn trigger_with_category_thanks(
+        &mut self,
+        name: &str,
+        total: i64,
+        kind: &str,
+        category: Option<&str>,
+        thanks: &[String],
+    ) -> bool {
         if total < self.threshold {
             return false;
         }
@@ -1218,6 +1240,12 @@ impl FxState {
             category: category
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            thanks: thanks
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .take(3)
+                .collect(),
         });
         if self.bursts.len() > MAX_BURSTS {
             let drop_n = self.bursts.len() - MAX_BURSTS;
@@ -1925,7 +1953,67 @@ pub fn view(s: &crate::hud::State, _: &mut Cx<crate::hud::State>) -> El {
     if let Some(card) = drop_card(latest, w, h) {
         root.push_child(card);
     }
+    if s.fx.thanks_enabled {
+        for (bi, burst) in active.iter().enumerate() {
+            let elapsed = burst.started.elapsed().as_millis() as u64;
+            for (slot, nick) in burst.thanks.iter().enumerate() {
+                if let Some(t) = thanks_text(bi, slot, nick, elapsed, w, h) {
+                    root.push_child(t);
+                }
+            }
+        }
+    }
     root
+}
+
+const THANKS_MS: u64 = 2_600;
+const THANKS_SHOW_MS: u64 = 1_700;
+const THANKS_STAGGER_MS: u64 = 260;
+/// Позиции «Спасибо, <ник>!» по краям (доли экрана): правый верх, левый верх-середина, правый низ.
+const THANKS_ANCHORS: [(f32, f32); 3] = [(0.86, 0.20), (0.14, 0.42), (0.88, 0.66)];
+const THANKS_MAX_ALPHA: f32 = 0.62;
+
+/// Надпись «Спасибо, <ник>!» без фона и панели: полупрозрачный текст красивым шрифтом
+/// на периферии экрана, лёгкий подъём вверх, плавное появление/затухание.
+fn thanks_text(idx: usize, slot: usize, nick: &str, elapsed_ms: u64, w: f32, h: f32) -> Option<El> {
+    if elapsed_ms >= THANKS_MS || nick.trim().is_empty() || slot >= 3 {
+        return None;
+    }
+    let start = slot as u64 * THANKS_STAGGER_MS;
+    if elapsed_ms < start {
+        return None;
+    }
+    let local = elapsed_ms - start;
+    if local >= THANKS_SHOW_MS {
+        return None;
+    }
+    let t_in = (local as f32 / 250.0).clamp(0.0, 1.0);
+    let e = ease_out_cubic(t_in);
+    let out = ((THANKS_SHOW_MS - local) as f32 / 500.0).clamp(0.0, 1.0);
+    let alpha = e.min(out) * THANKS_MAX_ALPHA;
+    if alpha <= 0.004 {
+        return None;
+    }
+    let drift = -(local as f32 / THANKS_SHOW_MS as f32) * 10.0;
+    let (ax, ay) = THANKS_ANCHORS[slot % 3];
+    let bw = 360.0f32;
+    let bh = 44.0f32;
+    let x = (w * ax - bw / 2.0).clamp(8.0, (w - bw - 8.0).max(8.0));
+    let y = (h * ay - bh / 2.0 + drift).clamp(8.0, (h - bh - 8.0).max(8.0));
+    let inner = row()
+        .w(bw)
+        .h(bh)
+        .items_center()
+        .justify_center()
+        .gap(8.0)
+        .child(el().w(16.0).h(16.0).pixels(spr_star4()).pixels_tint(Color { r: 0.949, g: 0.788, b: 0.329, a: 0.9 }))
+        .child(
+            text(format!("Спасибо, {nick}!"))
+                .font(TextStyle::new(23.0, 700.0).family(Family::Named(BANNER_SERIF)))
+                .color(Color { r: 1.0, g: 0.953, b: 0.84, a: 1.0 })
+                .truncate(),
+        );
+    Some(col().key(format!("fx-thanks-{idx}-{slot}")).absolute(x, y).opacity(alpha).child(inner))
 }
 
 /// Иконка слева в карточке дропа (по эффектам текущего дропа).
@@ -1989,7 +2077,7 @@ fn banner_pixels(icon: BannerIcon) -> &'static Pixels {
 const BANNER_SERIF: &str = "Palatino Linotype, Georgia, Times New Roman, serif";
 
 /// Карточка дропа в стиле Royal Quest (верхняя часть экрана, центр свободен).
-fn drop_card(latest: &FxBurst, w: f32, h: f32) -> Option<El> {
+fn drop_card(latest: &FxBurst, _w: f32, h: f32) -> Option<El> {
     let active_ms = latest.active_ms.max(1);
     let elapsed_ms = latest.started.elapsed().as_millis() as u64;
     let p = (elapsed_ms as f32 / active_ms as f32).clamp(0.0, 1.0);
@@ -2018,7 +2106,7 @@ fn drop_card(latest: &FxBurst, w: f32, h: f32) -> Option<El> {
 
     let gold_top = Color { r: 0.957, g: 0.839, b: 0.518, a: 1.0 };
     let gold_bottom = Color { r: 0.525, g: 0.376, b: 0.122, a: 1.0 };
-    let panel = Color { r: 0.086, g: 0.094, b: 0.122, a: 0.94 };
+    let panel = Color { r: 0.084, g: 0.092, b: 0.122, a: 0.95 };
     let glow_r = 80.0f32;
     let glow_a = (0.55 * pulse * 0.75).clamp(0.0, 1.0);
 
@@ -2052,32 +2140,47 @@ fn drop_card(latest: &FxBurst, w: f32, h: f32) -> Option<El> {
         .key("drop-info")
         .grow(1.0)
         .gap(3.0)
+        .justify_center()
         .child(
             text("ДОРОГОЙ ДРОП")
                 .font(TextStyle::new(15.0, 700.0).family(Family::Named(BANNER_SERIF)).tracking(2.4))
                 .color(rgba(GOLD, 1.0)),
         )
-        .child(el().w(540.0).h(1.0).fill(rgba(GOLD, 0.32)))
+        .child(el().w(544.0).h(1.0).fill(rgba(GOLD, 0.32)))
         .child(
             text(latest.name.clone())
                 .font(TextStyle::new(34.0, 700.0).family(Family::Named(BANNER_SERIF)))
                 .color(Color { r: 1.0, g: 0.965, b: 0.863, a: 1.0 })
-                .wrap(),
+                .truncate(),
         );
 
-    let card = row()
-        .key("fx-drop-card")
-        .w(700.0)
+    let inner_line = Color { r: 1.0, g: 0.922, b: 0.667, a: 0.18 };
+    let content = row()
+        .w_full()
+        .padding(16.0)
         .gap(16.0)
         .items_center()
-        .padding(16.0)
+        .child(slot)
+        .child(info);
+    let card = col()
+        .key("fx-drop-card")
+        .w(700.0)
+        .h(120.0)
         .radius(14.0)
         .fill(panel)
         .border_gradient(2.5, gold_top, gold_bottom)
         .scale(scale)
         .opacity(alpha)
-        .child(slot)
-        .child(info);
+        .child(
+            el().key("drop-inner-line")
+                .absolute(6.0, 6.0)
+                .w(688.0)
+                .h(108.0)
+                .radius(10.0)
+                .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+                .border_gradient(1.0, inner_line, inner_line),
+        )
+        .child(content);
 
     Some(
         col().key("fx-banner")
@@ -2086,18 +2189,6 @@ fn drop_card(latest: &FxBurst, w: f32, h: f32) -> Option<El> {
             .items_center()
             .child(card),
     )
-}
-
-fn money(value: i64) -> String {
-    let digits = value.abs().to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(' ');
-        }
-        out.push(ch);
-    }
-    if value < 0 { format!("-{out}") } else { out }
 }
 
 #[cfg(test)]
@@ -2298,6 +2389,34 @@ mod tests {
         assert_eq!(burst.category.as_deref(), Some("Экипировка"));
         assert_eq!(banner_icon(burst.category.as_deref(), &burst.effects), BannerIcon::Gear);
         assert!(drop_card(&burst, 1920.0, 1080.0).is_some());
+    }
+
+    #[test]
+    fn thanks_texts_and_burst_nicknames() {
+        assert!(thanks_text(0, 0, "Murder", 0, 1920.0, 1080.0).is_none());
+        assert!(thanks_text(0, 0, "Murder", 20, 1920.0, 1080.0).is_some());
+        assert!(thanks_text(0, 0, "Murder", 500, 1920.0, 1080.0).is_some());
+        assert!(thanks_text(0, 0, "Murder", THANKS_SHOW_MS - 30, 1920.0, 1080.0).is_some());
+        assert!(thanks_text(0, 0, "Murder", THANKS_SHOW_MS, 1920.0, 1080.0).is_none());
+        // Вторая надпись появляется с задержкой 260 мс в другом месте.
+        assert!(thanks_text(0, 1, "Разлом", 100, 1920.0, 1080.0).is_none());
+        assert!(thanks_text(0, 1, "Разлом", 300, 1920.0, 1080.0).is_some());
+        assert!(thanks_text(0, 2, "WitherBlade", 600, 1920.0, 1080.0).is_some());
+        assert!(thanks_text(0, 3, "Лишний", 600, 1920.0, 1080.0).is_none());
+        assert!(thanks_text(0, 0, "   ", 500, 1920.0, 1080.0).is_none());
+        assert!(thanks_text(0, 0, "Murder", 500, 200.0, 150.0).is_some());
+        // Сразу три ника в разных местах за один дроп.
+        let mut fx = FxState::default();
+        fx.configure(0, 2.2, 1.0);
+        let nicks = vec!["Разлом".to_string(), "Murder".to_string(), "WitherBlade".to_string()];
+        assert!(fx.trigger_with_category_thanks("Клинок", 1000, "cards", Some("Экипировка"), &nicks));
+        let burst = fx.bursts.last().unwrap();
+        assert_eq!(burst.thanks, nicks);
+        assert_eq!(burst.category.as_deref(), Some("Экипировка"));
+        assert!(fx.trigger("Карта", 1000, "cards"));
+        assert!(fx.bursts.last().unwrap().thanks.is_empty());
+        fx.set_thanks_enabled(false);
+        assert!(!fx.thanks_enabled);
     }
 
     #[test]

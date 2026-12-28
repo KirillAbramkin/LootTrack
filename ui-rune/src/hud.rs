@@ -134,6 +134,8 @@ pub struct DropFx {
     pub kind: String,
     /// Категория предмета из движка (Карта/Трофей/Экипировка/…); пусто — неизвестна.
     pub category: String,
+    /// Ники для плашек «Спасибо, <ник>!» (до 3, циклическая ротация).
+    pub thanks: Vec<String>,
 }
 
 pub struct State {
@@ -144,6 +146,8 @@ pub struct State {
     pub drops: Vec<(String, i64)>,
     /// Очередь анимаций дропа (FIFO, без схлопывания одинаковых, лимит 20).
     pub fx_queue: VecDeque<DropFx>,
+    /// Следующий индекс ника в циклической ротации «Спасибо, <ник>!».
+    pub supporters_next: usize,
     /// До какого момента проигрывается текущая анимация (для очереди).
     pub fx_until: Option<Instant>,
     /// Позиция HUD закреплена (замок в шапке).
@@ -187,6 +191,7 @@ impl Default for State {
             notice: String::new(),
             drops: Vec::new(),
             fx_queue: VecDeque::new(),
+            supporters_next: 0,
             fx_until: None,
             pinned: false,
             collapsed: false,
@@ -228,7 +233,23 @@ impl State {
     /// Кладёт анимацию дропа в очередь (FIFO). Если анимация сейчас не идёт и
     /// очередь пуста — запускает сразу; при переполнении очереди (20) новый дроп
     /// перебивает текущую. Дропы ниже «Порога эффекта» в очередь не попадают.
-    fn enqueue_drop_fx(&mut self, name: &str, total: i64, kind: &str, category: &str) {
+    /// Следующие ники поддержавших (циклически по списку supporters.json, до `max`).
+    fn next_supporters(&mut self, max: usize) -> Vec<String> {
+        let list = crate::supporters::list();
+        if list.is_empty() || max == 0 {
+            return Vec::new();
+        }
+        let count = max.min(list.len());
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let idx = self.supporters_next % list.len();
+            self.supporters_next = self.supporters_next.wrapping_add(1);
+            out.push(list[idx].clone());
+        }
+        out
+    }
+
+    fn enqueue_drop_fx(&mut self, name: &str, total: i64, kind: &str, category: &str, thanks: Vec<String>) {
         if total < self.fx.threshold {
             return;
         }
@@ -238,23 +259,26 @@ impl State {
         if busy {
             if self.fx_queue.len() >= FX_QUEUE_LIMIT {
                 self.fx_queue.clear();
-                self.start_drop_fx(name, total, kind, category, true);
+                self.start_drop_fx(name, total, kind, category, &thanks, true);
             } else {
                 self.fx_queue.push_back(DropFx {
                     name: name.to_string(),
                     total,
                     kind: kind.to_string(),
                     category: category.to_string(),
+                    thanks,
                 });
             }
         } else {
-            self.start_drop_fx(name, total, kind, category, false);
+            self.start_drop_fx(name, total, kind, category, &thanks, false);
         }
     }
 
-    fn start_drop_fx(&mut self, name: &str, total: i64, kind: &str, category: &str, replace: bool) {
+    fn start_drop_fx(&mut self, name: &str, total: i64, kind: &str, category: &str, thanks: &[String], replace: bool) {
         let cat = if category.trim().is_empty() { None } else { Some(category) };
-        if self.fx.trigger_with_category(name, total, kind, cat) {
+        let empty: Vec<String> = Vec::new();
+        let thanks = if self.fx.thanks_enabled { thanks } else { empty.as_slice() };
+        if self.fx.trigger_with_category_thanks(name, total, kind, cat, thanks) {
             let ms = self.fx.active_ms.max(500);
             self.fx_until = Some(Instant::now() + Duration::from_millis(ms));
             if replace {
@@ -270,7 +294,9 @@ impl State {
     pub fn start_next_queued_fx(&mut self) -> Option<u64> {
         while let Some(next) = self.fx_queue.pop_front() {
             let cat = if next.category.trim().is_empty() { None } else { Some(next.category.as_str()) };
-            if self.fx.trigger_with_category(&next.name, next.total, &next.kind, cat) {
+            let empty: Vec<String> = Vec::new();
+            let thanks = if self.fx.thanks_enabled { next.thanks.as_slice() } else { empty.as_slice() };
+            if self.fx.trigger_with_category_thanks(&next.name, next.total, &next.kind, cat, thanks) {
                 let ms = self.fx.active_ms.max(500);
                 self.fx_until = Some(Instant::now() + Duration::from_millis(ms));
                 return Some(ms);
@@ -352,8 +378,9 @@ impl State {
                     self.drops.remove(0);
                 }
                 let kind = animation.to_ascii_lowercase();
-                if !kind.is_empty() && kind != "none" {
-                    self.enqueue_drop_fx(&name, total, &kind, &category);
+                if total >= self.fx.threshold && !kind.is_empty() && kind != "none" {
+                    let thanks = if self.fx.thanks_enabled { self.next_supporters(3) } else { Vec::new() };
+                    self.enqueue_drop_fx(&name, total, &kind, &category, thanks);
                 }
             }
             Message::SessionSaved(file) => {
@@ -1716,6 +1743,50 @@ mod tests {
         assert!(st.start_next_queued_fx().is_some());
         assert!(st.start_next_queued_fx().is_none());
         assert!(st.fx_until.is_none());
+    }
+
+    #[test]
+    fn drop_thanks_rotate_cyclically_and_toggle() {
+        let list = crate::supporters::list();
+        if list.is_empty() {
+            return;
+        }
+        let mut st = State::default();
+        st.fx.configure(0, 2.2, 1.0);
+        let drop = |st: &mut State, name: &str| {
+            st.apply(Message::Drop {
+                name: name.to_string(),
+                total: 1000,
+                threshold: 0,
+                animation: "cards".to_string(),
+                category: "Карта".to_string(),
+            });
+        };
+        let expect = |start: usize| -> Vec<String> {
+            (0..3.min(list.len()))
+                .map(|k| list[(start + k) % list.len()].clone())
+                .collect()
+        };
+        drop(&mut st, "first");
+        assert_eq!(st.fx.bursts.last().unwrap().thanks, expect(0));
+        assert_eq!(st.supporters_next, 3.min(list.len()));
+        st.fx.clear();
+        st.fx_until = None;
+        drop(&mut st, "second");
+        assert_eq!(st.fx.bursts.last().unwrap().thanks, expect(3));
+        st.fx.clear();
+        st.fx_until = None;
+        st.fx.set_thanks_enabled(false);
+        drop(&mut st, "off");
+        assert!(st.fx.bursts.last().unwrap().thanks.is_empty());
+        // Дроп ниже порога эффекта не крутит ротацию и не показывает плашку.
+        st.fx.configure(5000, 2.2, 1.0);
+        st.fx.clear();
+        st.fx_until = None;
+        let before = st.supporters_next;
+        drop(&mut st, "cheap");
+        assert!(st.fx.bursts.is_empty());
+        assert_eq!(st.supporters_next, before);
     }
 
     #[test]

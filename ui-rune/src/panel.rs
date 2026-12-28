@@ -44,6 +44,8 @@ pub enum Section {
     /// Текущая сессия (или сохранённая, открытая кнопкой «Просмотр»).
     Session,
     Analytics,
+    /// «Зал славы» — ники поддержавших (показывается, только если список не пуст).
+    HallOfFame,
     Settings,
 }
 
@@ -70,6 +72,7 @@ impl Section {
             Section::History => "Сессии",
             Section::Session => "Текущая сессия",
             Section::Analytics => "Аналитика",
+            Section::HallOfFame => "Зал славы",
             Section::Settings => "Настройки",
         }
     }
@@ -503,6 +506,8 @@ pub struct PanelState {
     pub cfg_fx_threshold: TextEdit,
     pub cfg_fx_duration: TextEdit,
     pub cfg_fx_intensity: TextEdit,
+    /// Показывать ники поддержки при ценном дропе (`supporters.thanks`, по умолчанию да).
+    pub cfg_supporters_thanks: bool,
     pub fx_monitor: usize,
     pub fx_monitors: Vec<String>,
     pub alert_tiers: Vec<(i64, String, String)>,
@@ -948,6 +953,7 @@ pub fn select(s: &mut crate::hud::State, section: Section) {
             // Встроенная аналитика: те же данные, что раньше грузило окно.
             crate::analytics_window::request_refresh(s);
         }
+        Section::HallOfFame => {}
         Section::Settings => {
             request(s, "get_settings", None);
             request(s, "get_regions", None);
@@ -1176,6 +1182,11 @@ fn apply_settings_fields(p: &mut PanelState, settings: &Value) {
     p.cfg_fx_threshold.text = hud::money(fx_num("threshold", 0.0) as i64);
     p.cfg_fx_duration.text = format!("{:.1}", fx_num("duration_seconds", 2.2));
     p.cfg_fx_intensity.text = format!("{:.0}", fx_num("intensity", 1.0) * 100.0);
+    p.cfg_supporters_thanks = settings
+        .get("supporters")
+        .and_then(|v| v.get("thanks"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     p.fx_monitor = fx
         .and_then(|value| value.get("monitor"))
         .and_then(Value::as_u64)
@@ -1568,7 +1579,13 @@ impl PanelState {
                 let threshold = num(&self.cfg_fx_threshold.text);
                 let duration = float_num(&self.cfg_fx_duration.text) as f32;
                 let intensity = (float_num(&self.cfg_fx_intensity.text) / 100.0) as f32;
-                crate::apply_fx_settings(threshold, duration, intensity, self.fx_monitor);
+                crate::apply_fx_settings(
+                    threshold,
+                    duration,
+                    intensity,
+                    self.fx_monitor,
+                    self.cfg_supporters_thanks,
+                );
                 if !self.wizard_done && self.wizard_step == 0 {
                     request_state(self, "get_regions");
                 }
@@ -3493,6 +3510,9 @@ fn settings_save_values(p: &PanelState) -> Value {
                 "intensity": intensity,
                 "monitor": p.fx_monitor,
             },
+            "supporters": {
+                "thanks": p.cfg_supporters_thanks,
+            },
             "cards": {
                 "sign_price": num(&p.cfg_card_sign_price.text),
             }
@@ -3705,6 +3725,54 @@ fn profiles_modal(s: &State) -> El {
         .child(card)
 }
 
+/// «Зал славы»: ники поддержавших (хронологически, без топа/сумм/дат) + футер.
+fn hall_of_fame_view() -> El {
+    let list = crate::supporters::list();
+    let mut root = col().key("fame-section").w_full().gap(12.0);
+    if list.is_empty() {
+        return root;
+    }
+    let mut rows: Vec<El> = Vec::new();
+    for (i, nick) in list.iter().enumerate() {
+        rows.push(
+            row()
+                .key(format!("fame-row-{i}"))
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .padding(8.0)
+                .radius(8.0)
+                .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+                .child(el().w(24.0).h(24.0).pixels(crate::assets::trophy()))
+                .child(text(nick.clone()).font(SECTION).color(TEXT)),
+        );
+    }
+    let mut list_col = col()
+        .key("fame-list")
+        .w_full()
+        .gap(6.0)
+        .max_h(420.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    for r in rows {
+        list_col.push_child(r);
+    }
+    root.push_child(panel_card(
+        "fame-card",
+        &format!("ЗАЛ СЛАВЫ · {}", list.len()),
+        vec![
+            text("Эти игроки поддержали LootTrack — спасибо им!")
+                .font(BODY)
+                .color(DIM),
+            list_col,
+            text("Хочешь оказаться здесь? Письмо с любой мелочью на игровую почту: Феникс — Гаубица · Гелиос — ActiveBaby")
+                .font(SECTION)
+                .color(DIM)
+                .wrap(),
+        ],
+    ));
+    root
+}
+
 fn settings_view(s: &State) -> El {
     let p = &s.panel;
     let mut tier_rows: Vec<El> = Vec::new();
@@ -3906,6 +3974,35 @@ fn settings_view(s: &State) -> El {
     } else {
         fx_rows.push(text("Монитор: основной (других нет)").font(SECTION).color(DIM));
     }
+    let thanks_on = p.cfg_supporters_thanks;
+    fx_rows.push(
+        row()
+            .key("fx-supporters-thanks")
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(
+                btn(
+                    "supporters-thanks-toggle",
+                    if thanks_on { "☑" } else { "☐" },
+                    if thanks_on { GOLD } else { DIM },
+                )
+                .help("Показывать ники поддержки при ценном дропе")
+                .on_press(|s: &mut State| {
+                    s.panel.cfg_supporters_thanks = !s.panel.cfg_supporters_thanks;
+                }),
+            )
+            .child(
+                text("Показывать ники поддержки при ценном дропе")
+                    .font(SECTION)
+                    .color(if thanks_on { TEXT } else { DIM }),
+            )
+            .child(
+                text("(плашка «Спасибо, <ник>!» на краю экрана, без звука)")
+                    .font(SECTION)
+                    .color(DIM),
+            ),
+    );
     let fx_card = settings_card("card-fx", "ЭФФЕКТ ДРОПА", fx_rows);
 
     let scale_percent = (s.scale * 100.0).round() as i32;
@@ -4270,8 +4367,9 @@ fn settings_view(s: &State) -> El {
                         let intensity = (float_num(&s.panel.cfg_fx_intensity.text) / 100.0).clamp(0.5, 2.0);
                         let monitor = s.panel.fx_monitor;
                         let payload = settings_save_values(&s.panel);
+                        let thanks = s.panel.cfg_supporters_thanks;
                         request(s, "set_settings", Some(payload));
-                        crate::apply_fx_settings(threshold, duration as f32, intensity as f32, monitor);
+                        crate::apply_fx_settings(threshold, duration as f32, intensity as f32, monitor, thanks);
                     }),
             )
             .child(
@@ -4516,7 +4614,15 @@ fn update_banner(s: &State) -> Option<El> {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(s.scale);
     let p = &s.panel;
-    let nav = Section::ALL
+    let mut nav_sections: Vec<Section> = Section::ALL.to_vec();
+    if !crate::supporters::list().is_empty() {
+        let pos = nav_sections
+            .iter()
+            .position(|x| *x == Section::Settings)
+            .unwrap_or(nav_sections.len());
+        nav_sections.insert(pos, Section::HallOfFame);
+    }
+    let nav = nav_sections
         .into_iter()
         .map(|section| {
             let active = p.section == section;
@@ -4614,6 +4720,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Section::History => history_view(s),
         Section::Session => session_tab_view(s),
         Section::Analytics => crate::analytics_window::embedded_view(s),
+        Section::HallOfFame => hall_of_fame_view(),
         Section::Settings => settings_view(s),
     };
     // Содержимое разделов бывает длинным (500+ цен, история): прокручиваем,
@@ -6225,6 +6332,24 @@ mod tests {
         s.panel.alert_tiers = vec![(5000, "game.mp3".to_string(), "cards,coins".to_string())];
         s.panel.new_animation = added;
         assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
+    }
+
+    #[test]
+    fn hall_of_fame_view_and_thanks_setting_save() {
+        let mut s = state();
+        s.panel.section = Section::HallOfFame;
+        let view = hall_of_fame_view();
+        assert_eq!(view.key_ref(), Some("fame-section"));
+        s.panel.section = Section::Settings;
+        s.panel.settings_tab = SettingsTab::Basic;
+        s.panel.cfg_supporters_thanks = true;
+        assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
+        let payload = settings_save_values(&s.panel);
+        assert_eq!(payload["values"]["supporters"]["thanks"], json!(true));
+        s.panel.cfg_supporters_thanks = false;
+        let payload = settings_save_values(&s.panel);
+        assert_eq!(payload["values"]["supporters"]["thanks"], json!(false));
+        assert_eq!(Section::HallOfFame.label(), "Зал славы");
     }
 }
 
