@@ -172,6 +172,8 @@ pub struct State {
     pub info_preview: bool,
     /// Состояние вкладки «Аналитика» (встроенной в единое окно панели).
     pub analytics_win: crate::analytics_window::AnalyticsWindowState,
+    /// Состояние системы обновлений (версия, доступное обновление, прогресс).
+    pub update: crate::update::UpdateState,
 }
 
 impl Default for State {
@@ -198,6 +200,7 @@ impl Default for State {
             panel_preview: false,
             info_preview: false,
             analytics_win: crate::analytics_window::AnalyticsWindowState::default(),
+            update: crate::update::UpdateState::default(),
         }
     }
 }

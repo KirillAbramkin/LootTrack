@@ -1,6 +1,6 @@
 [package]
 name = "loottrack-ui"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "LootTrack HUD на Rune: нативное окно поверх игры"
 license = "MIT"
@@ -12,6 +12,7 @@ regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 image = { version = "0.25", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] }
+zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -20,7 +21,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 png = "0.17"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Multimedia", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Multimedia", "Win32_Networking_WinHttp", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 # Rune без фичи media не включает Win32_System_Variant сам (нужен jump_list.rs).
 windows = { version = "0.62.2", features = ["Win32_System_Variant"] }
 

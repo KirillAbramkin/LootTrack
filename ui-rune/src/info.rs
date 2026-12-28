@@ -199,6 +199,11 @@ fn window_view() -> El {
                 .child(text("О программе").font(SECTION_FONT).color(DIM))
                 .child(el().grow(1.0))
                 .child(
+                    text(format!("Версия {}", crate::update::APP_VERSION))
+                        .font(SECTION_FONT)
+                        .color(DIM),
+                )
+                .child(
                     btn("info-close", "×", DIM)
                         .help("Закрыть окно «О программе»")
                         .on_press(|_: &mut State, tx: &mut Tx| {

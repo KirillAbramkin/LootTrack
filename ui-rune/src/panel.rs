@@ -2511,6 +2511,324 @@ fn settings_card(key: &str, title: &str, rows: Vec<El>) -> El {
     panel_card(key, title, rows)
 }
 
+fn format_mb(bytes: u64) -> String {
+    format!("{:.1} МБ", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn update_progress_text(downloaded: u64, total: u64) -> String {
+    let pct = if total > 0 {
+        (downloaded.saturating_mul(100) / total).min(100)
+    } else {
+        0
+    };
+    format!(
+        "Загрузка обновления… {} / {} ({}%)",
+        format_mb(downloaded),
+        if total > 0 { format_mb(total) } else { "?".to_string() },
+        pct
+    )
+}
+
+/// Карточка «ОБНОВЛЕНИЯ» в «Основных»: версия, проверка, заметки и установка.
+fn update_card(s: &State) -> El {
+    let u = &s.update;
+    let mut children: Vec<El> = Vec::new();
+    children.push(
+        row()
+            .key("update-version-row")
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(
+                text(format!("Версия приложения: {}", u.version()))
+                    .key("update-current-version")
+                    .font(BODY)
+                    .color(TEXT),
+            )
+            .child(el().grow(1.0))
+            .child(
+                btn("update-check", "Проверить обновления", GOLD)
+                    .help("Проверить новую версию на GitHub Releases")
+                    .on_press(|s: &mut State| crate::update::manual_check(s)),
+            ),
+    );
+    let (status, color) = match &u.phase {
+        crate::update::UpdatePhase::Idle => (
+            "Обновления ещё не проверялись.".to_string(),
+            DIM,
+        ),
+        crate::update::UpdatePhase::Checking => ("Проверка обновлений…".to_string(), DIM),
+        crate::update::UpdatePhase::UpToDate => (
+            format!("Установлена последняя версия ({}).", u.version()),
+            OK,
+        ),
+        crate::update::UpdatePhase::Available => {
+            let version = u
+                .release
+                .as_ref()
+                .map(|r| r.version.clone())
+                .unwrap_or_default();
+            (format!("Доступна новая версия {version}."), GOLD)
+        }
+        crate::update::UpdatePhase::Downloading { downloaded, total } => {
+            (update_progress_text(*downloaded, *total), GOLD)
+        }
+        crate::update::UpdatePhase::Installing => (
+            "Установка… приложение закроется и перезапустится.".to_string(),
+            GOLD,
+        ),
+        crate::update::UpdatePhase::Error => ("Не удалось проверить обновления.".to_string(), DANGER),
+    };
+    children.push(
+        text(status)
+            .key("update-status")
+            .font(SECTION)
+            .color(color)
+            .w_full()
+            .wrap(),
+    );
+    if !u.error.is_empty() {
+        children.push(
+            text(u.error.clone())
+                .key("update-error")
+                .font(SECTION)
+                .color(DANGER)
+                .w_full()
+                .wrap(),
+        );
+    }
+    if let Some(rel) = &u.release {
+        children.push(
+            row()
+                .key("update-release-row")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "Доступна версия {} (сейчас {})",
+                        rel.version,
+                        u.version()
+                    ))
+                    .font(BODY)
+                    .color(GOLD),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    btn("update-open-github", "Открыть на GitHub", DIM)
+                        .help("Открыть страницу релиза на GitHub")
+                        .on_press(|_: &mut State, tx: &mut Tx| {
+                            let _ = tx.open_url(crate::update::RELEASES_PAGE_URL);
+                        }),
+                ),
+        );
+        if !rel.notes.trim().is_empty() {
+            let mut notes_scroll = col()
+                .key("update-notes-scroll")
+                .w_full()
+                .max_h(220.0)
+                .scroll(ScrollSpec { stick_bottom: false });
+            notes_scroll.push_child(
+                text(rel.notes.trim().to_string())
+                    .font(SECTION)
+                    .color(TEXT)
+                    .w_full()
+                    .wrap()
+                    .selectable(true),
+            );
+            children.push(
+                col()
+                    .key("update-notes")
+                    .w_full()
+                    .gap(6.0)
+                    .padding(10.0)
+                    .radius(8.0)
+                    .fill(CARD)
+                    .border_gradient(
+                        1.0,
+                        Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+                        Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 },
+                    )
+                    .child(
+                        text(format!("Что нового в {}:", rel.version))
+                            .font(SECTION)
+                            .color(DIM),
+                    )
+                    .child(notes_scroll),
+            );
+        }
+        match &u.phase {
+            crate::update::UpdatePhase::Downloading { .. }
+            | crate::update::UpdatePhase::Installing => {}
+            _ => {
+                children.push(
+                    row()
+                        .key("update-actions")
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            btn("update-install", "Скачать и установить", OK)
+                                .help("Скачать обновление, проверить SHA-256, установить и перезапустить")
+                                .on_press(|s: &mut State| crate::update::start_install(s)),
+                        ),
+                );
+            }
+        }
+    }
+    settings_card("card-update", "ОБНОВЛЕНИЯ", children)
+}
+
+/// Модалка «Доступно обновление» с заметками и кнопками установки.
+fn update_modal(s: &State) -> El {
+    let u = &s.update;
+    let Some(rel) = &u.release else {
+        return el().key("update-empty");
+    };
+    let notes = if rel.notes.trim().is_empty() {
+        "Список изменений не указан.".to_string()
+    } else {
+        rel.notes.trim().to_string()
+    };
+    let mut notes_scroll = col()
+        .key("update-modal-notes")
+        .w_full()
+        .max_h(300.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    notes_scroll.push_child(
+        text(notes)
+            .font(SECTION)
+            .color(TEXT)
+            .w_full()
+            .wrap()
+            .selectable(true),
+    );
+    let mut card = col()
+        .key("update-card")
+        .w(680.0)
+        .max_h(650.0)
+        .gap(8.0)
+        .padding(14.0)
+        .radius(10.0)
+        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+        .border_gradient(
+            1.0,
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(text("ДОСТУПНО ОБНОВЛЕНИЕ").font(TITLE).color(OK)),
+        )
+        .child(
+            text(format!(
+                "{} (версия {}, у вас {})",
+                rel.name,
+                rel.version,
+                u.version()
+            ))
+            .font(BODY)
+            .color(TEXT)
+            .w_full()
+            .wrap(),
+        )
+        .child(
+            col()
+                .key("update-modal-notes-box")
+                .w_full()
+                .padding(10.0)
+                .radius(8.0)
+                .fill(CARD)
+                .border_gradient(
+                    1.0,
+                    Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
+                    Color { r: 1.0, g: 1.0, b: 1.0, a: 0.06 },
+                )
+                .child(notes_scroll),
+        );
+    match &u.phase {
+        crate::update::UpdatePhase::Checking => {
+            card = card.child(
+                text("Проверка обновлений…")
+                    .font(BODY)
+                    .color(GOLD)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        crate::update::UpdatePhase::Downloading { downloaded, total } => {
+            card = card.child(
+                text(update_progress_text(*downloaded, *total))
+                    .font(BODY)
+                    .color(GOLD)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        crate::update::UpdatePhase::Installing => {
+            card = card.child(
+                text("Установка… приложение закроется и перезапустится.")
+                    .font(BODY)
+                    .color(GOLD)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        crate::update::UpdatePhase::Error => {
+            if !u.error.is_empty() {
+                card = card.child(
+                    text(u.error.clone())
+                        .font(SECTION)
+                        .color(DANGER)
+                        .w_full()
+                        .wrap(),
+                );
+            }
+        }
+        _ => {}
+    }
+    let mut footer = row().key("update-modal-actions").w_full().gap(8.0).items_center();
+    match &u.phase {
+        crate::update::UpdatePhase::Available | crate::update::UpdatePhase::Error => {
+            footer = footer
+                .child(
+                    btn("update-install", "Обновить", OK)
+                        .help("Скачать, проверить SHA-256 и установить")
+                        .on_press(|s: &mut State| crate::update::start_install(s)),
+                )
+                .child(btn("update-later", "Позже", DIM).on_press(|s: &mut State| {
+                    let ver = s.update.release.as_ref().map(|r| r.version.clone());
+                    s.update.prompt_open = false;
+                    if let Some(v) = ver {
+                        s.update.dismissed_version = Some(v);
+                    }
+                }))
+                .child(
+                    btn("update-open-github", "Открыть на GitHub", DIM).on_press(
+                        |_: &mut State, tx: &mut Tx| {
+                            let _ = tx.open_url(crate::update::RELEASES_PAGE_URL);
+                        },
+                    ),
+                );
+        }
+        _ => {
+            footer = footer.child(el().grow(1.0));
+        }
+    }
+    card = card.child(footer);
+    col()
+        .key("update-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+        .child(card)
+}
+
 /// Карточка «О ПРОГРАММЕ» внизу вкладки «Основные»: тот же текст, что в окне info.
 fn about_card() -> El {
     panel_card("card-about", "О ПРОГРАММЕ", vec![crate::info::message_content()])
@@ -3948,6 +4266,7 @@ fn settings_view(s: &State) -> El {
             root.push_child(settings_card("card-tiers", "СРАБАТЫВАНИЯ (ПОРОГ · ЗВУК)", tier_card_rows));
             root.push_child(sound_card);
             root.push_child(hotkeys_card(p));
+            root.push_child(update_card(s));
             root.push_child(about_card());
         }
         SettingsTab::Advanced => {
@@ -4206,6 +4525,54 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
 
+    if let Some(rel) = s.update.release.clone() {
+        let busy = matches!(
+            s.update.phase,
+            crate::update::UpdatePhase::Downloading { .. } | crate::update::UpdatePhase::Installing
+        );
+        if !s.update.prompt_open && !busy {
+            let mut banner = row()
+                .key("update-banner")
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .padding(10.0)
+                .radius(8.0)
+                .fill(Color { r: 0.32, g: 0.76, b: 0.50, a: 0.14 })
+                .border_gradient(
+                    1.0,
+                    Color { r: 0.32, g: 0.76, b: 0.50, a: 0.55 },
+                    Color { r: 0.32, g: 0.76, b: 0.50, a: 0.25 },
+                )
+                .child(
+                    text(format!(
+                        "Доступно обновление {} (сейчас {})",
+                        rel.version,
+                        s.update.version()
+                    ))
+                    .font(SECTION)
+                    .color(OK)
+                    .grow(1.0)
+                    .truncate(),
+                )
+                .child(
+                    btn("update-banner-open", "Подробнее", GOLD).on_press(|s: &mut State| {
+                        s.update.prompt_open = true;
+                    }),
+                );
+            if matches!(
+                s.update.phase,
+                crate::update::UpdatePhase::Available | crate::update::UpdatePhase::Error
+            ) {
+                banner = banner.child(
+                    btn("update-banner-install", "Обновить", OK)
+                        .on_press(|s: &mut State| crate::update::start_install(s)),
+                );
+            }
+            root.push_child(banner);
+        }
+    }
+
     let content = match p.section {
         Section::Unknown => unknown_view(s),
         Section::Prices => prices_view(s),
@@ -4261,6 +4628,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if p.profiles_open {
         root.push_child(profiles_modal(s));
+    }
+    if s.update.prompt_open && s.update.release.is_some() {
+        root.push_child(update_modal(s));
     }
     if p.location_clarify.is_some() {
         root.push_child(location_clarify_modal(s));
@@ -5353,6 +5723,39 @@ mod tests {
     fn about_card_builds_in_settings_basic() {
         assert_eq!(about_card().key_ref(), Some("card-about"));
         let mut s = state();
+        s.panel.section = Section::Settings;
+        s.panel.settings_tab = SettingsTab::Basic;
+        assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
+    }
+
+    #[test]
+    fn update_card_and_modal_build_for_phases() {
+        let mut s = state();
+        assert_eq!(update_card(&s).key_ref(), Some("card-update"));
+        let rel = crate::update::ReleaseInfo {
+            version: "1.2.0".into(),
+            tag: "v1.2.0".into(),
+            name: "LootTrack 1.2.0".into(),
+            notes: "Что нового:\n- автообновление".into(),
+            html_url: "https://example.com/release".into(),
+            asset_url: "https://example.com/LootTrack-portable.zip".into(),
+            asset_size: 40 * 1024 * 1024,
+            asset_sha256: Some("0".repeat(64)),
+        };
+        s.update.release = Some(rel);
+        s.update.phase = crate::update::UpdatePhase::Available;
+        s.update.prompt_open = true;
+        assert_eq!(update_card(&s).key_ref(), Some("card-update"));
+        assert_eq!(update_modal(&s).key_ref(), Some("update-overlay"));
+        s.update.phase = crate::update::UpdatePhase::Downloading {
+            downloaded: 10 * 1024 * 1024,
+            total: 40 * 1024 * 1024,
+        };
+        assert_eq!(update_modal(&s).key_ref(), Some("update-overlay"));
+        s.update.phase = crate::update::UpdatePhase::Error;
+        s.update.error = "сеть недоступна".into();
+        assert_eq!(update_modal(&s).key_ref(), Some("update-overlay"));
+        assert_eq!(update_card(&s).key_ref(), Some("card-update"));
         s.panel.section = Section::Settings;
         s.panel.settings_tab = SettingsTab::Basic;
         assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));

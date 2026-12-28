@@ -15,6 +15,7 @@ mod fx;
 mod assets;
 mod hotkeys;
 mod info;
+mod update;
 mod panel;
 mod analytics_window;
 mod protocol;
@@ -383,6 +384,8 @@ fn drag_window_by_title(title: &str) {
     #[cfg(not(windows))]
     let _ = title;
 }
+
+
 
 /// Перетаскивание HUD.
 pub fn drag_hud(drag: rune::Drag) {
@@ -2032,6 +2035,7 @@ fn install_tray(handle: AppHandle<State>) {
             TrayItem::action("hud", "Показать/скрыть HUD"),
             TrayItem::action("panel", "Панель"),
             TrayItem::action("analytics", "Аналитика и история"),
+            TrayItem::action("update", "Проверить обновления"),
             TrayItem::action("pause", "Пауза / Продолжить"),
             TrayItem::Separator,
             TrayItem::action("data", "Открыть папку данных"),
@@ -2047,6 +2051,7 @@ fn install_tray(handle: AppHandle<State>) {
             "hud" => toggle_hud(),
             "panel" => toggle_panel(),
             "analytics" => open_panel_analytics(),
+            "update" => handle.update(|s: &mut State, _tx: &mut Tx| crate::update::manual_check(s)),
             "pause" => toggle_pause(),
             "data" => open_data_dir(),
             "quit" => handle.update(|s: &mut State, tx: &mut Tx| hud::request_quit(s, tx)),
@@ -2387,6 +2392,9 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
             }
         });
     }
+    if with_tray {
+        crate::update::spawn_periodic(app.handle());
+    }
     app
 }
 
@@ -2590,6 +2598,11 @@ fn run_sidecar(args: Args) {
     if let Ok(mut guard) = HANDLE.lock() {
         *guard = Some(handle.clone());
     }
+    // Старые временные файлы обновления убираем после старта (не мешая updater).
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        crate::update::cleanup_temp();
+    });
     // Проверяем области при старте: если их нет, панель откроет мастер.
     handle.update(|s: &mut State, _| {
         panel::request(s, "get_settings", None);
@@ -2740,6 +2753,11 @@ fn show_existing_instance() {
 fn show_existing_instance() {}
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    // Режим временного updater-процесса (копия exe, запущенная после скачивания).
+    if raw_args.iter().any(|a| a == "--apply-update") {
+        std::process::exit(update::run_apply_update(&raw_args));
+    }
     let args = Args::parse();
     if headless_requested() {
         // Рендер в PNG/дерево: движок не запускаем, показываем пустое состояние.
