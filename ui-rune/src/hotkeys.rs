@@ -38,19 +38,11 @@ pub fn action_label(index: usize) -> &'static str {
     }
 }
 
-/// Можно ли нажимать клавишу без модификатора: только F1–F24 и Print Screen
-/// (как в Rune по умолчанию).
-fn bare_allowed(canonical: &str) -> bool {
-    if canonical == "printscreen" {
-        return true;
-    }
-    canonical
-        .strip_prefix('f')
-        .is_some_and(|n| n.parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)))
-}
-
 /// Разбирает комбинацию и возвращает каноническую запись Rune (`f9`,
-/// `ctrl+alt+p`). Ошибка — понятный текст для пользователя.
+/// `ctrl+alt+p`). Проверяет те же правила, что Rune при регистрации
+/// (`Shortcut::require_modifier`): без модификатора можно только F1–F24 и
+/// Print Screen, а для остальных клавиш нужен Ctrl, Alt или Super (Win);
+/// одного Shift недостаточно. Ошибка — понятный текст для пользователя.
 pub fn parse_hotkey(input: &str) -> Result<String, String> {
     let text = input.trim();
     if text.is_empty() {
@@ -58,13 +50,12 @@ pub fn parse_hotkey(input: &str) -> Result<String, String> {
     }
     let shortcut = Shortcut::parse_on(text, KeyPlatform::Windows)
         .map_err(|_| format!("неизвестная клавиша «{text}» (пример: F9 или ctrl+alt+p)"))?;
-    let canonical = shortcut.to_string();
-    if !canonical.contains('+') && !bare_allowed(&canonical) {
+    if shortcut.require_modifier().is_err() {
         return Err(format!(
-            "«{text}» нельзя без модификатора: добавь Ctrl, Alt или Shift, либо выбери F1–F24"
+            "«{text}»: нужен Ctrl, Alt или Win (одного Shift недостаточно), либо выбери F1–F24"
         ));
     }
-    Ok(canonical)
+    Ok(shortcut.to_string())
 }
 
 /// Запись для поля формы: функциональные клавиши с заглавной `F` (`F9`,
@@ -115,19 +106,40 @@ pub fn validate(pause: &str, toggle: &str, panel: &str) -> Result<Hotkeys, Strin
 
 impl Hotkeys {
     /// Читает `settings.hotkeys`; отсутствующее/невалидное значение заменяется
-    /// дефолтом (`F9`/`F10`/`F11`).
+    /// дефолтом (`F9`/`F10`/`F11`). Дубликаты (например, после ручной правки
+    /// `settings.json`) разрешаются по порядку действий: занятая комбинация
+    /// заменяется дефолтом этого действия или первой свободной дефолтной.
     pub fn from_settings(settings: &Value) -> Self {
         let raw = settings.get("hotkeys");
-        let field = |key: &str, fallback: &str| {
+        let defaults = ["f9", "f10", "f11"];
+        let field = |index: usize, key: &str| {
             raw.and_then(|h| h.get(key))
                 .and_then(Value::as_str)
                 .and_then(|s| parse_hotkey(s).ok())
-                .unwrap_or_else(|| fallback.to_string())
+                .unwrap_or_else(|| defaults[index].to_string())
         };
+        let candidates = [field(0, "pause"), field(1, "toggle"), field(2, "panel")];
+        let mut used: Vec<String> = Vec::new();
+        let mut chosen = [String::new(), String::new(), String::new()];
+        for (index, candidate) in candidates.into_iter().enumerate() {
+            let mut pick = candidate;
+            if used.contains(&pick) {
+                pick = defaults[index].to_string();
+            }
+            if used.contains(&pick) {
+                pick = defaults
+                    .iter()
+                    .find(|fallback| !used.contains(&fallback.to_string()))
+                    .map(|fallback| fallback.to_string())
+                    .unwrap_or(pick);
+            }
+            used.push(pick.clone());
+            chosen[index] = pick;
+        }
         Self {
-            pause: field("pause", "f9"),
-            toggle: field("toggle", "f10"),
-            panel: field("panel", "f11"),
+            pause: chosen[0].clone(),
+            toggle: chosen[1].clone(),
+            panel: chosen[2].clone(),
         }
     }
 }
@@ -158,11 +170,14 @@ mod tests {
         for bad in ["", "   ", "ctrl+unknown", "F25", "ctrl+alt+f25", "ctrl++a"] {
             assert!(parse_hotkey(bad).is_err(), "{bad}");
         }
-        // Без модификатора можно только F1–F24 и Print Screen.
-        for bare in ["a", "7", "space", "enter"] {
-            let err = parse_hotkey(bare).unwrap_err();
-            assert!(err.contains("без модификатора"), "{bare}: {err}");
+        // Без модификатора можно только F1–F24 и Print Screen; одного Shift мало.
+        for bad_mod in ["a", "7", "space", "enter", "shift+a", "shift+7"] {
+            let err = parse_hotkey(bad_mod).unwrap_err();
+            assert!(err.contains("нужен Ctrl, Alt или Win"), "{bad_mod}: {err}");
         }
+        // Shift вместе с Ctrl/Alt допустим, Super (Win) тоже проходит проверку Rune.
+        assert_eq!(parse_hotkey("ctrl+shift+h").unwrap(), "ctrl+shift+h");
+        assert_eq!(parse_hotkey("super+p").unwrap(), "super+p");
         let dup = validate("F9", "f9", "F11").unwrap_err();
         assert!(dup.contains("указана дважды"), "{dup}");
         let dup2 = validate("F9", "F10", "ctrl+alt+p").unwrap();
@@ -188,5 +203,19 @@ mod tests {
         assert_eq!(broken.pause, "f9");
         assert_eq!(broken.toggle, "f10");
         assert_eq!(broken.panel, "ctrl+shift+h");
+        // Дубликаты после ручной правки settings.json разрешаются без потери
+        // валидных действий: занятая комбинация заменяется свободным дефолтом.
+        let dup = Hotkeys::from_settings(&json!({
+            "hotkeys": { "pause": "f8", "toggle": "F8", "panel": "F8" }
+        }));
+        assert_eq!(dup, Hotkeys { pause: "f8".into(), toggle: "f10".into(), panel: "f11".into() });
+        let swap = Hotkeys::from_settings(&json!({
+            "hotkeys": { "pause": "f10", "toggle": "f10", "panel": "f11" }
+        }));
+        assert_eq!(swap.pause, "f10");
+        assert_eq!(swap.toggle, "f9");
+        assert_eq!(swap.panel, "f11");
+        assert!(validate(&dup.pause, &dup.toggle, &dup.panel).is_ok());
+        assert!(validate(&swap.pause, &swap.toggle, &swap.panel).is_ok());
     }
 }

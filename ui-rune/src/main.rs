@@ -492,6 +492,38 @@ fn merge_cli_overrides(keys: hotkeys::Hotkeys) -> hotkeys::Hotkeys {
     with_overrides(keys, &overrides)
 }
 
+/// Принимает только те явные CLI-флаги, которые не создают дубликатов с
+/// настройками и между собой; конфликтующий флаг игнорируется (stderr).
+fn resolve_cli_overrides(
+    stored: &hotkeys::Hotkeys,
+    raw: [Option<String>; 3],
+) -> ([Option<String>; 3], hotkeys::Hotkeys) {
+    let mut effective = stored.clone();
+    let mut accepted: [Option<String>; 3] = [None, None, None];
+    for (index, key) in raw.into_iter().enumerate() {
+        let Some(key) = key else { continue };
+        let mut trial = effective.clone();
+        match index {
+            0 => trial.pause = key.clone(),
+            1 => trial.toggle = key.clone(),
+            _ => trial.panel = key.clone(),
+        }
+        // `effective` уже валиден и уникален, `key` — канонический из parse_hotkey;
+        // validate отсекает только дубликат с другим действием.
+        if hotkeys::validate(&trial.pause, &trial.toggle, &trial.panel).is_ok() {
+            effective = trial;
+            accepted[index] = Some(key);
+        } else {
+            eprintln!(
+                "LootTrack: флаг {} проигнорирован: {} уже задана другим действием",
+                hotkeys::action_label(index),
+                hotkeys::display_hotkey(&key)
+            );
+        }
+    }
+    (accepted, effective)
+}
+
 fn set_hotkey_runtime(keys: hotkeys::Hotkeys, ids: [Option<ShortcutId>; 3]) {
     if let Ok(mut guard) = HOTKEYS.lock() {
         *guard = Some(HotkeyRuntime { keys, ids });
@@ -590,12 +622,34 @@ fn apply_hotkeys_with_handle(
     }
 }
 
-/// Регистрирует горячие клавиши при старте; при ошибке — дефолты F9/F10/F11.
+/// Регистрирует горячие клавиши при старте. Если сохранённый набор не
+/// применился (например, клавиша занята системой), берёт дефолты F9/F10/F11 и
+/// затем по одной возвращает пригодные сохранённые комбинации.
 fn init_hotkeys(handle: &AppHandle<State>, desired: hotkeys::Hotkeys) {
-    if let Err(err) = apply_hotkeys_with_handle(handle, desired) {
-        eprintln!("LootTrack: горячие клавиши: {err}; используются F9/F10/F11");
-        if let Err(err) = apply_hotkeys_with_handle(handle, hotkeys::Hotkeys::default()) {
-            eprintln!("LootTrack: горячие клавиши по умолчанию: {err}");
+    if apply_hotkeys_with_handle(handle, desired.clone()).is_ok() {
+        return;
+    }
+    eprintln!("LootTrack: сохранённые горячие клавиши не применились; проверяю по одной");
+    let mut effective = hotkeys::Hotkeys::default();
+    if let Err(err) = apply_hotkeys_with_handle(handle, effective.clone()) {
+        eprintln!("LootTrack: горячие клавиши по умолчанию: {err}");
+    }
+    for (index, key) in [&desired.pause, &desired.toggle, &desired.panel]
+        .into_iter()
+        .enumerate()
+    {
+        let mut trial = effective.clone();
+        match index {
+            0 => trial.pause = key.clone(),
+            1 => trial.toggle = key.clone(),
+            _ => trial.panel = key.clone(),
+        }
+        if hotkeys::validate(&trial.pause, &trial.toggle, &trial.panel).is_err() {
+            continue;
+        }
+        match apply_hotkeys_with_handle(handle, trial.clone()) {
+            Ok(()) => effective = trial,
+            Err(err) => eprintln!("LootTrack: горячая клавиша {}: {err}", hotkeys::action_label(index)),
         }
     }
 }
@@ -2228,11 +2282,12 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
     let hud_scale = load_hud_scale(&args.project, args.data_dir.as_deref());
     let (pinned, collapsed) = load_hud_flags(&args.project, args.data_dir.as_deref());
     let exp_hud = load_exp_hud(&args.project, args.data_dir.as_deref());
-    let overrides = cli_hotkey_overrides(args);
+    let stored_hotkeys = load_hotkeys(&args.project, args.data_dir.as_deref());
+    let (overrides, startup_hotkeys) =
+        resolve_cli_overrides(&stored_hotkeys, cli_hotkey_overrides(args));
     if let Ok(mut guard) = CLI_HOTKEY_OVERRIDES.lock() {
         *guard = overrides;
     }
-    let startup_hotkeys = merge_cli_overrides(load_hotkeys(&args.project, args.data_dir.as_deref()));
     let hud_width = hud::WIDTH * hud_scale;
     let stored = load_positions(&args.project, args.data_dir.as_deref());
     if let Ok(mut saved) = PANEL_SCALE.lock() {
@@ -2769,6 +2824,25 @@ mod tests {
         // Невалидный CLI-флаг игнорируется (остаётся значение из настроек).
         let bad = parse_argv(["--panel-key".to_string(), "a".to_string()].into_iter());
         assert_eq!(cli_hotkey_overrides(&bad.args)[2], None);
+
+        // Явный флаг, дублирующий другое действие, отбрасывается; остальные применяются.
+        let stored = hotkeys::Hotkeys::default();
+        let (accepted, resolved) = resolve_cli_overrides(
+            &stored,
+            [Some("f10".to_string()), Some("ctrl+alt+h".to_string()), None],
+        );
+        assert_eq!(accepted[0], None, "pause=f10 конфликтует с toggle=f10");
+        assert_eq!(accepted[1].as_deref(), Some("ctrl+alt+h"));
+        assert_eq!(resolved.pause, "f9");
+        assert_eq!(resolved.toggle, "ctrl+alt+h");
+        assert_eq!(resolved.panel, "f11");
+        let (accepted2, resolved2) = resolve_cli_overrides(
+            &stored,
+            [Some("ctrl+alt+p".to_string()), Some("ctrl+alt+p".to_string()), None],
+        );
+        assert_eq!(accepted2[0].as_deref(), Some("ctrl+alt+p"));
+        assert_eq!(accepted2[1], None, "дубликат между флагами");
+        assert_eq!(resolved2.toggle, "f10");
 
         let nan = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
