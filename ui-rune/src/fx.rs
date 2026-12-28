@@ -7,7 +7,7 @@
 //! внешние `effects/*.json` рядом с exe / в `data_dir` / `effects` их дополняют или
 //! заменяют по `id`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -207,6 +207,14 @@ struct Catalog {
 }
 
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
+/// Явный каталог данных (`--data-dir`): его `effects/` тоже сканируется.
+static DATA_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn set_data_dir(path: &Path) {
+    if let Ok(mut guard) = DATA_DIR.lock() {
+        *guard = Some(path.to_path_buf());
+    }
+}
 
 fn catalog() -> &'static Catalog {
     CATALOG.get_or_init(load_catalog)
@@ -230,6 +238,11 @@ fn sanitize_id(v: &str) -> String {
 
 fn effects_dirs() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(guard) = DATA_DIR.lock() {
+        if let Some(dir) = guard.as_ref() {
+            candidates.push(dir.join("effects"));
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("effects"));
@@ -283,12 +296,34 @@ fn load_catalog() -> Catalog {
             .collect();
         files.sort();
         for path in files {
-            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    crate::engine::log_warn(
+                        "effects",
+                        &format!("не удалось прочитать {}: {err}", path.display()),
+                    );
+                    continue;
+                }
+            };
             let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-            let Ok(raw) = serde_json::from_slice::<Json>(bytes) else { continue };
+            let raw = match serde_json::from_slice::<Json>(bytes) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    crate::engine::log_warn(
+                        "effects",
+                        &format!("битый JSON эффекта {}: {err}", path.display()),
+                    );
+                    continue;
+                }
+            };
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("custom");
-            if let Some(eff) = parse_effect(&raw, stem, stem) {
-                upsert_effect(&mut effects, eff);
+            match parse_effect(&raw, stem, stem) {
+                Some(eff) => upsert_effect(&mut effects, eff),
+                None => crate::engine::log_warn(
+                    "effects",
+                    &format!("не удалось разобрать эффект {}", path.display()),
+                ),
             }
         }
     }
@@ -304,12 +339,29 @@ pub fn catalog_info() -> Vec<(String, String)> {
         .collect()
 }
 
+fn canonical_alias(id: &str) -> &str {
+    match id {
+        // легаси-значение старой панели
+        "cards2" => "rings",
+        other => other,
+    }
+}
+
 /// Разбирает строку `kind` (id через запятую; `none`/пусто — ничего).
+/// Легаси-алиасы канонизируются, дубликаты убираются.
 pub fn split_ids(kind: &str) -> Vec<String> {
-    kind.split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty() && s != "none")
-        .collect()
+    let mut out: Vec<String> = Vec::new();
+    for raw in kind.split(',') {
+        let id = raw.trim().to_ascii_lowercase();
+        if id.is_empty() || id == "none" {
+            continue;
+        }
+        let id = canonical_alias(&id).to_string();
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// Собирает строку `kind` из списка id (`none`, если пусто).
@@ -345,14 +397,6 @@ pub fn toggle_id(kind: &str, id: &str) -> String {
     join_ids(&ids)
 }
 
-fn canonical_alias(id: &str) -> &str {
-    match id {
-        // легаси-значение старой панели
-        "cards2" => "rings",
-        other => other,
-    }
-}
-
 /// Подпись для UI: «карты + монеты» (или «нет»).
 pub fn label_for_ids(kind: &str) -> String {
     let ids = split_ids(kind);
@@ -362,7 +406,6 @@ pub fn label_for_ids(kind: &str) -> String {
     let cat = catalog();
     let mut names: Vec<String> = Vec::new();
     for id in ids {
-        let id = canonical_alias(&id);
         if let Some(eff) = cat.effects.iter().find(|e| e.id == id) {
             names.push(eff.name.to_lowercase());
         }
@@ -384,7 +427,6 @@ pub fn resolve_kind(kind: &str) -> Vec<Effect> {
     let cat = catalog();
     let mut out: Vec<Effect> = Vec::new();
     for id in ids {
-        let id = canonical_alias(&id);
         if let Some(eff) = cat.effects.iter().find(|e| e.id == id) {
             if !out.iter().any(|e| e.id == eff.id) {
                 out.push(eff.clone());
@@ -479,7 +521,7 @@ fn parse_layer(v: &Json) -> Option<Layer> {
     let o = v.as_object()?;
     let ty = o.get("type")?.as_str()?;
     let delay_ms = fclamp(o, "delay_ms", 0.0, 0.0, 5000.0).round() as u64;
-    let seed = fclamp(o, "seed", 0.0, 0.0, 4_294_967_295.0) as u32;
+    let seed = fclamp(o, "seed", 0.0, 0.0, 4_294_967_295.0).round() as u32;
     let kind = match ty {
         "rings" => LayerKind::Rings {
             count: iclamp(o, "count", 3, 1, 12),
@@ -744,7 +786,6 @@ pub struct FxBurst {
     pub active_ms: u64,
     pub name: String,
     pub total: i64,
-    pub kind: String,
     pub seed: u64,
     pub intensity: f32,
     pub effects: Vec<Effect>,
@@ -837,7 +878,6 @@ impl FxState {
             active_ms,
             name: name.to_string(),
             total,
-            kind: kind.clone(),
             seed,
             intensity: self.intensity,
             effects,
@@ -873,27 +913,35 @@ impl FxState {
     }
 }
 
-/// Сколько карт/монет рисовать при данной интенсивности (для тестов/совместимости).
-pub fn card_count(intensity: f32) -> usize {
-    (18.0 * intensity.clamp(0.5, 2.0)).round().clamp(4.0, 36.0) as usize
-}
-
-pub fn coin_count(intensity: f32) -> usize {
-    (24.0 * intensity.clamp(0.5, 2.0)).round().clamp(6.0, 48.0) as usize
-}
-
 // =====================================================================================
-// Отрисовка (elements) — продолжение после парсинга
+// Отрисовка (elements)
 // =====================================================================================
 
-fn effect_elements(eff: &Effect, elapsed_ms: u64, w: f32, h: f32, eff_seed: u32, share: f32, prefix: &str) -> Vec<El> {
+/// Элементы одного эффекта на момент `elapsed_ms`.
+/// `share` — доля частиц при нескольких одновременных дропах, `intensity` — настройка
+/// «Интенсивность, %» (0.5..2.0), масштабирует количество частиц слоёв.
+#[allow(clippy::too_many_arguments)]
+fn effect_elements(
+    eff: &Effect,
+    elapsed_ms: u64,
+    w: f32,
+    h: f32,
+    eff_seed: u32,
+    share: f32,
+    intensity: f32,
+    prefix: &str,
+) -> Vec<El> {
     let mut out: Vec<El> = Vec::new();
     let dur = eff.duration_ms.max(1);
     if elapsed_ms >= dur {
         return out;
     }
+    let density = (share * intensity.clamp(0.5, 2.0)).max(0.05);
     for (li, layer) in eff.layers.iter().enumerate() {
-        let delay = layer.delay_ms.min(dur - 1);
+        if layer.delay_ms >= dur {
+            continue;
+        }
+        let delay = layer.delay_ms;
         if elapsed_ms < delay {
             continue;
         }
@@ -902,7 +950,7 @@ fn effect_elements(eff: &Effect, elapsed_ms: u64, w: f32, h: f32, eff_seed: u32,
         let p = (local as f32 / span as f32).clamp(0.0, 1.0);
         let seed = layer_seed(eff_seed, 0, li, layer.seed);
         let lpref = format!("{prefix}l{li}");
-        draw_layer_ms(&mut out, &layer.kind, local, p, w, h, seed, &lpref, share);
+        draw_layer_ms(&mut out, &layer.kind, local, p, w, h, seed, &lpref, density);
     }
     out
 }
@@ -1323,7 +1371,7 @@ pub fn view(s: &crate::hud::State, _: &mut Cx<crate::hud::State>) -> El {
         for (ei, eff) in burst.effects.iter().enumerate() {
             let eff_seed = effect_seed(base_seed, ei);
             let prefix = format!("b{bi}e{ei}");
-            for el in effect_elements(eff, elapsed, w, h, eff_seed, share, &prefix) {
+            for el in effect_elements(eff, elapsed, w, h, eff_seed, share, burst.intensity, &prefix) {
                 root.push_child(el);
             }
         }
@@ -1429,29 +1477,50 @@ mod tests {
         assert_eq!(fx.active_ms, 5000);
     }
 
+    fn embedded_effects() -> Vec<Effect> {
+        EMBEDDED
+            .iter()
+            .filter_map(|(id, text)| {
+                let raw: Json = serde_json::from_str(text).ok()?;
+                parse_effect(&raw, id, id)
+            })
+            .collect()
+    }
+
     #[test]
-    fn intensity_scales_counts() {
-        assert!(card_count(0.5) < card_count(1.0));
-        assert!(card_count(1.0) < card_count(2.0));
-        assert!(coin_count(0.5) < coin_count(2.0));
-        assert_eq!(card_count(0.0), card_count(0.5));
-        assert_eq!(coin_count(9.0), coin_count(2.0));
+    fn intensity_scales_real_particle_counts() {
+        let eff = embedded_effects()
+            .into_iter()
+            .find(|e| e.id == "cards")
+            .expect("встроенный cards");
+        let count = |intensity: f32| -> usize {
+            [100u64, 300, 500, 700, 900, 1100, 1300, 1500, 1700, 1900]
+                .iter()
+                .map(|&t| effect_elements(&eff, t, 1920.0, 1080.0, 12345, 1.0, intensity, "b0").len())
+                .sum()
+        };
+        let low = count(0.5);
+        let mid = count(1.0);
+        let high = count(2.0);
+        assert!(low > 0, "при 50% частицы должны быть");
+        assert!(low < mid, "50% ({low}) < 100% ({mid})");
+        assert!(mid < high, "100% ({mid}) < 200% ({high})");
+        assert_eq!(count(0.0), low, "интенсивность ограничена снизу 0.5");
+        assert_eq!(count(9.0), high, "интенсивность ограничена сверху 2.0");
     }
 
     #[test]
     fn embedded_catalog_has_all_effect_types() {
-        let info = catalog_info();
+        let effects = embedded_effects();
         for id in ["rings", "cards", "coins", "sparks", "fireworks", "meteors", "lightning", "confetti", "stars", "flash"] {
-            assert!(info.iter().any(|(x, _)| x == id), "нет встроенного эффекта {id}");
+            assert!(effects.iter().any(|e| e.id == id), "нет встроенного эффекта {id}");
+            assert!(catalog_info().iter().any(|(x, _)| x == id), "нет эффекта {id} в каталоге");
         }
-        let cat = catalog();
-        for eff in &cat.effects {
+        for eff in &effects {
             assert!(!eff.layers.is_empty(), "у {} нет слоёв", eff.id);
             assert!((300..=10000).contains(&eff.duration_ms), "длительность {}", eff.id);
-        }
-        // Длительности встроенных эффектов не длиннее DURATION_MS, чтобы не менять
-        // базовое поведение active_ms (2200 мс).
-        for eff in &cat.effects {
+            // Длительности встроенных эффектов не длиннее DURATION_MS, чтобы не менять
+            // базовое поведение active_ms (2200 мс).
             assert!(eff.duration_ms <= DURATION_MS, "{} длиннее базовой", eff.id);
         }
     }
@@ -1461,8 +1530,12 @@ mod tests {
         assert_eq!(join_ids(&[]), "none");
         assert_eq!(join_ids(&["Cards".into(), "coins".into(), "cards".into()]), "cards,coins");
         assert_eq!(split_ids("cards, coins, none"), vec!["cards".to_string(), "coins".to_string()]);
+        assert_eq!(split_ids("cards2, rings, rings"), vec!["rings".to_string()]);
         assert!(has_id("cards,coins", "coins"));
         assert!(!has_id("cards,coins", "rings"));
+        assert!(has_id("cards2", "rings"));
+        assert_eq!(toggle_id("cards2", "rings"), "none");
+        assert_eq!(toggle_id("cards2", "coins"), "rings,coins");
         assert_eq!(toggle_id("cards,coins", "coins"), "cards");
         assert_eq!(toggle_id("cards", "coins"), "cards,coins");
         assert_eq!(toggle_id("cards", "cards"), "none");
@@ -1499,11 +1572,10 @@ mod tests {
 
     #[test]
     fn every_embedded_effect_builds_elements_at_multiple_times() {
-        let cat = catalog();
-        for eff in &cat.effects {
+        for eff in &embedded_effects() {
             let mut total = 0usize;
             for t in [0u64, 150, 600, 1100, eff.duration_ms.saturating_sub(50)] {
-                let els = effect_elements(eff, t, 1920.0, 1080.0, 12345, 1.0, "b0");
+                let els = effect_elements(eff, t, 1920.0, 1080.0, 12345, 1.0, 1.0, "b0");
                 total += els.len();
             }
             assert!(total > 0, "эффект {} не рисует ни одного элемента", eff.id);
@@ -1512,11 +1584,32 @@ mod tests {
 
     #[test]
     fn multi_effect_elements_are_deterministic_for_same_seed() {
-        let cat = catalog();
-        let eff = cat.effects.iter().find(|e| e.id == "sparks").unwrap().clone();
-        let a = effect_elements(&eff, 300, 1920.0, 1080.0, 777, 1.0, "x");
-        let b = effect_elements(&eff, 300, 1920.0, 1080.0, 777, 1.0, "x");
+        let eff = embedded_effects()
+            .into_iter()
+            .find(|e| e.id == "sparks")
+            .expect("встроенный sparks");
+        let a = effect_elements(&eff, 300, 1920.0, 1080.0, 777, 1.0, 1.0, "x");
+        let b = effect_elements(&eff, 300, 1920.0, 1080.0, 777, 1.0, 1.0, "x");
         assert_eq!(a.len(), b.len());
         assert!(!a.is_empty());
+    }
+
+    #[test]
+    fn layer_with_delay_past_duration_is_skipped() {
+        let raw: Json = serde_json::from_str(
+            r#"{"id":"late","name":"Поздний","duration_ms":1000,
+                "layers":[{"type":"flash","delay_ms":1000,"alpha":1.0},
+                          {"type":"stars","delay_ms":500,"count":1,"spawn_ms":0,"life_ms":1000,
+                           "size_min":10,"size_max":10,"x_min":0.5,"x_max":0.5,"y_min":0.5,"y_max":0.5}]}"#,
+        )
+        .unwrap();
+        let eff = parse_effect(&raw, "late", "late").unwrap();
+        assert!(effect_elements(&eff, 0, 1920.0, 1080.0, 1, 1.0, 1.0, "p").is_empty());
+        // Слой stars (delay 500) виден после 500 (две полоски креста); flash с
+        // delay == duration не рисуется никогда (в т.ч. на 999 мс).
+        let at_600 = effect_elements(&eff, 600, 1920.0, 1080.0, 1, 1.0, 1.0, "p");
+        assert_eq!(at_600.len(), 2);
+        let at_999 = effect_elements(&eff, 999, 1920.0, 1080.0, 1, 1.0, 1.0, "p");
+        assert_eq!(at_999.len(), 2);
     }
 }

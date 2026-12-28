@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sqlite3
@@ -168,6 +169,15 @@ def assemble() -> None:
             raise SystemExit(f"нет {src_lang}")
         shutil.copy2(src_lang, tess_dst / "tessdata" / lang)
 
+    # Эффекты дропа (data-driven JSON) рядом с exe.
+    effects_src = ROOT / "effects"
+    if effects_src.is_dir():
+        effects_dst = TARGET / "effects"
+        effects_dst.mkdir(exist_ok=True)
+        for path in sorted(effects_src.glob("*.json")):
+            if path.is_file():
+                shutil.copy2(path, effects_dst / path.name)
+
     # Звуки рядом с exe.
     if SOUNDS_SRC.is_dir():
         (TARGET / "sounds").mkdir(exist_ok=True)
@@ -304,6 +314,21 @@ def check() -> int:
         print(f"locations.db: meta.locations_total={meta_total!r}, ожидалось {LOCATIONS_TOTAL}")
         return 1
     print(f"locations.db: {total} локаций")
+    effects_dir = TARGET / "effects"
+    effects = sorted(effects_dir.glob("*.json")) if effects_dir.is_dir() else []
+    if not effects:
+        print("нет эффектов в effects/")
+        return 1
+    for path in effects:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"битый JSON эффекта {path.name}: {exc}")
+            return 1
+        if not isinstance(data, dict) or not isinstance(data.get("layers"), list):
+            print(f"битый эффект {path.name}: нет layers")
+            return 1
+    print(f"effects: {len(effects)}")
     size_mb = sum(path.stat().st_size for path in TARGET.rglob("*") if path.is_file()) / 1024 / 1024
     print(f"portable: {size_mb:.1f} МБ")
     if size_mb > PORTABLE_TARGET_MB:
@@ -318,6 +343,16 @@ def check() -> int:
     if zip_mb > ZIP_TARGET_MB:
         print(f"ошибка: zip {zip_mb:.1f} МБ больше цели {ZIP_TARGET_MB:.0f} МБ")
         return 1
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            zip_names = set(zf.namelist())
+    except (OSError, zipfile.BadZipFile) as exc:
+        print(f"ошибка: не удалось прочитать zip: {exc}")
+        return 1
+    missing_zip = [f"effects/{path.name}" for path in effects if f"effects/{path.name}" not in zip_names]
+    if missing_zip:
+        print("в zip нет эффектов: " + ", ".join(missing_zip[:5]))
+        return 1
     for path in TARGET.rglob("*"):
         if not path.is_file():
             continue
@@ -325,7 +360,7 @@ def check() -> int:
             data = path.read_bytes()
         except OSError:
             continue
-        for needle in (b".venv", str(ROOT).encode("utf-8")):
+        for needle in (b".venv", b"C:\\prj\\lootTrack"):
             if needle in data:
                 print(f"лишняя зависимость {needle!r}: {path}")
                 return 1

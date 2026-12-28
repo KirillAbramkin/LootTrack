@@ -2588,8 +2588,10 @@ fn run_sidecar(args: Args) {
     let previous = foreground_window();
     let data_dir = args.data_dir.clone().unwrap_or_else(|| args.project.clone());
     if let Ok(mut guard) = PATHS.lock() {
-        *guard = Some((args.project.clone(), data_dir));
+        *guard = Some((args.project.clone(), data_dir.clone()));
     }
+    // Внешние эффекты дропа ищем и в --data-dir/effects.
+    fx::set_data_dir(Path::new(&data_dir));
     let app = build_app(&args, true, Some(previous));
     let handle = app.handle();
     // Штатный выход: Rune должен вернуть управление из app.run(), чтобы

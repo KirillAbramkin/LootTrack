@@ -258,18 +258,28 @@
   function easeOutQuad(t) { const u = 1 - clamp(t, 0, 1); return 1 - u * u; }
 
   // ---------- нормализация ----------
+  // Целочисленные параметры (в Rust — iclamp/round); остальные числа не округляются.
+  const INT_KEYS = {
+    count: true, bursts: true, particles: true, bolts: true, waves: true,
+    segments: true, trail_dots: true,
+  };
+  function isIntKey(key) { return INT_KEYS[key] === true; }
+
   function normalizeLayer(raw) {
     if (!raw || typeof raw !== "object") return null;
     const schema = TYPE_BY_NAME[raw.type];
     if (!schema) return null;
-    const out = { type: schema.type, delay_ms: clamp(Math.round(toNum(raw.delay_ms, 0)), 0, 5000), seed: Math.max(0, Math.min(4294967295, Math.round(toNum(raw.seed, 0)))) };
+    const out = {
+      type: schema.type,
+      delay_ms: clamp(Math.round(toNum(raw.delay_ms, 0)), 0, 5000),
+      seed: Math.max(0, Math.min(4294967295, Math.round(toNum(raw.seed, 0)))),
+    };
     for (const p of schema.params) {
       if (p.kind === "color") out[p.key] = normHex(raw[p.key], p.def);
       else if (p.kind === "colors") out[p.key] = normPalette(raw[p.key], p.def);
       else {
-        let v = toNum(raw[p.key], p.def);
-        v = clamp(v, p.min, p.max);
-        if (p.step >= 1) v = Math.round(v);
+        let v = clamp(toNum(raw[p.key], p.def), p.min, p.max);
+        if (isIntKey(p.key)) v = Math.round(v);
         out[p.key] = v;
       }
     }
@@ -278,9 +288,12 @@
 
   function normalizeEffect(raw) {
     if (!raw || typeof raw !== "object") throw new Error("JSON должен быть объектом эффекта");
-    const id = String(raw.id || "custom").trim().toLowerCase().replace(/[^a-z0-9_\-]+/g, "_").replace(/^_+|_+$/g, "") || "custom";
-    const name = String(raw.name || id).trim() || id;
-    const duration_ms = clamp(Math.round(toNum(raw.duration_ms, 2200)), 300, 10000);
+    const rawId = typeof raw.id === "string" ? raw.id : "custom";
+    const id = rawId.trim().toLowerCase().replace(/[^a-z0-9_\-]+/g, "_").replace(/^_+|_+$/g, "") || "custom";
+    const rawName = typeof raw.name === "string" ? raw.name : id;
+    const name = rawName.trim() || id;
+    const rawDuration = Number.isFinite(toNum(raw.duration_ms, NaN)) ? toNum(raw.duration_ms, 2200) : 2200;
+    const duration_ms = clamp(Math.round(rawDuration), 300, 10000);
     const layersIn = Array.isArray(raw.layers) ? raw.layers : [];
     const layers = layersIn.map(normalizeLayer).filter(Boolean);
     return { version: 1, id, name, duration_ms, layers };
@@ -637,8 +650,11 @@
    */
   function renderEffect(ctx, effect, elapsedMs, W, H, opts) {
     const o = opts || {};
-    const baseSeed = (o.seed >>> 0) || 12345;
+    const baseSeed = (o.seed === undefined || o.seed === null) ? 12345 : (o.seed >>> 0);
     const share = o.share === undefined ? 1 : o.share;
+    const intensity = o.intensity === undefined ? 1 : o.intensity;
+    // Как в fx.rs: intensity (0.5..2.0) и share умножают число частиц слоёв.
+    const density = Math.max(0.05, share * clamp(intensity, 0.5, 2.0));
     if (!effect || !Array.isArray(effect.layers)) return;
     const dur = Math.max(1, effect.duration_ms);
     if (elapsedMs < 0 || elapsedMs >= dur) return;
@@ -647,13 +663,14 @@
       const drawer = DRAWERS[layer.type];
       if (!drawer) continue;
       const delay = layer.delay_ms || 0;
+      if (delay >= dur) continue;
       if (elapsedMs < delay) continue;
       const local = elapsedMs - delay;
       const span = Math.max(1, dur - delay);
       const p = clamp(local / span, 0, 1);
       if (p >= 1 && layer.type !== "flash") continue;
       const seed = layerSeed(baseSeed, 0, li, layer.seed || 0);
-      drawer(ctx, layer, local, p, W, H, seed, share);
+      drawer(ctx, layer, local, p, W, H, seed, density);
     }
   }
 
@@ -666,7 +683,8 @@
       const o = Object.assign({}, opts || {});
       // В приложении каждый эффект получает свой base_seed: seed ^ (ei*2654435761).
       const mix = Math.imul(ei, 0x9e3779b1) >>> 0;
-      o.seed = (((o.seed === undefined ? 12345 : o.seed) >>> 0) ^ mix) >>> 0;
+      const base = (o.seed === undefined || o.seed === null) ? 12345 : (o.seed >>> 0);
+      o.seed = (base ^ mix) >>> 0;
       renderEffect(ctx, eff, elapsedMs, W, H, o);
     }
   }
@@ -717,5 +735,6 @@
     renderKinds,
     banner,
     clamp,
+    isIntKey,
   };
 })(typeof window !== "undefined" ? window : globalThis);

@@ -23,6 +23,7 @@
     playing: true,
     loop: true,
     speed: 1,
+    intensity: 1,
     seed: 20261229,
     bgMode: "dark",
     bgImage: null,
@@ -96,7 +97,7 @@
       ctx.fillText("Нет слоёв — добавь слой справа или открой JSON", W / 2, H / 2);
       ctx.restore();
     } else {
-      FX.renderKinds(ctx, [state.effect], state.elapsed, W, H, { seed: state.seed });
+      FX.renderKinds(ctx, [state.effect], state.elapsed, W, H, { seed: state.seed, intensity: state.intensity });
     }
     if (state.showBanner) {
       FX.banner(ctx, state.elapsed, Math.max(2200, dur), W, H, { name: state.sampleName, total: state.sampleTotal });
@@ -159,23 +160,24 @@
   }
 
   // ---------- слои ----------
-  function numInput(value, min, max, step, onInput) {
+  function numInput(value, min, max, step, onInput, integer) {
     const input = document.createElement("input");
     input.type = "number";
     input.min = String(min);
     input.max = String(max);
     input.step = String(step);
     input.value = String(value);
+    const norm = (c) => (integer ? Math.round(c) : c);
     input.addEventListener("input", () => {
       const v = parseFloat(input.value.replace(",", "."));
       if (!isFinite(v)) return;
       const c = FX.clamp(v, min, max);
-      onInput(step >= 1 ? Math.round(c) : c, false);
+      onInput(norm(c), false);
     });
     input.addEventListener("change", () => {
       const v = parseFloat(input.value.replace(",", "."));
       const c = FX.clamp(isFinite(v) ? v : min, min, max);
-      onInput(step >= 1 ? Math.round(c) : c, true);
+      onInput(norm(c), true);
     });
     return input;
   }
@@ -228,15 +230,16 @@
     range.max = String(p.max);
     range.step = String(p.step);
     range.value = String(layer[p.key]);
+    const integer = FX.isIntKey(p.key);
     const num = numInput(layer[p.key], p.min, p.max, p.step, (v, final) => {
       layer[p.key] = v;
       range.value = String(v);
       if (final) num.value = String(v);
       onChange();
-    });
+    }, integer);
     range.addEventListener("input", () => {
       let v = parseFloat(range.value);
-      if (p.step >= 1) v = Math.round(v);
+      if (integer) v = Math.round(v);
       layer[p.key] = v;
       num.value = String(v);
       onChange();
@@ -316,7 +319,7 @@
         layer.delay_ms = v;
         if (final) syncJson(); else syncJson();
       }));
-      body.appendChild(smallNumRow("Сид слоя (seed)", layer.seed, 0, 999999, 1, (v) => {
+      body.appendChild(smallNumRow("Сид слоя (seed)", layer.seed, 0, 4294967295, 1, (v) => {
         layer.seed = v; syncJson();
       }));
       card.appendChild(body);
@@ -444,6 +447,10 @@
     });
     $("speed").addEventListener("change", () => { state.speed = Number($("speed").value) || 1; });
     $("loop").addEventListener("change", () => { state.loop = $("loop").checked; });
+    $("intensity").addEventListener("input", () => {
+      state.intensity = FX.clamp(Number($("intensity").value) || 1, 0.5, 2);
+      $("intensity-label").textContent = Math.round(state.intensity * 100) + "%";
+    });
 
     // фон и превью
     $("bg-mode").addEventListener("change", () => {
@@ -533,7 +540,12 @@
     const h = (location.hash || "").replace(/^#/, "");
     if (!h) return;
     const parts = h.split("&");
-    const id = decodeURIComponent(parts[0] || "");
+    let id = "";
+    try {
+      id = decodeURIComponent(parts[0] || "");
+    } catch (_e) {
+      return;
+    }
     const preset = (window.FX_PRESETS || []).find((p) => p.id === id);
     if (!preset) return;
     loadEffect(clone(preset), null);
@@ -547,6 +559,13 @@
       } else if (k === "seed") {
         const n = parseInt(v, 10);
         if (isFinite(n)) { state.seed = n >>> 0; $("seed-input").value = String(state.seed); }
+      } else if (k === "intensity") {
+        const n = parseFloat(v);
+        if (isFinite(n)) {
+          state.intensity = FX.clamp(n, 0.5, 2);
+          $("intensity").value = String(state.intensity);
+          $("intensity-label").textContent = Math.round(state.intensity * 100) + "%";
+        }
       }
     }
     updatePlayButton();
