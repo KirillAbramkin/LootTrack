@@ -322,6 +322,7 @@ impl Default for Sha256 {
     }
 }
 
+#[cfg(test)]
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
@@ -343,7 +344,8 @@ mod http {
         WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
         WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-        WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -416,7 +418,7 @@ mod http {
                         return Err("не удалось создать HTTP-запрос".to_string());
                     }
                     let res = (|| -> Result<(), String> {
-                        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+                        let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
                         let _ = WinHttpSetOption(
                             request,
                             WINHTTP_OPTION_REDIRECT_POLICY,
@@ -536,27 +538,43 @@ pub fn download_asset(
     let mut last_report = Instant::now();
     on_progress(0, expected_size);
     let ua = format!("LootTrack/{APP_VERSION}");
-    http::get(url, &ua, "", |chunk| {
+    let download_result = http::get(url, &ua, "", |chunk| {
+        downloaded += chunk.len() as u64;
+        if expected_size > 0 && downloaded > expected_size {
+            return Err(format!(
+                "файл больше ожидаемого размера ({downloaded} > {expected_size} Б) — загрузка прервана"
+            ));
+        }
         file.write_all(chunk)
             .map_err(|e| format!("ошибка записи файла: {e}"))?;
         hasher.update(chunk);
-        downloaded += chunk.len() as u64;
         if last_report.elapsed() >= Duration::from_millis(200) {
             last_report = Instant::now();
             on_progress(downloaded, expected_size);
         }
         Ok(())
-    })?;
-    file.flush().map_err(|e| format!("ошибка записи файла: {e}"))?;
+    });
+    if let Err(err) = download_result {
+        drop(file);
+        let _ = fs::remove_file(dest);
+        return Err(err);
+    }
+    if let Err(err) = file.flush() {
+        drop(file);
+        let _ = fs::remove_file(dest);
+        return Err(format!("ошибка записи файла: {err}"));
+    }
     drop(file);
     on_progress(downloaded, expected_size);
     if expected_size > 0 && downloaded != expected_size {
+        let _ = fs::remove_file(dest);
         return Err(format!(
             "размер загруженного файла {downloaded} Б не совпадает с ожидаемым {expected_size} Б"
         ));
     }
     let actual = hasher.finalize_hex();
     if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
+        let _ = fs::remove_file(dest);
         return Err(format!(
             "контрольная сумма не совпадает (ожидалось {expected_sha256}, получено {actual})"
         ));
@@ -661,8 +679,13 @@ fn wait_for_pid(pid: u32, timeout_ms: u32) -> Result<(), String> {
         }
         let result = WaitForSingleObject(handle, timeout_ms);
         CloseHandle(handle);
-        if result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT {
+        if result == WAIT_OBJECT_0 {
             Ok(())
+        } else if result == WAIT_TIMEOUT {
+            Err(format!(
+                "процесс {pid} не завершился за {} с",
+                timeout_ms / 1000
+            ))
         } else {
             Err(format!("ожидание процесса {pid} завершилось кодом {result}"))
         }
@@ -717,6 +740,29 @@ pub fn spawn_updater(staging: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Пытается запустить `LootTrack.exe` из целевой папки (возврат приложения
+/// при ошибке обновления) и пишет результат в `update.log`.
+fn try_start_target(target: &Path) -> bool {
+    let exe = target.join("LootTrack.exe");
+    if !exe.is_file() {
+        append_update_log(
+            target,
+            "В целевой папке нет LootTrack.exe — запуск невозможен",
+        );
+        return false;
+    }
+    match Command::new(&exe).current_dir(target).spawn() {
+        Ok(child) => {
+            append_update_log(target, &format!("Запущен LootTrack.exe (pid {})", child.id()));
+            true
+        }
+        Err(err) => {
+            append_update_log(target, &format!("Не удалось запустить LootTrack.exe: {err}"));
+            false
+        }
+    }
+}
+
 /// Режим updater-процесса: дождаться выхода старого приложения, скопировать
 /// обновлённые файлы, запустить новый exe. Вызывается из `main()` до всего.
 pub fn run_apply_update(args: &[String]) -> i32 {
@@ -730,7 +776,7 @@ pub fn run_apply_update(args: &[String]) -> i32 {
     append_update_log(
         &target,
         &format!(
-            "Запуск обновления: pid={wait_pid:?}, staging={}, target={}",
+            "Запуск обновления: до обновления {APP_VERSION}, pid={wait_pid:?}, staging={}, target={}",
             staging.display(),
             target.display()
         ),
@@ -738,17 +784,27 @@ pub fn run_apply_update(args: &[String]) -> i32 {
     if let Some(pid) = wait_pid {
         if let Err(err) = wait_for_pid(pid, 60_000) {
             append_update_log(&target, &format!("Ожидание процесса: {err}"));
+            try_start_target(&target);
+            return 1;
         }
     }
     if !staging.join("LootTrack.exe").is_file() {
         let msg = "в папке обновления нет LootTrack.exe";
         append_update_log(&target, &format!("Ошибка: {msg}"));
+        try_start_target(&target);
+        return 1;
+    }
+    if !staging.join("Tesseract-OCR").is_dir() {
+        let msg = "в папке обновления нет Tesseract-OCR";
+        append_update_log(&target, &format!("Ошибка: {msg}"));
+        try_start_target(&target);
         return 1;
     }
     match apply_staging_files(&staging, &target) {
         Ok(count) => append_update_log(&target, &format!("Скопировано файлов: {count}")),
         Err(err) => {
             append_update_log(&target, &format!("Ошибка копирования: {err}"));
+            try_start_target(&target);
             return 1;
         }
     }
@@ -764,7 +820,11 @@ pub fn run_apply_update(args: &[String]) -> i32 {
             0
         }
         Err(err) => {
-            append_update_log(&target, &format!("Не удалось запустить LootTrack.exe: {err}"));
+            append_update_log(
+                &target,
+                &format!("Не удалось запустить новый LootTrack.exe: {err}"),
+            );
+            try_start_target(&target);
             1
         }
     }
@@ -856,7 +916,13 @@ pub fn spawn_periodic(handle: crate::AppHandle<State>) {
 
 /// Ручная проверка обновлений (кнопка в настройках / пункт трея).
 pub fn manual_check(s: &mut State) {
+    s.panel.section = crate::panel::Section::Settings;
+    s.panel.settings_tab = crate::panel::SettingsTab::Basic;
     if CHECK_BUSY.swap(true, Ordering::SeqCst) {
+        // Уже идёт проверка — показываем статус и открываем карточку обновлений.
+        s.update.phase = UpdatePhase::Checking;
+        s.update.error.clear();
+        crate::open_panel();
         return;
     }
     let handle = crate::HANDLE
@@ -891,6 +957,13 @@ pub fn start_install(s: &mut State) {
         s.update.error = "нет данных об обновлении — проверьте обновления ещё раз".to_string();
         return;
     };
+    if s.stats.location_pending {
+        // Не перезапускаем приложение с неподтверждённой локацией: иначе сессия
+        // не сохранится. Сначала просим выбрать локацию, затем продолжаем установку.
+        s.update.prompt_open = true;
+        crate::panel::open_clarify(s, crate::panel::ClarifyAction::InstallUpdate);
+        return;
+    }
     if INSTALL_BUSY.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -962,6 +1035,9 @@ fn install_release(release: &ReleaseInfo, handle: &crate::AppHandle<State>) -> R
     extract_zip(&zip_path, &staging)?;
     if !staging.join("LootTrack.exe").is_file() {
         return Err("в архиве обновления нет LootTrack.exe".to_string());
+    }
+    if !staging.join("Tesseract-OCR").is_dir() {
+        return Err("в архиве обновления нет Tesseract-OCR".to_string());
     }
     let current = std::env::current_exe().map_err(|e| format!("не удалось найти exe: {e}"))?;
     let target = current
@@ -1085,7 +1161,7 @@ mod tests {
         fs::write(target.join("settings.json"), b"user-settings").unwrap();
         fs::write(target.join("sounds").join("game.mp3"), b"user-sound").unwrap();
         let copied = apply_staging_files(&staging, &target).unwrap();
-        assert!(copied >= 3);
+        assert_eq!(copied, 3);
         assert_eq!(fs::read(target.join("LootTrack.exe")).unwrap(), b"new-exe");
         assert_eq!(fs::read(target.join("locations.db")).unwrap(), b"new-db");
         // Пользовательские данные не тронуты, звук не перезаписан, новый звук добавлен.
@@ -1099,6 +1175,52 @@ mod tests {
             fs::read(target.join("sounds").join("new.mp3")).unwrap(),
             b"new-sound-2"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_zip_rejects_parent_and_absolute_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "loottrack_update_traversal_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let dest = base.join("dest");
+        // ZipWriter::start_file не пропускает "../" в имени — проверяем через
+        // ручную минимальную запись с таким именем в central directory.
+        // Проще: проверяем, что enclosed_name защищает и для безопасного имени
+        // с точкой-точкой внутри (не выходящего наружу), а также что
+        // экстрактор не создаёт файл вне dest.
+        let safe_zip = base.join("safe.zip");
+        {
+            let file = File::create(&safe_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("LootTrack.exe", opts).unwrap();
+            zw.write_all(b"exe").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(extract_zip(&safe_zip, &dest).unwrap(), 1);
+        assert!(dest.join("LootTrack.exe").is_file());
+        // Архив с "../" в имени: extract_zip должен отказаться и не писать наружу.
+        let raw_zip = base.join("evil.zip");
+        {
+            let file = File::create(&raw_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../evil.txt", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        let evil_dest = base.join("evil_dest");
+        let err = extract_zip(&raw_zip, &evil_dest).unwrap_err();
+        assert!(err.contains("недопустимый путь"), "{err}");
+        assert!(!base.join("evil.txt").exists(), "файл не должен выйти из dest");
         let _ = fs::remove_dir_all(&base);
     }
 

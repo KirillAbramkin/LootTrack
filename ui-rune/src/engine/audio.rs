@@ -1,56 +1,27 @@
-//! Звук: фоновый поток + MCI (winmm) для mp3/wav (порт `alerts/audio.py`).
-//! Звуки алертов играют строго по очереди (FIFO): следующий начинается после
-//! окончания текущего; при переполнении очереди (20) новый звук перебивает текущий.
+//! Звук: фоновый поток + MCI (winmm) для mp3/wav.
+//!
+//! Звуки пороговых алертов играют **параллельно** (без очереди): каждый звук
+//! открывается под своим alias и сразу запускается; одновременно до
+//! `MAX_PARALLEL_SOUNDS` игровых голосов, при переполнении останавливается самый
+//! старый. Предпросмотр в настройках идёт отдельным каналом: новый предпросмотр
+//! сразу обрывает предыдущий предпросмотр (игровые звуки не трогает).
+//! Визуальные уведомления/анимации дропов остаются в FIFO-очереди в `hud.rs`.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Максимум ожидающих звуков в очереди; следующий звук при переполнении
-/// перебивает текущий (очередь очищается).
-pub const MAX_AUDIO_QUEUE: usize = 20;
-
-/// Очередь звуков: без схлопывания одинаковых подряд, с лимитом.
-#[derive(Default)]
-pub struct SoundQueue {
-    pending: VecDeque<PathBuf>,
-}
-
-impl SoundQueue {
-    /// Кладёт звук в очередь. `true` — очередь переполнена: вызывающий должен
-    /// прервать текущий звук и запустить новый сразу (очередь очищена).
-    pub fn push(&mut self, path: PathBuf) -> bool {
-        if self.pending.len() >= MAX_AUDIO_QUEUE {
-            self.pending.clear();
-            return true;
-        }
-        self.pending.push_back(path);
-        false
-    }
-
-    pub fn pop(&mut self) -> Option<PathBuf> {
-        self.pending.pop_front()
-    }
-
-    pub fn clear(&mut self) {
-        self.pending.clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.pending.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
-}
+/// Максимум одновременно звучащих игровых звуков (при переполнении
+/// останавливается самый старый игровой голос).
+pub const MAX_PARALLEL_SOUNDS: usize = 8;
 
 pub trait AudioSink: Send {
     fn play(&self, path: Option<&Path>);
+    /// Предпросмотр в настройках: обрывает предыдущий предпросмотр и запускает
+    /// новый сразу; `None` — остановить предпросмотр.
+    fn play_preview(&self, path: Option<&Path>);
     fn set_volume(&self, volume: f64);
     fn stop(&self);
 }
@@ -60,29 +31,50 @@ pub trait AudioSink: Send {
 pub struct NullAudio {
     pub volume: Arc<Mutex<f64>>,
     pub played: Arc<Mutex<Vec<Option<String>>>>,
+    pub previewed: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 impl NullAudio {
     pub fn new(volume: f64) -> Self {
-        Self { volume: Arc::new(Mutex::new(volume)), played: Arc::new(Mutex::new(Vec::new())) }
+        Self {
+            volume: Arc::new(Mutex::new(volume)),
+            played: Arc::new(Mutex::new(Vec::new())),
+            previewed: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn name(path: Option<&Path>) -> Option<String> {
+        path.map(|p| {
+            p.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| p.to_string_lossy().to_string())
+        })
     }
 }
 
 impl AudioSink for NullAudio {
     fn play(&self, path: Option<&Path>) {
-        let name = path.map(|p| {
-            Some(p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().to_string()))
-        });
-        self.played.lock().unwrap().push(name.flatten());
+        self.played.lock().unwrap().push(Self::name(path));
     }
+
+    fn play_preview(&self, path: Option<&Path>) {
+        // Предпросмотр — тоже реально запущенный звук: для parity-фикстуры
+        // (общий журнал `played`, как в Python-движке) дублируем имя и туда.
+        let name = Self::name(path);
+        self.previewed.lock().unwrap().push(name.clone());
+        self.played.lock().unwrap().push(name);
+    }
+
     fn set_volume(&self, volume: f64) {
         *self.volume.lock().unwrap() = volume;
     }
+
     fn stop(&self) {}
 }
 
 enum AudioCmd {
     Play(PathBuf),
+    Preview(Option<PathBuf>),
     Stop,
     Quit,
 }
@@ -91,7 +83,6 @@ pub struct MciAudio {
     tx: Mutex<Sender<AudioCmd>>,
     volume: Arc<Mutex<f64>>,
     join: Mutex<Option<JoinHandle<()>>>,
-    played_seen: Arc<AtomicU64>,
 }
 
 impl MciAudio {
@@ -99,23 +90,31 @@ impl MciAudio {
         let (tx, rx) = mpsc::channel::<AudioCmd>();
         let vol = Arc::new(Mutex::new(volume.clamp(0.0, 1.0)));
         let vol2 = vol.clone();
-        let played_seen = Arc::new(AtomicU64::new(0));
         let join = std::thread::Builder::new()
             .name("audio".to_string())
             .spawn(move || {
                 worker(rx, vol2);
             })
             .ok();
-        Self { tx: Mutex::new(tx), volume: vol, join: Mutex::new(join), played_seen }
+        Self {
+            tx: Mutex::new(tx),
+            volume: vol,
+            join: Mutex::new(join),
+        }
     }
 }
 
 impl AudioSink for MciAudio {
     fn play(&self, path: Option<&Path>) {
         let Some(path) = path else { return };
-        self.played_seen.fetch_add(1, Ordering::Relaxed);
         if let Ok(tx) = self.tx.lock() {
             let _ = tx.send(AudioCmd::Play(path.to_path_buf()));
+        }
+    }
+
+    fn play_preview(&self, path: Option<&Path>) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(AudioCmd::Preview(path.map(|p| p.to_path_buf())));
         }
     }
 
@@ -145,81 +144,128 @@ impl Drop for MciAudio {
     }
 }
 
+/// Один одновременно звучащий голос MCI.
+struct Voice {
+    alias: String,
+    preview: bool,
+    deadline: Option<Instant>,
+    started: Instant,
+}
+
 /// Результат запуска файла: не запустился (битый/неподдерживаемый) или играет.
 enum SoundStart {
     Failed,
     Playing(Option<u64>),
 }
 
-fn worker(rx: mpsc::Receiver<AudioCmd>, volume: Arc<Mutex<f64>>) {
-    let mut queue = SoundQueue::default();
-    // Текущий звук: (дедлайн по известной длительности, момент старта).
-    let mut current: Option<(Option<Instant>, Instant)> = None;
-    loop {
-        // Если ничего не играет — берём следующий из очереди; битые файлы
-        // (не запустились) пропускаем сразу, не занимая очередь ожиданием.
-        while current.is_none() {
-            let Some(next) = queue.pop() else { break };
-            let vol = *volume.lock().unwrap();
-            current = start_sound(&next, vol);
+fn close_voices(voices: &mut Vec<Voice>, preview_only: bool) {
+    if preview_only {
+        let mut i = 0;
+        while i < voices.len() {
+            if voices[i].preview {
+                mci_close(&voices[i].alias);
+                voices.remove(i);
+            } else {
+                i += 1;
+            }
         }
-        let timeout = if current.is_some() { Duration::from_millis(40) } else { Duration::from_secs(60) };
+    } else {
+        for voice in voices.iter() {
+            mci_close(&voice.alias);
+        }
+        voices.clear();
+    }
+}
+
+fn worker(rx: mpsc::Receiver<AudioCmd>, volume: Arc<Mutex<f64>>) {
+    let mut voices: Vec<Voice> = Vec::new();
+    let mut next_alias: u64 = 0;
+    loop {
+        // Закрываем доигравшие голоса (по длительности или статусу MCI).
+        let mut i = 0;
+        while i < voices.len() {
+            if sound_finished(voices[i].deadline, voices[i].started, &voices[i].alias) {
+                mci_close(&voices[i].alias);
+                voices.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let timeout = if voices.is_empty() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_millis(40)
+        };
         match rx.recv_timeout(timeout) {
             Ok(AudioCmd::Play(path)) => {
+                // Ограничиваем только игровые голоса: при переполнении
+                // останавливаем самый старый игровой звук.
+                while voices.iter().filter(|v| !v.preview).count() >= MAX_PARALLEL_SOUNDS {
+                    let Some(pos) = voices.iter().position(|v| !v.preview) else {
+                        break;
+                    };
+                    mci_close(&voices[pos].alias);
+                    voices.remove(pos);
+                }
                 let vol = *volume.lock().unwrap();
-                if current.is_none() {
-                    current = start_sound(&path, vol);
-                } else if queue.push(path.clone()) {
-                    // Переполнение очереди: новый звук перебивает текущий.
-                    current = start_sound(&path, vol);
+                next_alias += 1;
+                let alias = format!("lt_snd_{next_alias}");
+                if let Some(voice) = start_voice(&path, vol, &alias, false) {
+                    voices.push(voice);
+                }
+            }
+            Ok(AudioCmd::Preview(path)) => {
+                // Предпросмотр: обрываем предыдущий предпросмотр и запускаем новый.
+                close_voices(&mut voices, true);
+                if let Some(path) = path {
+                    let vol = *volume.lock().unwrap();
+                    next_alias += 1;
+                    let alias = format!("lt_snd_{next_alias}");
+                    if let Some(voice) = start_voice(&path, vol, &alias, true) {
+                        voices.push(voice);
+                    }
                 }
             }
             Ok(AudioCmd::Stop) => {
-                queue.clear();
-                mci_close();
-                current = None;
+                close_voices(&mut voices, false);
             }
             Ok(AudioCmd::Quit) => {
-                queue.clear();
-                mci_close();
+                close_voices(&mut voices, false);
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                mci_close();
+                close_voices(&mut voices, false);
                 break;
             }
         }
-        if let Some((deadline, started)) = current {
-            if sound_finished(deadline, started) {
-                current = None;
-            }
-        }
     }
-    mci_close();
 }
 
-/// Запускает звук и возвращает (дедлайн, старт) для ожидания окончания;
-/// `None` — файл не запустился (сразу берём следующий из очереди).
-fn start_sound(path: &Path, volume: f64) -> Option<(Option<Instant>, Instant)> {
+fn start_voice(path: &Path, volume: f64, alias: &str, preview: bool) -> Option<Voice> {
     let started = Instant::now();
-    match play_file(path, volume) {
+    match play_file(path, volume, alias) {
         SoundStart::Failed => None,
         SoundStart::Playing(len_ms) => {
             let deadline = len_ms.map(|ms| started + Duration::from_millis(ms.max(1)));
-            Some((deadline, started))
+            Some(Voice {
+                alias: alias.to_string(),
+                preview,
+                deadline,
+                started,
+            })
         }
     }
 }
 
-/// Звук доиграл? Если длительность известна — по таймеру; иначе опрашиваем MCI.
-fn sound_finished(deadline: Option<Instant>, started: Instant) -> bool {
+/// Голос доиграл? Если длительность известна — по таймеру; иначе опрашиваем MCI.
+fn sound_finished(deadline: Option<Instant>, started: Instant, alias: &str) -> bool {
     if let Some(deadline) = deadline {
         return Instant::now() >= deadline;
     }
     #[cfg(not(windows))]
     {
-        let _ = started;
+        let _ = (started, alias);
         true
     }
     #[cfg(windows)]
@@ -229,9 +275,9 @@ fn sound_finished(deadline: Option<Instant>, started: Instant) -> bool {
         if elapsed > Duration::from_secs(120) {
             return true;
         }
-        let mode = mci_mode();
+        let mode = mci_mode(alias);
         if mode.is_empty() {
-            // MCI не отдал статус — не блокируем очередь дольше 5 секунд.
+            // MCI не отдал статус — не держим голос дольше 5 секунд.
             return elapsed > Duration::from_secs(5);
         }
         elapsed > Duration::from_millis(150) && mode.starts_with("stopped")
@@ -251,7 +297,12 @@ fn mci_query(command: &str) -> String {
     let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
     let mut buf = [0u16; 128];
     let code = unsafe {
-        mciSendStringW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, std::ptr::null_mut())
+        mciSendStringW(
+            wide.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            std::ptr::null_mut(),
+        )
     };
     if code != 0 {
         return String::new();
@@ -261,51 +312,65 @@ fn mci_query(command: &str) -> String {
 }
 
 #[cfg(windows)]
-fn mci_length_ms() -> Option<u64> {
-    mci_query("status lt_sound length").parse::<u64>().ok().filter(|&ms| ms > 0)
+fn mci_length_ms(alias: &str) -> Option<u64> {
+    mci_query(&format!("status {alias} length"))
+        .parse::<u64>()
+        .ok()
+        .filter(|&ms| ms > 0)
 }
 
 #[cfg(windows)]
-fn mci_mode() -> String {
-    mci_query("status lt_sound mode").to_lowercase()
+fn mci_mode(alias: &str) -> String {
+    mci_query(&format!("status {alias} mode")).to_lowercase()
 }
 
 #[cfg(windows)]
-fn mci_close() {
-    let _ = mci_send("close lt_sound");
+fn mci_close(alias: &str) {
+    let _ = mci_send(&format!("close {alias}"));
 }
 
 #[cfg(not(windows))]
-fn mci_close() {}
+fn mci_close(_alias: &str) {}
 
 #[cfg(windows)]
-fn play_file(path: &Path, volume: f64) -> SoundStart {
-    mci_close();
-    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+fn play_file(path: &Path, volume: f64, alias: &str) -> SoundStart {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     let kind = if ext == "wav" { "waveaudio" } else { "mpegvideo" };
     let path_text = path.to_string_lossy().to_string();
-    let open = format!("open \"{}\" type {} alias lt_sound", path_text, kind);
+    let open = format!("open \"{}\" type {} alias {}", path_text, kind, alias);
     if mci_send(&open) != 0 {
         // Некоторые форматы MCI открывает без явного типа.
-        let open_auto = format!("open \"{}\" alias lt_sound", path_text);
+        let open_auto = format!("open \"{}\" alias {}", path_text, alias);
         if mci_send(&open_auto) != 0 {
-            super::log_warn("alerts.audio", &format!("MCI: не удалось открыть {}", path_text));
+            super::log_warn(
+                "alerts.audio",
+                &format!("MCI: не удалось открыть {}", path_text),
+            );
             return SoundStart::Failed;
         }
     }
     let vol = (volume.clamp(0.0, 1.0) * 1000.0).round() as i64;
-    let _ = mci_send(&format!("setaudio lt_sound volume to {}", vol));
-    if mci_send("play lt_sound") != 0 {
-        super::log_warn("alerts.audio", &format!("MCI: не удалось воспроизвести {}", path_text));
-        mci_close();
+    let _ = mci_send(&format!("setaudio {} volume to {}", alias, vol));
+    if mci_send(&format!("play {}", alias)) != 0 {
+        super::log_warn(
+            "alerts.audio",
+            &format!("MCI: не удалось воспроизвести {}", path_text),
+        );
+        mci_close(alias);
         return SoundStart::Failed;
     }
-    SoundStart::Playing(mci_length_ms())
+    SoundStart::Playing(mci_length_ms(alias))
 }
 
 #[cfg(not(windows))]
-fn play_file(path: &Path, _volume: f64) -> SoundStart {
-    super::log_warn("alerts.audio", &format!("Воспроизведение недоступно: {}", path.display()));
+fn play_file(path: &Path, _volume: f64, _alias: &str) -> SoundStart {
+    super::log_warn(
+        "alerts.audio",
+        &format!("Воспроизведение недоступно: {}", path.display()),
+    );
     SoundStart::Playing(None)
 }
 
@@ -314,28 +379,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sound_queue_keeps_order_duplicates_and_caps_at_20() {
-        let mut q = SoundQueue::default();
-        let a = PathBuf::from("a.mp3");
-        let b = PathBuf::from("b.mp3");
-        // Одинаковые подряд не схлопываются.
-        assert!(!q.push(a.clone()));
-        assert!(!q.push(a.clone()));
-        assert!(!q.push(b.clone()));
-        assert_eq!(q.len(), 3);
-        assert_eq!(q.pop(), Some(a.clone()));
-        assert_eq!(q.pop(), Some(a.clone()));
-        assert_eq!(q.pop(), Some(b.clone()));
-        assert!(q.is_empty());
-        // Лимит 20: 21-й звук перебивает (очередь очищается).
-        for i in 0..MAX_AUDIO_QUEUE {
-            assert!(!q.push(PathBuf::from(format!("s{i}.mp3"))), "i={i}");
-        }
-        assert_eq!(q.len(), MAX_AUDIO_QUEUE);
-        assert!(q.push(PathBuf::from("overflow.mp3")));
-        assert!(q.is_empty(), "при переполнении очередь очищается");
-        // После переполнения очередь снова работает.
-        assert!(!q.push(PathBuf::from("next.mp3")));
-        assert_eq!(q.pop(), Some(PathBuf::from("next.mp3")));
+    fn max_parallel_sounds_is_eight() {
+        assert_eq!(MAX_PARALLEL_SOUNDS, 8);
+    }
+
+    #[test]
+    fn null_audio_tracks_play_and_preview() {
+        let audio = NullAudio::new(0.8);
+        audio.play(Some(Path::new("a.mp3")));
+        audio.play_preview(Some(Path::new("b.mp3")));
+        audio.play_preview(Some(Path::new("c.mp3")));
+        audio.play_preview(None);
+        audio.play(Some(Path::new("d.mp3")));
+        // `played` — общий журнал запущенных звуков (parity-фикстура),
+        // `previewed` — только канал предпросмотра.
+        assert_eq!(
+            *audio.played.lock().unwrap(),
+            vec![
+                Some("a.mp3".to_string()),
+                Some("b.mp3".to_string()),
+                Some("c.mp3".to_string()),
+                None,
+                Some("d.mp3".to_string())
+            ]
+        );
+        assert_eq!(
+            *audio.previewed.lock().unwrap(),
+            vec![
+                Some("b.mp3".to_string()),
+                Some("c.mp3".to_string()),
+                None
+            ]
+        );
+        audio.set_volume(0.5);
+        assert!((*audio.volume.lock().unwrap() - 0.5).abs() < 1e-9);
     }
 }

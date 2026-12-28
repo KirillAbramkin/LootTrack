@@ -120,6 +120,8 @@ pub enum ClarifyAction {
     Reset,
     /// После подтверждения закрыть приложение.
     Quit,
+    /// После подтверждения локации начать установку обновления.
+    InstallUpdate,
 }
 
 /// Состояние модалки «Уточните локацию» (список справочника + подсказки).
@@ -2577,7 +2579,7 @@ fn update_card(s: &State) -> El {
             "Установка… приложение закроется и перезапустится.".to_string(),
             GOLD,
         ),
-        crate::update::UpdatePhase::Error => ("Не удалось проверить обновления.".to_string(), DANGER),
+        crate::update::UpdatePhase::Error => ("Ошибка обновления.".to_string(), DANGER),
     };
     children.push(
         text(status)
@@ -4361,6 +4363,9 @@ fn location_clarify_modal(s: &State) -> El {
         ClarifyAction::ClarifyOnly => {
             "Пока локация не подтверждена, сессия не сохраняется. Выберите правильную локацию из справочника."
         }
+        ClarifyAction::InstallUpdate => {
+            "После выбора локации начнётся загрузка обновления; сессия сохранится, приложение перезапустится."
+        }
     };
 
     let mut card = col()
@@ -4431,6 +4436,57 @@ fn location_clarify_modal(s: &State) -> El {
         .justify_center()
         .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
         .child(card)
+}
+
+/// Баннер «Доступно обновление» (скрыт, когда открыта модалка или идёт установка).
+fn update_banner(s: &State) -> Option<El> {
+    let rel = s.update.release.as_ref()?;
+    let busy = matches!(
+        s.update.phase,
+        crate::update::UpdatePhase::Downloading { .. } | crate::update::UpdatePhase::Installing
+    );
+    if s.update.prompt_open || busy {
+        return None;
+    }
+    let mut banner = row()
+        .key("update-banner")
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .padding(10.0)
+        .radius(8.0)
+        .fill(Color { r: 0.32, g: 0.76, b: 0.50, a: 0.14 })
+        .border_gradient(
+            1.0,
+            Color { r: 0.32, g: 0.76, b: 0.50, a: 0.55 },
+            Color { r: 0.32, g: 0.76, b: 0.50, a: 0.25 },
+        )
+        .child(
+            text(format!(
+                "Доступно обновление {} (сейчас {})",
+                rel.version,
+                s.update.version()
+            ))
+            .font(SECTION)
+            .color(OK)
+            .grow(1.0)
+            .truncate(),
+        )
+        .child(
+            btn("update-banner-open", "Подробнее", GOLD).on_press(|s: &mut State| {
+                s.update.prompt_open = true;
+            }),
+        );
+    if matches!(
+        s.update.phase,
+        crate::update::UpdatePhase::Available | crate::update::UpdatePhase::Error
+    ) {
+        banner = banner.child(
+            btn("update-banner-install", "Обновить", OK)
+                .on_press(|s: &mut State| crate::update::start_install(s)),
+        );
+    }
+    Some(banner)
 }
 
 /// Полное окно панели: заголовок, навигация, статус, раздел, модалка.
@@ -4525,52 +4581,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
 
-    if let Some(rel) = s.update.release.clone() {
-        let busy = matches!(
-            s.update.phase,
-            crate::update::UpdatePhase::Downloading { .. } | crate::update::UpdatePhase::Installing
-        );
-        if !s.update.prompt_open && !busy {
-            let mut banner = row()
-                .key("update-banner")
-                .w_full()
-                .gap(10.0)
-                .items_center()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(Color { r: 0.32, g: 0.76, b: 0.50, a: 0.14 })
-                .border_gradient(
-                    1.0,
-                    Color { r: 0.32, g: 0.76, b: 0.50, a: 0.55 },
-                    Color { r: 0.32, g: 0.76, b: 0.50, a: 0.25 },
-                )
-                .child(
-                    text(format!(
-                        "Доступно обновление {} (сейчас {})",
-                        rel.version,
-                        s.update.version()
-                    ))
-                    .font(SECTION)
-                    .color(OK)
-                    .grow(1.0)
-                    .truncate(),
-                )
-                .child(
-                    btn("update-banner-open", "Подробнее", GOLD).on_press(|s: &mut State| {
-                        s.update.prompt_open = true;
-                    }),
-                );
-            if matches!(
-                s.update.phase,
-                crate::update::UpdatePhase::Available | crate::update::UpdatePhase::Error
-            ) {
-                banner = banner.child(
-                    btn("update-banner-install", "Обновить", OK)
-                        .on_press(|s: &mut State| crate::update::start_install(s)),
-                );
-            }
-            root.push_child(banner);
-        }
+    if let Some(banner) = update_banner(s) {
+        root.push_child(banner);
     }
 
     let content = match p.section {
@@ -5747,6 +5759,18 @@ mod tests {
         s.update.prompt_open = true;
         assert_eq!(update_card(&s).key_ref(), Some("card-update"));
         assert_eq!(update_modal(&s).key_ref(), Some("update-overlay"));
+        // Баннер показывается, когда модалка закрыта и установка не идёт.
+        assert!(update_banner(&s).is_none());
+        s.update.prompt_open = false;
+        let banner = update_banner(&s).expect("баннер обновления");
+        assert_eq!(banner.key_ref(), Some("update-banner"));
+        s.update.phase = crate::update::UpdatePhase::Downloading {
+            downloaded: 0,
+            total: 100,
+        };
+        assert!(update_banner(&s).is_none());
+        s.update.phase = crate::update::UpdatePhase::Available;
+        s.update.prompt_open = true;
         s.update.phase = crate::update::UpdatePhase::Downloading {
             downloaded: 10 * 1024 * 1024,
             total: 40 * 1024 * 1024,

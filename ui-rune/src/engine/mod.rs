@@ -948,7 +948,12 @@ impl Engine {
         }
         self.last_loc_scan = Some(now);
         let Some(region) = self.capture.resolve("location", client_size) else { return };
-        let Some(image) = self.grabber.grab_region(&region, origin) else { return };
+        let Some(image) = self
+            .grabber
+            .grab_region(self.window.hwnd(), &region, origin)
+        else {
+            return;
+        };
         if !self.loc_detector.changed(&image) {
             return;
         }
@@ -1029,7 +1034,9 @@ impl Engine {
         }
         self.report_window(true);
         if self.window.is_minimized() {
-            self.window.restore();
+            // Не разворачиваем игру и не читаем экран, пока она свёрнута:
+            // иначе OCR может прочитать чужое окно/панель задач вместо игры.
+            return (primed, Some(Duration::from_secs(1)));
         }
         let client_size = self.window.client_size();
         let origin = self.window.client_origin();
@@ -1056,7 +1063,13 @@ impl Engine {
             }
             return (primed, Some(Duration::from_secs(2)));
         };
-        let Some(image) = self.grabber.grab_region(&chat_region, origin) else {
+        let Some(image) = self
+            .grabber
+            .grab_region(self.window.hwnd(), &chat_region, origin)
+        else {
+            if self.grabber.occluded {
+                return (primed, Some(Duration::from_millis(250)));
+            }
             if self.grabber.failed {
                 return (primed, Some(Duration::from_secs(1)));
             }
@@ -1147,7 +1160,12 @@ impl Engine {
                 return;
             }
         }
-        let Some(image) = self.grabber.grab_region(&region, origin) else { return };
+        let Some(image) = self
+            .grabber
+            .grab_region(self.window.hwnd(), &region, origin)
+        else {
+            return;
+        };
         if !self.exp_primed {
             self.last_exp_ocr = Some(now);
             self.exp_detector.changed(&image);

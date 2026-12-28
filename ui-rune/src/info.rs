@@ -18,20 +18,23 @@ pub const WINDOW_TITLE: &str = "LootTrack — о программе";
 /// Ссылка на репозиторий LootTrack (открывается кнопкой «Открыть GitHub»).
 pub const GITHUB_URL: &str = "https://github.com/KirillAbramkin/LootTrack";
 
-pub const TITLE_TEXT: &str = "LOOTTRACK — от игрока для игроков";
+pub const TITLE_TEXT: &str = "LootTrack — от игрока для игроков";
 pub const GREETING: &str =
-    "Привет! Я — автор LootTrack, и я сделал этот трекер для игроков Royal Quest.";
-pub const STORY: &str =
-    "Сначала я собрал его для себя — чтобы не считать золото, трофеи и опыт в блокноте, — а потом доработал для всех: добавил распознавание чата (OCR), базу цен и предметов, аналитику, удобные настройки и десятки обновлений. За программой — месяцы работы и постоянные доработки.";
-pub const FREE: &str = "LootTrack бесплатный, без рекламы и подписок — и таким он останется.";
+    "Привет! Я в Royal Quest с 2012 года — и все эти годы мечтал о трекере, который считает фарм за меня. Не дождался — сделал сам. Один, по вечерам после работы. Бывает, засиживаюсь до ночи: не могу остановиться.";
+pub const FREE: &str =
+    "LootTrack бесплатный и останется таким: без рекламы, подписок и платных функций. Я делаю его не ради денег — просто хотел, чтобы такой инструмент был у каждого.";
 pub const THANKS_INTRO: &str =
-    "Если трекер помогает тебе фармить и экономит время, ты можешь отблагодарить меня и отправить что-нибудь ценное письмом на игровую почту:";
+    "Если он экономит тебе время, ты можешь сказать мне «спасибо» письмом с чем-нибудь ценным на игровую почту:";
 pub const SERVER_PHOENIX: &str = "• Сервер Феникс — Гаубица";
 pub const SERVER_HELIOS: &str = "• Сервер Гелиос — ActiveBaby";
-pub const OPTIONAL: &str =
-    "Это совсем не обязательно — программа работает для всех одинаково. Но каждая благодарность — это лучший стимул продолжать развитие и делать LootTrack ещё удобнее.";
-pub const SUPPORT: &str =
-    "А если хочешь помочь бесплатно — поставь звезду на GitHub и расскажи о трекере друзьям и соклановцам.";
+pub const AFTER_THANKS: &str =
+    "Даже мелочь — уже поддержка. Это совершенно не обязательно: платных функций нет и не будет, трекер одинаково работает у всех. Признаюсь: пока таких писем не было ни одного. Первое я запомню навсегда.";
+pub const SUPPORT_INTRO: &str = "Поддержать можно и бесплатно, за пару секунд:";
+pub const SUPPORT_STAR: &str =
+    "• поставь звезду на GitHub — так о трекере узнает больше игроков;";
+pub const SUPPORT_FEEDBACK: &str =
+    "• напиши, чего не хватает или что сломалось, — в issues на GitHub или письмом на игровую почту (ники выше); это напрямую влияет на следующие обновления;";
+pub const SUPPORT_FRIENDS: &str = "• расскажи о LootTrack друзьям и согильдийцам.";
 pub const FAREWELL: &str = "Спасибо, что пользуешься LootTrack. Удачного фарма!";
 
 // Палитра в стиле панели (OpenCode): тёмный плоский фон, нейтральные карточки.
@@ -80,6 +83,11 @@ fn btn(key: &str, label: &str, color: Color) -> El {
         .child(text(label.to_string()).font(BTN_FONT).color(color))
 }
 
+/// Строка версии в шапке окна «О программе».
+pub fn version_line() -> String {
+    format!("Версия {}", crate::update::APP_VERSION)
+}
+
 /// Общий текст «О программе»: используется в окне и в карточке настроек.
 pub fn message_content() -> El {
     col()
@@ -96,7 +104,6 @@ pub fn message_content() -> El {
                 .wrap(),
         )
         .child(para(GREETING))
-        .child(para(STORY))
         .child(para(FREE))
         .child(para(THANKS_INTRO))
         .child(
@@ -131,8 +138,41 @@ pub fn message_content() -> El {
                         .selectable(true),
                 ),
         )
-        .child(para(OPTIONAL))
-        .child(para(SUPPORT))
+        .child(para(AFTER_THANKS))
+        .child(para(SUPPORT_INTRO))
+        .child(
+            col()
+                .key("about-support")
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text(SUPPORT_STAR)
+                        .key("about-support-star")
+                        .font(BODY)
+                        .color(BODY_COLOR)
+                        .w_full()
+                        .wrap()
+                        .selectable(true),
+                )
+                .child(
+                    text(SUPPORT_FEEDBACK)
+                        .key("about-support-feedback")
+                        .font(BODY)
+                        .color(BODY_COLOR)
+                        .w_full()
+                        .wrap()
+                        .selectable(true),
+                )
+                .child(
+                    text(SUPPORT_FRIENDS)
+                        .key("about-support-friends")
+                        .font(BODY)
+                        .color(BODY_COLOR)
+                        .w_full()
+                        .wrap()
+                        .selectable(true),
+                ),
+        )
         .child(
             col()
                 .key("about-github")
@@ -199,7 +239,7 @@ fn window_view() -> El {
                 .child(text("О программе").font(SECTION_FONT).color(DIM))
                 .child(el().grow(1.0))
                 .child(
-                    text(format!("Версия {}", crate::update::APP_VERSION))
+                    text(version_line())
                         .font(SECTION_FONT)
                         .color(DIM),
                 )
@@ -231,29 +271,40 @@ mod tests {
         let all = [
             TITLE_TEXT,
             GREETING,
-            STORY,
             FREE,
             THANKS_INTRO,
             SERVER_PHOENIX,
             SERVER_HELIOS,
-            OPTIONAL,
-            SUPPORT,
+            AFTER_THANKS,
+            SUPPORT_INTRO,
+            SUPPORT_STAR,
+            SUPPORT_FEEDBACK,
+            SUPPORT_FRIENDS,
             GITHUB_URL,
             FAREWELL,
         ]
         .join("\n");
-        assert!(TITLE_TEXT.contains("от игрока для игроков"));
+        assert_eq!(TITLE_TEXT, "LootTrack — от игрока для игроков");
+        assert!(GREETING.contains("в Royal Quest с 2012 года"));
+        assert!(GREETING.contains("Не дождался — сделал сам"));
+        assert!(FREE.contains("без рекламы, подписок и платных функций"));
+        assert!(AFTER_THANKS.contains("Первое я запомню навсегда"));
+        assert!(SUPPORT_INTRO.contains("Поддержать можно и бесплатно"));
+        assert!(SUPPORT_STAR.contains("звезду на GitHub"));
+        assert!(SUPPORT_FEEDBACK.contains("в issues на GitHub"));
+        assert!(SUPPORT_FRIENDS.contains("согильдийцам"));
         assert!(SERVER_PHOENIX.starts_with("• Сервер Феникс — Гаубица"));
         assert!(SERVER_HELIOS.starts_with("• Сервер Гелиос — ActiveBaby"));
-        assert!(SUPPORT.contains("звезду на GitHub"));
         assert!(all.contains("https://github.com/KirillAbramkin/LootTrack"));
         assert!(!all.contains("Неваляшка"));
+        assert!(!all.contains("соклановц"));
         assert!(!all.contains("Telegram"));
         assert!(!all.contains("@abram_kv"));
     }
 
     #[test]
     fn about_content_and_window_view_build() {
+        assert_eq!(version_line(), "Версия 1.0.0");
         assert_eq!(message_content().key_ref(), Some("about-content"));
         assert_eq!(window_view().key_ref(), Some("info-root"));
     }

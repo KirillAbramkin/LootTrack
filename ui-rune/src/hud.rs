@@ -424,6 +424,9 @@ impl State {
                             crate::panel::ClarifyAction::Quit => {
                                 crate::quit_app();
                             }
+                            crate::panel::ClarifyAction::InstallUpdate => {
+                                crate::update::start_install(self);
+                            }
                             crate::panel::ClarifyAction::ClarifyOnly => {}
                         }
                     }

@@ -878,6 +878,7 @@ impl Engine {
             return err("окно игры не найдено");
         }
         window.restore();
+        let hwnd = window.hwnd();
         let size = window.client_size();
         let origin = window.client_origin();
         let chat = self.capture.resolve("chat", size);
@@ -890,7 +891,7 @@ impl Engine {
         let mut exp_lines: Vec<String> = Vec::new();
         let mut location = String::new();
         if let Some(chat_region) = chat {
-            if let Some(image) = self.grabber.grab_region(&chat_region, origin) {
+            if let Some(image) = self.grabber.grab_region(hwnd, &chat_region, origin) {
                 if let Some(ocr) = self.ocr.as_mut() {
                     chat_lines = ocr.read_chat_lines(&image);
                     chat_lines.truncate(4);
@@ -898,14 +899,14 @@ impl Engine {
             }
         }
         if let Some(loc_region) = loc {
-            if let Some(image) = self.grabber.grab_region(&loc_region, origin) {
+            if let Some(image) = self.grabber.grab_region(hwnd, &loc_region, origin) {
                 if let Some(ocr) = self.ocr.as_mut() {
                     location = ocr.read_line(&image).unwrap_or_default();
                 }
             }
         }
         if let Some(exp_region) = exp {
-            if let Some(image) = self.grabber.grab_region(&exp_region, origin) {
+            if let Some(image) = self.grabber.grab_region(hwnd, &exp_region, origin) {
                 if let Some(ocr) = self.ocr.as_mut() {
                     exp_lines = ocr.read_chat_lines(&image);
                     exp_lines.truncate(4);
@@ -930,7 +931,7 @@ impl Engine {
         if path.is_none() && !name.is_empty() && name != NO_SOUND {
             return err(format!("звук «{}» не найден", name));
         }
-        self.audio.play(path.as_deref());
+        self.audio.play_preview(path.as_deref());
         Ok(json!({}))
     }
 

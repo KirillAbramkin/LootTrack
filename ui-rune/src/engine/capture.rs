@@ -307,8 +307,14 @@ mod win {
         pub fn GetClientRect(hWnd: Hwnd, lpRect: *mut crate::engine::capture::RECT) -> i32;
         pub fn ClientToScreen(hWnd: Hwnd, lpPoint: *mut crate::engine::capture::POINT) -> i32;
         pub fn ShowWindow(hWnd: Hwnd, nCmdShow: i32) -> i32;
+        pub fn WindowFromPoint(point: crate::engine::capture::POINT) -> Hwnd;
+        pub fn GetAncestor(hWnd: Hwnd, gaFlags: u32) -> Hwnd;
     }
 }
+
+/// `GetAncestor(GA_ROOT)`: корневое окно для дочерних окон игры.
+#[cfg(windows)]
+const GA_ROOT: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -470,6 +476,11 @@ impl GameWindow {
         (pt.x, pt.y)
     }
 
+    /// Сырой HWND окна игры (для проверки принадлежности области захвата).
+    pub fn hwnd(&self) -> Option<*mut std::ffi::c_void> {
+        self.hwnd
+    }
+
     pub fn is_minimized(&self) -> bool {
         match self.hwnd {
             Some(hwnd) => unsafe { win::IsIconic(hwnd) != 0 },
@@ -499,6 +510,7 @@ impl GameWindow {
     pub fn get_title(&self, _hwnd: Option<()>) -> String { String::new() }
     pub fn client_size(&self) -> (i32, i32) { (0, 0) }
     pub fn client_origin(&self) -> (i32, i32) { (0, 0) }
+    pub fn hwnd(&self) -> Option<*mut std::ffi::c_void> { None }
     pub fn is_minimized(&self) -> bool { false }
     pub fn restore(&self) -> bool { false }
 }
@@ -516,6 +528,26 @@ pub struct ScreenGrabber {
     bits: *mut u8,
     size: (i32, i32),
     pub failed: bool,
+    /// Последний захват пропущен, потому что область перекрыта/окно свёрнуто.
+    pub occluded: bool,
+}
+
+/// Точки 3×3 внутри прямоугольника (включительно по правому/нижнему краю)
+/// для проверки, что вся область принадлежит окну игры.
+pub fn region_sample_points(x: i32, y: i32, width: i32, height: i32) -> [(i32, i32); 9] {
+    let w = width.max(1);
+    let h = height.max(1);
+    let xs = [x, x + (w - 1) / 2, x + w - 1];
+    let ys = [y, y + (h - 1) / 2, y + h - 1];
+    let mut out = [(0, 0); 9];
+    let mut i = 0;
+    for yy in ys {
+        for xx in xs {
+            out[i] = (xx, yy);
+            i += 1;
+        }
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -588,7 +620,48 @@ impl ScreenGrabber {
             bits: std::ptr::null_mut(),
             size: (0, 0),
             failed: false,
+            occluded: false,
         }
+    }
+
+    fn point_belongs_to_window(hwnd: *mut std::ffi::c_void, x: i32, y: i32) -> bool {
+        unsafe {
+            let hit = win::WindowFromPoint(POINT { x, y });
+            if hit.is_null() {
+                return false;
+            }
+            let root = win::GetAncestor(hit, GA_ROOT);
+            let root = if root.is_null() { hit } else { root };
+            root == hwnd
+        }
+    }
+
+    /// Область захвата целиком видна и принадлежит окну игры (не свёрнута,
+    /// не перекрыта панелью задач/другим окном/нашей панелью или HUD).
+    fn window_region_available(
+        hwnd: *mut std::ffi::c_void,
+        sx: i32,
+        sy: i32,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        unsafe {
+            if win::IsWindow(hwnd) == 0
+                || win::IsWindowVisible(hwnd) == 0
+                || win::IsIconic(hwnd) != 0
+            {
+                return false;
+            }
+        }
+        for (px, py) in region_sample_points(sx, sy, width, height) {
+            if !Self::point_belongs_to_window(hwnd, px, py) {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn virtual_screen() -> (i32, i32, i32, i32) {
@@ -719,9 +792,21 @@ impl ScreenGrabber {
         }
     }
 
-    pub fn grab_region(&mut self, region: &Region, origin: (i32, i32)) -> Option<RgbImage> {
+    pub fn grab_region(
+        &mut self,
+        hwnd: Option<*mut std::ffi::c_void>,
+        region: &Region,
+        origin: (i32, i32),
+    ) -> Option<RgbImage> {
         let sx = origin.0 + region.left;
         let sy = origin.1 + region.top;
+        if let Some(hwnd) = hwnd {
+            if !Self::window_region_available(hwnd, sx, sy, region.width(), region.height()) {
+                self.occluded = true;
+                return None;
+            }
+        }
+        self.occluded = false;
         self.grab(sx, sy, region.width(), region.height())
     }
 
@@ -750,14 +835,20 @@ impl Drop for ScreenGrabber {
 #[cfg(not(windows))]
 pub struct ScreenGrabber {
     pub failed: bool,
+    pub occluded: bool,
 }
 
 #[cfg(not(windows))]
 impl ScreenGrabber {
-    pub fn new() -> Self { Self { failed: false } }
+    pub fn new() -> Self { Self { failed: false, occluded: false } }
     pub fn virtual_screen() -> (i32, i32, i32, i32) { (0, 0, 1920, 1080) }
     pub fn grab(&mut self, _x: i32, _y: i32, _width: i32, _height: i32) -> Option<RgbImage> { None }
-    pub fn grab_region(&mut self, _region: &Region, _origin: (i32, i32)) -> Option<RgbImage> { None }
+    pub fn grab_region(
+        &mut self,
+        _hwnd: Option<*mut std::ffi::c_void>,
+        _region: &Region,
+        _origin: (i32, i32),
+    ) -> Option<RgbImage> { None }
     pub fn close(&mut self) {}
 }
 
@@ -824,5 +915,21 @@ mod tests {
         let none = vec![(1usize, "Program Manager".to_string()), (2usize, "Блокнот".to_string())];
         assert_eq!(GameWindow::pick_window_candidate("Royal Quest", &none), None);
         assert_eq!(GameWindow::pick_window_candidate("royal quest", &titles), Some(3));
+    }
+
+    #[test]
+    fn sample_points_cover_corners_edges_and_center() {
+        let pts = region_sample_points(10, 20, 20, 10);
+        assert_eq!(pts.len(), 9);
+        assert_eq!(pts[0], (10, 20));
+        assert_eq!(pts[1], (19, 20));
+        assert_eq!(pts[2], (29, 20));
+        assert_eq!(pts[3], (10, 24));
+        assert_eq!(pts[4], (19, 24));
+        assert_eq!(pts[5], (29, 24));
+        assert_eq!(pts[6], (10, 29));
+        assert_eq!(pts[8], (29, 29));
+        let single = region_sample_points(5, 5, 1, 1);
+        assert!(single.iter().all(|p| *p == (5, 5)));
     }
 }
