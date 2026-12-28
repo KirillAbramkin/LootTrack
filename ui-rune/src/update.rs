@@ -957,13 +957,6 @@ pub fn start_install(s: &mut State) {
         s.update.error = "нет данных об обновлении — проверьте обновления ещё раз".to_string();
         return;
     };
-    if s.stats.location_pending {
-        // Не перезапускаем приложение с неподтверждённой локацией: иначе сессия
-        // не сохранится. Сначала просим выбрать локацию, затем продолжаем установку.
-        s.update.prompt_open = true;
-        crate::panel::open_clarify(s, crate::panel::ClarifyAction::InstallUpdate);
-        return;
-    }
     if INSTALL_BUSY.swap(true, Ordering::SeqCst) {
         return;
     }

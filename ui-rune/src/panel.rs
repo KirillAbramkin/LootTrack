@@ -113,29 +113,6 @@ pub struct ProfileRow {
     pub base: bool,
 }
 
-/// Что сделать после того, как пользователь уточнит локацию.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum ClarifyAction {
-    /// Просто подтвердить локацию (кнопка в баннере/модалке).
-    #[default]
-    ClarifyOnly,
-    /// После подтверждения выполнить сброс сессии.
-    Reset,
-    /// После подтверждения закрыть приложение.
-    Quit,
-    /// После подтверждения локации начать установку обновления.
-    InstallUpdate,
-}
-
-/// Состояние модалки «Уточните локацию» (список справочника + подсказки).
-#[derive(Clone, Debug, Default)]
-pub struct LocationClarify {
-    pub raw: String,
-    pub locations: Vec<String>,
-    pub suggestions: Vec<String>,
-    pub loading: bool,
-}
-
 /// Подтверждение перед необратимым действием.
 #[derive(Clone, PartialEq)]
 pub enum ConfirmAction {
@@ -434,10 +411,6 @@ pub struct PanelState {
     /// id команд, ожидающих ответа `result` (имя нужно для разбора ответа).
     pub pending: Vec<(i64, String)>,
     pub confirm: Option<Confirm>,
-    /// Модалка уточнения локации (открыта при нераспознанной локации).
-    pub location_clarify: Option<LocationClarify>,
-    pub clarify_query: TextEdit,
-    pub clarify_action: ClarifyAction,
 
     // Профили серверов.
     pub profiles: Vec<ProfileRow>,
@@ -877,25 +850,6 @@ pub fn request(s: &mut crate::hud::State, name: &str, data: Option<Value>) {
     }
 }
 
-/// Открывает панель с модалкой уточнения локации (справочник + подсказки).
-pub fn open_clarify(s: &mut crate::hud::State, action: ClarifyAction) {
-    let raw = s.stats.location_raw.clone();
-    s.panel.clarify_action = action;
-    s.panel.clarify_query.text.clear();
-    s.panel.location_clarify = Some(LocationClarify {
-        raw: raw.clone(),
-        locations: Vec::new(),
-        suggestions: Vec::new(),
-        loading: true,
-    });
-    s.panel.error.clear();
-    s.panel.confirm = None;
-    s.panel.profiles_open = false;
-    s.panel.profile_rename = None;
-    crate::open_panel();
-    request(s, "get_locations", Some(json!({ "raw": raw })));
-}
-
 /// «Открыть предметы» (кнопка HUD): открывает панель на вкладке «Текущая
 /// сессия» по последнему снимку `stats` (обновляется на каждом `stats`).
 pub fn open_current(s: &mut crate::hud::State) {
@@ -1281,11 +1235,6 @@ impl PanelState {
         if !ok {
             self.status.clear();
             self.error = format!("{}: {error}", display_cmd(&cmd));
-            if cmd == "get_locations" {
-                if let Some(clarify) = self.location_clarify.as_mut() {
-                    clarify.loading = false;
-                }
-            }
             return;
         }
         self.error.clear();
@@ -1419,41 +1368,6 @@ impl PanelState {
                 }
                 if let Some(settings) = data.get("settings") {
                     apply_settings_fields(self, settings);
-                }
-            }
-            "get_locations" => {
-                if let Some(clarify) = self.location_clarify.as_mut() {
-                    let strings = |key: &str| {
-                        data.get(key)
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_string)
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default()
-                    };
-                    clarify.locations = strings("locations");
-                    clarify.suggestions = strings("suggestions");
-                    if let Some(raw) = data.get("raw").and_then(Value::as_str) {
-                        if !raw.trim().is_empty() {
-                            clarify.raw = raw.to_string();
-                        }
-                    }
-                    clarify.loading = false;
-                }
-            }
-            "clarify_location" => {
-                let chosen = data
-                    .get("location")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                self.location_clarify = None;
-                self.clarify_query.text.clear();
-                if !chosen.is_empty() {
-                    self.status = format!("локация подтверждена: {chosen}");
                 }
             }
             "get_regions" => apply_regions(self, data),
@@ -4422,143 +4336,6 @@ fn settings_view(s: &State) -> El {
     root
 }
 
-/// Модалка «Уточните локацию»: поиск и выбор из справочника `locations.db`.
-fn location_clarify_modal(s: &State) -> El {
-    let p = &s.panel;
-    let Some(c) = p.location_clarify.as_ref() else {
-        return el().key("clarify-empty");
-    };
-    let query = p.clarify_query.text.trim().to_lowercase().replace('ё', "е");
-    let norm = |name: &str| name.to_lowercase().replace('ё', "е");
-    let mut list = col()
-        .key("clarify-list")
-        .w_full()
-        .gap(4.0)
-        .max_h(200.0)
-        .scroll(ScrollSpec { stick_bottom: false });
-    if c.loading {
-        list.push_child(text("Загрузка списка локаций…").font(SECTION).color(DIM));
-    } else {
-        let mut shown = 0usize;
-        for name in &c.locations {
-            if !query.is_empty() && !norm(name).contains(&query) {
-                continue;
-            }
-            shown += 1;
-            if shown > 300 {
-                break;
-            }
-            let pick = name.clone();
-            list.push_child(
-                btn(&format!("clarify-pick-{name}"), name, TEXT)
-                    .w_full()
-                    .h(32.0)
-                    .padding(8.0)
-                    .on_press(move |s: &mut State| {
-                        request(s, "clarify_location", Some(json!({ "location": pick.clone() })));
-                    }),
-            );
-        }
-        if shown == 0 {
-            let empty = if c.locations.is_empty() {
-                "Список локаций недоступен: справочник не загружен или ошибка"
-            } else {
-                "Ничего не найдено — измените запрос"
-            };
-            list.push_child(text(empty).font(SECTION).color(DIM));
-        }
-    }
-
-    let raw_line = if c.raw.trim().is_empty() {
-        "Локация не определена: OCR не распознал название.".to_string()
-    } else {
-        format!("Локация не распознана: «{}».", c.raw.trim())
-    };
-    let hint = match p.clarify_action {
-        ClarifyAction::Reset => {
-            "После выбора текущая сессия сохранится с выбранной локацией, и начнётся новая."
-        }
-        ClarifyAction::Quit => {
-            "После выбора LootTrack сохранит сессию с выбранной локацией и закроется."
-        }
-        ClarifyAction::ClarifyOnly => {
-            "Пока локация не подтверждена, сессия не сохраняется. Выберите правильную локацию из справочника."
-        }
-        ClarifyAction::InstallUpdate => {
-            "После выбора локации начнётся загрузка обновления; сессия сохранится, приложение перезапустится."
-        }
-    };
-
-    let mut card = col()
-        .key("clarify-card")
-        .w(620.0)
-        .max_h(680.0)
-        .gap(8.0)
-        .padding(14.0)
-        .radius(10.0)
-        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
-        .border_gradient(
-            1.0,
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
-        )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .child(text("УТОЧНИТЕ ЛОКАЦИЮ").font(TITLE).color(WARN)),
-        )
-        .child(text(raw_line).font(BODY).color(TEXT).w_full().wrap())
-        .child(text(hint).font(SECTION).color(DIM).w_full().wrap())
-        .child(
-            field("clarify-search", &p.clarify_query, 590.0)
-                .on_edit(|s: &mut State| &mut s.panel.clarify_query),
-        );
-
-    if !c.suggestions.is_empty() {
-        let mut sug = col()
-            .key("clarify-suggestions")
-            .w_full()
-            .gap(4.0)
-            .child(text("Похоже на:").font(SECTION).color(DIM));
-        for (i, name) in c.suggestions.iter().take(4).enumerate() {
-            let pick = name.clone();
-            sug = sug.child(
-                btn(&format!("clarify-suggest-{i}"), name, GOLD)
-                    .w_full()
-                    .h(32.0)
-                    .padding(8.0)
-                    .on_press(move |s: &mut State| {
-                        request(s, "clarify_location", Some(json!({ "location": pick.clone() })));
-                    }),
-            );
-        }
-        card = card.child(sug);
-    }
-    card = card.child(list);
-    let mut footer = row().w_full().items_center().gap(8.0);
-    if !p.error.is_empty() {
-        footer = footer.child(text(p.error.clone()).font(SECTION).color(DANGER).truncate());
-    }
-    footer = footer.child(el().grow(1.0)).child(
-        btn("clarify-cancel", "Отмена", DIM).on_press(|s: &mut State| {
-            s.panel.location_clarify = None;
-            s.panel.clarify_query.text.clear();
-            s.panel.clarify_action = ClarifyAction::ClarifyOnly;
-        }),
-    );
-    card = card.child(footer);
-    col()
-        .key("clarify-overlay")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .items_center()
-        .justify_center()
-        .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
-        .child(card)
-}
-
 /// Баннер «Доступно обновление» (скрыт, когда открыта модалка или идёт установка).
 fn update_banner(s: &State) -> Option<El> {
     let rel = s.update.release.as_ref()?;
@@ -4610,19 +4387,25 @@ fn update_banner(s: &State) -> Option<El> {
     Some(banner)
 }
 
+/// Разделы навигации: «Зал славы» добавляется перед «Настройками», только если
+/// список поддержавших не пуст.
+fn nav_sections() -> Vec<Section> {
+    let mut sections: Vec<Section> = Section::ALL.to_vec();
+    if !crate::supporters::list().is_empty() {
+        let pos = sections
+            .iter()
+            .position(|x| *x == Section::Settings)
+            .unwrap_or(sections.len());
+        sections.insert(pos, Section::HallOfFame);
+    }
+    sections
+}
+
 /// Полное окно панели: заголовок, навигация, статус, раздел, модалка.
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(s.scale);
     let p = &s.panel;
-    let mut nav_sections: Vec<Section> = Section::ALL.to_vec();
-    if !crate::supporters::list().is_empty() {
-        let pos = nav_sections
-            .iter()
-            .position(|x| *x == Section::Settings)
-            .unwrap_or(nav_sections.len());
-        nav_sections.insert(pos, Section::HallOfFame);
-    }
-    let nav = nav_sections
+    let nav = nav_sections()
         .into_iter()
         .map(|section| {
             let active = p.section == section;
@@ -4673,42 +4456,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         nav_row.push_child(button);
     }
     root.push_child(nav_row);
-    if s.stats.location_pending {
-        let raw = if s.stats.location_raw.trim().is_empty() {
-            "текст не распознан".to_string()
-        } else {
-            format!("«{}»", s.stats.location_raw.trim())
-        };
-        root.push_child(
-            row()
-                .key("location-pending-banner")
-                .w_full()
-                .gap(10.0)
-                .items_center()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(Color { r: 0.85, g: 0.65, b: 0.26, a: 0.16 })
-                .border_gradient(
-                    1.0,
-                    Color { r: 0.85, g: 0.65, b: 0.26, a: 0.55 },
-                    Color { r: 0.85, g: 0.65, b: 0.26, a: 0.25 },
-                )
-                .child(
-                    text(format!(
-                        "Локация не распознана: {raw} — сессия не сохраняется до подтверждения"
-                    ))
-                    .font(SECTION)
-                    .color(WARN)
-                    .grow(1.0)
-                    .truncate(),
-                )
-                .child(
-                    btn("clarify-open", "Уточнить локацию", GOLD).on_press(|s: &mut State| {
-                        open_clarify(s, ClarifyAction::ClarifyOnly);
-                    }),
-                ),
-        );
-    }
 
     if let Some(banner) = update_banner(s) {
         root.push_child(banner);
@@ -4773,9 +4520,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if s.update.prompt_open && s.update.release.is_some() {
         root.push_child(update_modal(s));
-    }
-    if p.location_clarify.is_some() {
-        root.push_child(location_clarify_modal(s));
     }
     root
 }
@@ -5916,52 +5660,6 @@ mod tests {
     }
 
     #[test]
-    fn location_clarify_modal_and_results() {
-        let mut s = state();
-        s.stats.location_pending = true;
-        s.stats.location_raw = "Пес Теней".into();
-        open_clarify(&mut s, ClarifyAction::Reset);
-        assert!(s.panel.location_clarify.is_some());
-        assert_eq!(s.panel.clarify_action, ClarifyAction::Reset);
-        let c = s.panel.location_clarify.as_ref().unwrap();
-        assert_eq!(c.raw, "Пес Теней");
-        assert!(c.loading);
-        s.panel.pending.push((1, "get_locations".to_string()));
-        s.panel.apply_result(
-            1,
-            true,
-            &json!({
-                "locations": ["Лес Теней", "Адамант"],
-                "suggestions": ["Лес Теней"],
-                "raw": "Пес Теней"
-            }),
-            "",
-        );
-        let c = s.panel.location_clarify.as_ref().unwrap();
-        assert!(!c.loading);
-        assert_eq!(c.locations, vec!["Лес Теней", "Адамант"]);
-        assert_eq!(c.suggestions, vec!["Лес Теней"]);
-        assert_eq!(location_clarify_modal(&s).key_ref(), Some("clarify-overlay"));
-        s.panel.pending.push((2, "clarify_location".to_string()));
-        s.panel.apply_result(
-            2,
-            true,
-            &json!({"location": "Лес Теней", "pending": false}),
-            "",
-        );
-        assert!(s.panel.location_clarify.is_none());
-        assert_eq!(s.panel.status, "локация подтверждена: Лес Теней");
-        open_clarify(&mut s, ClarifyAction::Quit);
-        assert_eq!(s.panel.clarify_action, ClarifyAction::Quit);
-        assert!(s.panel.location_clarify.is_some());
-        // Ошибка get_locations не роняет модалку (ошибка показывается в панели).
-        s.panel.pending.push((3, "get_locations".to_string()));
-        s.panel.apply_result(3, false, &json!(null), "нет связи");
-        assert!(s.panel.location_clarify.is_some());
-        assert!(s.panel.error.contains("get_locations"));
-    }
-
-    #[test]
     fn hotkeys_card_settings_read_save_and_defaults() {
         assert_eq!(hotkeys_card(&state().panel).key_ref(), Some("card-hotkeys"));
         let mut s = state();
@@ -6350,6 +6048,21 @@ mod tests {
         let payload = settings_save_values(&s.panel);
         assert_eq!(payload["values"]["supporters"]["thanks"], json!(false));
         assert_eq!(Section::HallOfFame.label(), "Зал славы");
+    }
+
+    #[test]
+    fn nav_sections_show_hall_of_fame_only_with_supporters() {
+        let sections = nav_sections();
+        if crate::supporters::list().is_empty() {
+            assert!(!sections.contains(&Section::HallOfFame));
+        } else {
+            let pos = sections
+                .iter()
+                .position(|s| *s == Section::HallOfFame)
+                .expect("Зал славы в навигации");
+            assert_eq!(sections.get(pos + 1), Some(&Section::Settings));
+            assert_eq!(sections.get(pos.wrapping_sub(1)), Some(&Section::Analytics));
+        }
     }
 }
 

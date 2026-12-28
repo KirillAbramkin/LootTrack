@@ -44,9 +44,12 @@ fn parse_supporters(raw: &Value) -> Vec<String> {
         match item {
             Value::String(s) => add_name(&mut out, s),
             Value::Object(o) => {
-                if let Some(s) = o.get("name").and_then(Value::as_str) {
-                    add_name(&mut out, s);
-                } else if let Some(s) = o.get("nick").and_then(Value::as_str) {
+                let name = o
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| o.get("nick").and_then(Value::as_str));
+                if let Some(s) = name {
                     add_name(&mut out, s);
                 }
             }

@@ -2488,6 +2488,21 @@ mod tests {
     }
 
     #[test]
+    fn item_category_lookup_strips_slots_and_handles_no_reference() {
+        let no_ref = SessionStats::new(None);
+        assert!(no_ref.item_category("Алебарда мёртвого легиона (2 слота)").is_none());
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("cards.db");
+        let types = crate::engine::store::TypeBook::load(&path);
+        let stats = SessionStats::new(Some(types));
+        assert_eq!(
+            stats.item_category("Алебарда мёртвого легиона (2 слота)").as_deref(),
+            Some("Оружие")
+        );
+        assert_eq!(stats.item_category("Неизвестный предмет (1 слот)"), None);
+        assert_eq!(stats.item_category(""), None);
+    }
+
+    #[test]
     fn confirm_location_keeps_accrued_unknown_segment() {
         let mut stats = SessionStats::new(None);
         stats.apply(&Event::Gold(GoldEvent {

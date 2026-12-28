@@ -465,7 +465,7 @@
     ctx.rotate(angle);
     ctx.globalAlpha = clamp(alpha, 0, 1);
     const x = -size / 2, y = -size / 2;
-    const r = Math.max(2, size * 0.1);
+    const r = Math.min(10, Math.max(2, size * 0.1));
     roundRect(ctx, x, y, size, size, r);
     const bg = ctx.createLinearGradient(x, y, x + size, y + size);
     bg.addColorStop(0, "#2a3448");
@@ -1218,7 +1218,12 @@
       const iw = im.naturalWidth * k, ih = im.naturalHeight * k;
       ctx.drawImage(im, icx - iw / 2, icy - ih / 2, iw, ih);
     } else {
-      drawIconAt(ctx, icon, icx, icy, 54, 54, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      roundRect(ctx, icx - 31, icy - 31, 62, 62, 8);
+      ctx.fillStyle = "rgba(242,201,84,0.25)";
+      ctx.fill();
+      ctx.restore();
     }
 
     // тексты
@@ -1234,17 +1239,19 @@
     ctx.fillStyle = "rgba(242,201,84,0.32)";
     ctx.fillRect(tx, -12, 544, 1);
 
-    // Только название предмета (без стоимости), шрифт Royal Quest, вписываем по ширине.
+    // Только название предмета (без стоимости), одна строка 34 px с обрезкой «…» (как truncate в Rune).
     const name = sample.name || "";
     const maxW = 544;
-    let nameSize = 34;
-    ctx.font = "700 " + nameSize + "px " + SERIF;
-    while (nameSize > 16 && ctx.measureText(name).width > maxW) {
-      nameSize -= 1;
-      ctx.font = "700 " + nameSize + "px " + SERIF;
+    let shown = name;
+    ctx.font = "700 34px " + SERIF;
+    if (ctx.measureText(shown).width > maxW) {
+      while (shown.length > 1 && ctx.measureText(shown + "…").width > maxW) {
+        shown = shown.slice(0, -1);
+      }
+      shown = shown.replace(/\s+$/, "") + "…";
     }
     ctx.fillStyle = "#fff6dc";
-    ctx.fillText(name, tx, 14);
+    ctx.fillText(shown, tx, 14);
     ctx.restore();
   }
 
@@ -1286,7 +1293,7 @@
       ctx.save();
       ctx.globalAlpha = alpha;
       // звёздочка (без фона)
-      drawStar4(ctx, x0 + 8, cy, 16, GOLD, 0.95, 0);
+      drawStar4(ctx, x0 + 8, cy, 16, GOLD, 0.9, 0);
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillStyle = "#fff3d6";

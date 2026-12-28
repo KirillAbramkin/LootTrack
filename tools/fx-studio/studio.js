@@ -86,8 +86,15 @@
     }
   }
 
+  // Окно предпросмотра: длительность эффекта, но не меньше 2.6 с при показанных никах.
+  function cycleMs() {
+    const dur = Math.max(1, state.effect.duration_ms);
+    return state.sampleThanks.trim() ? Math.max(dur, 2600) : dur;
+  }
+
   function draw(now) {
     const dur = Math.max(1, state.effect.duration_ms);
+    const cycle = cycleMs();
     drawBackground();
     if (!state.effect.layers.length) {
       ctx.save();
@@ -112,8 +119,9 @@
     }
     // таймлайн
     const tl = $("timeline");
-    if (document.activeElement !== tl) tl.value = String(Math.round(Math.min(state.elapsed, dur)));
-    $("time-label").textContent = (state.elapsed / 1000).toFixed(2) + " / " + (dur / 1000).toFixed(2) + " с";
+    if (tl.max !== String(cycle)) tl.max = String(cycle);
+    if (document.activeElement !== tl) tl.value = String(Math.round(Math.min(state.elapsed, cycle)));
+    $("time-label").textContent = (state.elapsed / 1000).toFixed(2) + " / " + (cycle / 1000).toFixed(2) + " с";
   }
 
   let lastTs = 0;
@@ -122,7 +130,7 @@
     lastTs = ts;
     if (state.playing) {
       state.elapsed += dt * state.speed;
-      const dur = state.effect.duration_ms;
+      const dur = cycleMs();
       if (state.elapsed >= dur) {
         if (state.loop) {
           state.elapsed = state.elapsed % dur;
@@ -153,8 +161,8 @@
     $("eff-name").value = state.effect.name;
     $("eff-duration").value = String(state.effect.duration_ms);
     $("eff-duration-num").value = String(state.effect.duration_ms);
-    $("timeline").max = String(state.effect.duration_ms);
-    if (state.elapsed > state.effect.duration_ms) state.elapsed = 0;
+    $("timeline").max = String(cycleMs());
+    if (state.elapsed > cycleMs()) state.elapsed = 0;
   }
 
   function setDuration(ms) {
@@ -162,8 +170,8 @@
     state.effect.duration_ms = d;
     $("eff-duration").value = String(d);
     $("eff-duration-num").value = String(d);
-    $("timeline").max = String(d);
-    if (state.elapsed > d) state.elapsed = 0;
+    $("timeline").max = String(cycleMs());
+    if (state.elapsed > cycleMs()) state.elapsed = 0;
     syncJson();
   }
 
@@ -504,7 +512,11 @@
     $("show-banner").addEventListener("change", () => { state.showBanner = $("show-banner").checked; });
     $("sample-name").addEventListener("input", () => { state.sampleName = $("sample-name").value; });
     $("banner-icon").addEventListener("change", () => { state.bannerIcon = $("banner-icon").value; });
-    $("sample-thanks").addEventListener("input", () => { state.sampleThanks = $("sample-thanks").value; });
+    $("sample-thanks").addEventListener("input", () => {
+      state.sampleThanks = $("sample-thanks").value;
+      $("timeline").max = String(cycleMs());
+      if (state.elapsed > cycleMs()) state.elapsed = 0;
+    });
 
     // мета
     $("eff-id").addEventListener("change", () => {

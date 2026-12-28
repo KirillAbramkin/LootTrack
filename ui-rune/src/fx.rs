@@ -1220,7 +1220,15 @@ impl FxState {
             .retain(|b| b.started.elapsed() < Duration::from_millis(b.active_ms));
         let effects = resolve_kind(kind);
         let effect_max = effects.iter().map(|e| e.duration_ms).max().unwrap_or(0);
-        let base = self.duration_ms.max(effect_max);
+        let thanks_vec: Vec<String> = thanks
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .collect();
+        // Окно оверлея не короче 2.6 с, пока показываются надписи «Спасибо, <ник>!».
+        let thanks_min = if thanks_vec.is_empty() { 0 } else { THANKS_MS };
+        let base = self.duration_ms.max(effect_max).max(thanks_min);
         let active_ms = if total >= EXPENSIVE { base + 2000 } else { base };
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1240,12 +1248,7 @@ impl FxState {
             category: category
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
-            thanks: thanks
-                .iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .take(3)
-                .collect(),
+            thanks: thanks_vec,
         });
         if self.bursts.len() > MAX_BURSTS {
             let drop_n = self.bursts.len() - MAX_BURSTS;
@@ -1950,7 +1953,7 @@ pub fn view(s: &crate::hud::State, _: &mut Cx<crate::hud::State>) -> El {
             }
         }
     }
-    if let Some(card) = drop_card(latest, w, h) {
+    if let Some(card) = drop_card(latest, h) {
         root.push_child(card);
     }
     if s.fx.thanks_enabled {
@@ -2077,7 +2080,7 @@ fn banner_pixels(icon: BannerIcon) -> &'static Pixels {
 const BANNER_SERIF: &str = "Palatino Linotype, Georgia, Times New Roman, serif";
 
 /// Карточка дропа в стиле Royal Quest (верхняя часть экрана, центр свободен).
-fn drop_card(latest: &FxBurst, _w: f32, h: f32) -> Option<El> {
+fn drop_card(latest: &FxBurst, h: f32) -> Option<El> {
     let active_ms = latest.active_ms.max(1);
     let elapsed_ms = latest.started.elapsed().as_millis() as u64;
     let p = (elapsed_ms as f32 / active_ms as f32).clamp(0.0, 1.0);
@@ -2388,7 +2391,7 @@ mod tests {
         let burst = fx.bursts.last().unwrap().clone();
         assert_eq!(burst.category.as_deref(), Some("Экипировка"));
         assert_eq!(banner_icon(burst.category.as_deref(), &burst.effects), BannerIcon::Gear);
-        assert!(drop_card(&burst, 1920.0, 1080.0).is_some());
+        assert!(drop_card(&burst, 1080.0).is_some());
     }
 
     #[test]
@@ -2413,6 +2416,7 @@ mod tests {
         let burst = fx.bursts.last().unwrap();
         assert_eq!(burst.thanks, nicks);
         assert_eq!(burst.category.as_deref(), Some("Экипировка"));
+        assert!(burst.active_ms >= THANKS_MS, "окно оверлея должно быть не короче 2.6 с");
         assert!(fx.trigger("Карта", 1000, "cards"));
         assert!(fx.bursts.last().unwrap().thanks.is_empty());
         fx.set_thanks_enabled(false);

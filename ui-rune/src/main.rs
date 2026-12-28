@@ -1661,8 +1661,6 @@ fn demo(s: &mut State) {
         unknown_count: 4,
         elapsed: 870,
         location: "Пещеры голбинов".to_string(),
-        location_pending: false,
-        location_raw: String::new(),
         window_found: true,
         paused: false,
         last_event: "+1 500 голд".to_string(),

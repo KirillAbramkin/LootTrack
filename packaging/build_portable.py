@@ -371,6 +371,9 @@ def check() -> int:
     if missing_zip:
         print("в zip нет эффектов: " + ", ".join(missing_zip[:5]))
         return 1
+    if "supporters.json" not in zip_names:
+        print("в zip нет supporters.json")
+        return 1
     for path in TARGET.rglob("*"):
         if not path.is_file():
             continue
