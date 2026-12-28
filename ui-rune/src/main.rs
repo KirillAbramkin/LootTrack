@@ -334,16 +334,6 @@ pub fn open_panel() {
     }
 }
 
-/// Закрывает приложение (после подтверждения локации/из трея).
-pub fn quit_app() {
-    snapshot_positions();
-    if let Ok(guard) = HANDLE.lock() {
-        if let Some(handle) = guard.as_ref() {
-            handle.quit();
-        }
-    }
-}
-
 /// Открывает окно «О программе» (кнопка «i» на HUD). Повторное нажатие
 /// показывает и фокусирует уже открытое окно, закрытое — пересоздаёт.
 pub fn open_info_window() {
@@ -1661,6 +1651,7 @@ fn demo(s: &mut State) {
         unknown_count: 4,
         elapsed: 870,
         location: "Пещеры голбинов".to_string(),
+        character: "Кирилл".to_string(),
         window_found: true,
         paused: false,
         last_event: "+1 500 голд".to_string(),
@@ -1752,6 +1743,7 @@ fn history_scene(s: &mut State) {
             per_hour: 184_500,
             seconds: 870,
             location: "Пещеры голбинов".to_string(),
+            character: "Кирилл".to_string(),
         },
         panel::SessionRow {
             file: "session_20261210_204500.json".to_string(),
@@ -1762,6 +1754,7 @@ fn history_scene(s: &mut State) {
             per_hour: 128_000,
             seconds: 1800,
             location: "Шахты Аранты".to_string(),
+            character: "Кирилл".to_string(),
         },
         panel::SessionRow {
             file: "session_20261209_150000.json".to_string(),
@@ -1772,6 +1765,7 @@ fn history_scene(s: &mut State) {
             per_hour: 52_500,
             seconds: 7200,
             location: "Адамант".to_string(),
+            character: "Альт".to_string(),
         },
     ];
 }
@@ -1890,8 +1884,9 @@ fn settings_scene(s: &mut State) {
     s.panel.cfg_ocr_workers.text = "auto".to_string();
     s.panel.cfg_exp_enabled = true;
     s.panel.cfg_exp_hud = true;
-    s.panel.regions_text = "окно: Royal Quest\nразмер: 1920×1080\nчат: 100, 500, 300, 200\nлокация: 40, 20, 160, 40"
-        .to_string();
+    s.panel.regions_text =
+        "окно: Royal Quest\nразмер: 1920×1080\nчат: 100, 500, 300, 200\nлокация: 40, 20, 160, 40\nопыт: 100, 300, 400, 200\nник: 80, 20, 200, 40"
+            .to_string();
 }
 
 fn settings_advanced_scene(s: &mut State) {

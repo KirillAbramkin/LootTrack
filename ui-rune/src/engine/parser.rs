@@ -1100,7 +1100,7 @@ impl LocationBook {
         !self.reference.is_empty()
     }
 
-    /// Каноническое имя локации из справочника (для уточнения пользователем).
+    /// Каноническое имя локации из справочника (используется OCR и тестами).
     /// Без справочника возвращает исходную строку (fallback).
     pub fn canonical(&self, name: &str) -> Option<String> {
         let text = name.trim();
@@ -1405,6 +1405,41 @@ impl LocationBook {
 // ---------------------------------------------------------------------------
 
 pub const UNKNOWN_LOCATION: &str = "Неизвестно";
+/// Метка сессии/снимка, пока ник персонажа не распознан.
+pub const UNKNOWN_CHARACTER: &str = "Неизвестно";
+
+/// Нормализует прочитанный OCR ник персонажа: убирает пробелы, оставляет буквы/цифры/`_`/`-`,
+/// отбрасывает мусор (короче 2 или длиннее 24 символов, без букв, посторонние символы,
+/// однообразные повторы). `None` — текст не похож на ник, его надо игнорировать.
+pub fn clean_character(raw: &str) -> Option<String> {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let count = compact.chars().count();
+    if !(2..=24).contains(&count) {
+        return None;
+    }
+    let mut has_letter = false;
+    for c in compact.chars() {
+        if !(c.is_alphanumeric() || c == '_' || c == '-') {
+            return None;
+        }
+        if c.is_alphabetic() {
+            has_letter = true;
+        }
+    }
+    if !has_letter {
+        return None;
+    }
+    let first = compact.chars().next()?;
+    if compact.chars().all(|c| c == first) {
+        return None;
+    }
+    Some(compact)
+}
+
+/// Сравнение ников без учёта регистра (OCR может изменить регистр букв).
+pub fn same_character(a: &str, b: &str) -> bool {
+    !a.trim().is_empty() && a.trim().to_lowercase() == b.trim().to_lowercase()
+}
 
 fn fmt_thousands(value: i64) -> String {
     let neg = value < 0;
@@ -1474,6 +1509,8 @@ pub struct StatsSnapshot {
     pub items: std::collections::BTreeMap<String, i64>,
     pub unknown: std::collections::BTreeMap<String, i64>,
     pub location: String,
+    /// Ник текущего персонажа (`UNKNOWN_CHARACTER`, пока не распознан).
+    pub character: String,
     pub location_stats: Vec<LocationStat>,
     pub categories: std::collections::BTreeMap<String, i64>,
     pub exp: i64,
@@ -1502,6 +1539,7 @@ impl StatsSnapshot {
             "unknown": unknown,
             "categories": categories,
             "location": self.location,
+            "character": self.character,
             "location_stats": self.location_stats.iter().map(|s| s.to_dict()).collect::<Vec<_>>(),
             "exp": self.exp,
             "exp_per_hour": self.exp_per_hour,
@@ -1524,6 +1562,8 @@ pub struct SessionStats {
     paused_total: f64,
     loc_pause_base: f64,
     pub location: String,
+    /// Ник текущего персонажа (из OCR-области «Ник персонажа»).
+    pub character: String,
     loc_stats: Vec<(String, LocAcc)>,
     loc_started: Instant,
     loc_gold_base: i64,
@@ -1549,6 +1589,7 @@ impl SessionStats {
             paused_total: 0.0,
             loc_pause_base: 0.0,
             location: UNKNOWN_LOCATION.to_string(),
+            character: UNKNOWN_CHARACTER.to_string(),
             loc_stats: Vec::new(),
             loc_started: now,
             loc_gold_base: 0,
@@ -1573,6 +1614,7 @@ impl SessionStats {
         self.pause_started = if was_paused { Some(now) } else { None };
         self.loc_pause_base = 0.0;
         self.location = UNKNOWN_LOCATION.to_string();
+        self.character = UNKNOWN_CHARACTER.to_string();
         self.loc_stats.clear();
         self.loc_started = now;
         self.loc_gold_base = 0;
@@ -1621,6 +1663,14 @@ impl SessionStats {
 
     pub fn elapsed(&self) -> i64 {
         self.active_seconds() as i64
+    }
+
+    /// Только для тестов: сдвинуть старт сессии в прошлое (проверка порогов разделения).
+    #[cfg(test)]
+    pub fn shift_start_for_test(&mut self, seconds: f64) {
+        let delta = std::time::Duration::from_secs_f64(seconds);
+        self.started_at = self.started_at.checked_sub(delta).unwrap_or(self.started_at);
+        self.loc_started = self.loc_started.checked_sub(delta).unwrap_or(self.loc_started);
     }
 
     pub fn per_hour(&self) -> i64 {
@@ -1729,6 +1779,17 @@ impl SessionStats {
         entry.seconds += seconds;
     }
 
+    /// Устанавливает ник персонажа; пустое/«Неизвестно» и повтор игнорируются.
+    pub fn set_character(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || name == UNKNOWN_CHARACTER || name == self.character {
+            return false;
+        }
+        self.character = name.to_string();
+        super::log_info("domain.stats", &format!("Персонаж: {}", name));
+        true
+    }
+
     pub fn set_location(&mut self, name: &str) -> bool {
         if name.is_empty() || name == self.location {
             return false;
@@ -1743,7 +1804,7 @@ impl SessionStats {
         true
     }
 
-    /// Подтверждение локации пользователем/валидным OCR, когда текущая локация
+    /// Установка локации по валидному OCR, когда текущая локация
     /// ещё «Неизвестно»: ставит имя, не сбрасывая уже накопленные за сессию
     /// золото/предметы/время — они относятся к подтверждённой локации.
     pub fn confirm_location(&mut self, name: &str) -> bool {
@@ -1908,6 +1969,7 @@ impl SessionStats {
             items: self.items.clone(),
             unknown: self.unknown.clone(),
             location: self.location.clone(),
+            character: self.character.clone(),
             location_stats,
             categories,
             exp: self.exp,
@@ -2725,5 +2787,34 @@ mod tests {
         assert_eq!(stats.bind_price_explicit("Кираса (2 слота)", "Кираса", 0, 900), 1);
         assert_eq!(stats.snapshot().items.get("Кираса"), Some(&1));
         assert!(!stats.snapshot().items.contains_key("Кираса (2 слота)"));
+    }
+
+    #[test]
+    fn clean_character_accepts_nicks_and_rejects_garbage() {
+        assert_eq!(clean_character("  Кирилл  "), Some("Кирилл".to_string()));
+        assert_eq!(clean_character("Dark_Knight-1"), Some("Dark_Knight-1".to_string()));
+        assert_eq!(clean_character("К и р и л л"), Some("Кирилл".to_string()));
+        assert_eq!(clean_character("А1"), Some("А1".to_string()));
+        for bad in ["", " ", "А", "12345", "_-_", "оооооо", "Ник!", "очень длинный ник персонажа больше двадцати четырёх"] {
+            assert_eq!(clean_character(bad), None, "{bad:?} не ник");
+        }
+        assert!(same_character("Кирилл", "кирилл"));
+        assert!(!same_character("Кирилл", "Кирил"));
+        assert!(!same_character("", ""));
+    }
+
+    #[test]
+    fn character_is_stored_in_snapshot_and_reset() {
+        let mut stats = SessionStats::new(None);
+        assert_eq!(stats.character, UNKNOWN_CHARACTER);
+        assert_eq!(stats.snapshot().to_dict()["character"], "Неизвестно");
+        assert!(stats.set_character("Кирилл"));
+        assert!(!stats.set_character("Кирилл"));
+        assert!(!stats.set_character(""));
+        assert!(!stats.set_character(UNKNOWN_CHARACTER));
+        assert_eq!(stats.snapshot().to_dict()["character"], "Кирилл");
+        stats.reset();
+        assert_eq!(stats.character, UNKNOWN_CHARACTER);
+        assert_eq!(stats.snapshot().to_dict()["character"], "Неизвестно");
     }
 }

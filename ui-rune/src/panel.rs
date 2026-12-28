@@ -164,6 +164,7 @@ pub struct SessionRow {
     pub per_hour: i64,
     pub seconds: i64,
     pub location: String,
+    pub character: String,
 }
 
 /// Строка таблицы предметов в окне сессии.
@@ -184,6 +185,8 @@ pub struct SessionDetail {
     /// true — живая текущая сессия (обновляется из `stats`).
     pub current: bool,
     pub location: String,
+    /// Ник персонажа («неизвестно»/пусто для старых сессий без ника).
+    pub character: String,
     pub seconds: i64,
     pub total: i64,
     pub gold: i64,
@@ -242,6 +245,7 @@ impl SessionDetail {
             title: "Текущая сессия".to_string(),
             current: true,
             location: stats.location.clone(),
+            character: stats.character.clone(),
             seconds: stats.elapsed,
             total: stats.total,
             gold: stats.gold,
@@ -366,6 +370,13 @@ pub fn session_detail_from_payload(session: &Value) -> Option<SessionDetail> {
         .filter(|s| !s.is_empty())
         .unwrap_or("неизвестно")
         .to_string();
+    let character = obj
+        .get("character")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "Неизвестно")
+        .unwrap_or("")
+        .to_string();
     let seconds = int("elapsed_seconds");
     let exp = obj.get("exp").and_then(Value::as_i64);
     let exp_per_hour = obj.get("exp_per_hour").and_then(Value::as_i64).or_else(|| {
@@ -390,6 +401,7 @@ pub fn session_detail_from_payload(session: &Value) -> Option<SessionDetail> {
         title: saved_session_title(session),
         current: false,
         location,
+        character,
         seconds,
         total: int("total"),
         gold: int("gold_picked"),
@@ -1012,6 +1024,7 @@ fn parse_session_rows(data: &Value) -> Vec<SessionRow> {
                         per_hour: field("per_hour"),
                         seconds: field("duration_seconds"),
                         location: str_field("location"),
+                        character: str_field("character"),
                     })
                 })
                 .collect()
@@ -1204,10 +1217,11 @@ fn apply_regions(p: &mut PanelState, data: &Value) {
             .unwrap_or_else(|| "не задана".to_string())
     };
     p.regions_text = format!(
-        "окно: {title}\nразмер: {size}\nчат: {}\nлокация: {}\nопыт: {}",
+        "окно: {title}\nразмер: {size}\nчат: {}\nлокация: {}\nопыт: {}\nник: {}",
         rect("chat"),
         rect("location"),
-        rect("exp")
+        rect("exp"),
+        rect("character")
     );
     let has_chat = data.get("chat").map(|value| !value.is_null()).unwrap_or(false);
     let has_location = data
@@ -1479,11 +1493,17 @@ impl PanelState {
                             .join(" | ")
                     })
                     .unwrap_or_default();
+                let character = data
+                    .get("character")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
                 self.regions_check = format!(
-                    "чат: {}\nлокация: {}\nопыт: {}",
+                    "чат: {}\nлокация: {}\nопыт: {}\nник: {}",
                     if chat.is_empty() { "пусто" } else { &chat },
                     if location.is_empty() { "пусто" } else { &location },
-                    if exp.is_empty() { "пусто" } else { &exp }
+                    if exp.is_empty() { "пусто" } else { &exp },
+                    if character.is_empty() { "пусто" } else { &character }
                 );
             }
             "set_settings" | "reset_settings" => {
@@ -2324,6 +2344,7 @@ fn history_view(s: &State) -> El {
         "history-header",
         vec![
             ("Дата", Some(124.0)),
+            ("Персонаж", Some(104.0)),
             ("Локация", None),
             ("Время", Some(64.0)),
             ("Золото", Some(78.0)),
@@ -2347,6 +2368,14 @@ fn history_view(s: &State) -> El {
                 .padding(8.0)
                 .items_center()
                 .child(text(row_data.date.clone()).font(SECTION).color(TEXT).w(124.0))
+                .child(
+                    text(row_data.character.clone())
+                        .font(SECTION)
+                        .color(TEXT)
+                        .w(104.0)
+                        .truncate()
+                        .help(row_data.character.clone()),
+                )
                 .child(
                     text(row_data.location.clone())
                         .font(BODY)
@@ -3050,8 +3079,14 @@ fn session_tab_view(s: &State) -> El {
     } else {
         detail.location.trim()
     };
+    let character = detail.character.trim();
+    let character = if character.is_empty() || character == "Неизвестно" {
+        "неизвестно"
+    } else {
+        character
+    };
     let subtitle = format!(
-        "Локация: {location} · Время: {}",
+        "Персонаж: {character} · Локация: {location} · Время: {}",
         hud::duration(detail.seconds)
     );
     let total = format!("Итого: {}", hud::money(detail.total));
@@ -3328,12 +3363,17 @@ fn wizard_card(p: &PanelState, window_found: bool) -> El {
         }
         2 => {
             rows.push(
-                text("Выделите на экране область чата, затем область названия локации.")
+                text("Выделите на экране область чата, локации, опыта и ника персонажа.")
                     .font(BODY)
                     .color(TEXT),
             );
             rows.push(
                 text("Экран игры застынет — это окно выбора; подождите несколько секунд.")
+                    .font(SECTION)
+                    .color(DIM),
+            );
+            rows.push(
+                text("Порядок: чат → локация → опыт → ник персонажа; опыт и ник можно пропустить клавишей Enter.")
                     .font(SECTION)
                     .color(DIM),
             );
@@ -3358,7 +3398,7 @@ fn wizard_card(p: &PanelState, window_found: bool) -> El {
         }
         _ => {
             rows.push(
-                text("Проверим, что OCR видит чат и локацию. Если пусто — выделите области заново.")
+                text("Проверим, что OCR видит чат, локацию и ник персонажа. Если пусто — выделите области заново.")
                     .font(BODY)
                     .color(TEXT),
             );
@@ -4079,7 +4119,7 @@ fn settings_view(s: &State) -> El {
                 .gap(8.0)
                 .child(
                     btn("regions-pick", "Выбрать области", GOLD)
-                        .help("Выделить чат, локацию и (при желании) журнал боя")
+                        .help("Выделить чат, локацию, опыт и ник персонажа (опыт и ник можно пропустить)")
                         .on_press(|s: &mut State| {
                             s.panel.status = "открываю окно выбора…".to_string();
                             request(s, "pick_regions", None);
@@ -4625,6 +4665,7 @@ mod tests {
             title: "Текущая сессия".to_string(),
             current: true,
             location: "Пещеры".to_string(),
+            character: "Кирилл".to_string(),
             seconds: 10,
             total: 100,
             gold: 0,
@@ -4674,6 +4715,7 @@ mod tests {
             title: "Текущая сессия".to_string(),
             current: true,
             location: "Пещеры".to_string(),
+            character: "Кирилл".to_string(),
             seconds: 10,
             total: 1234,
             gold: 0,
@@ -5554,6 +5596,7 @@ mod tests {
                 per_hour: 184_500,
                 seconds: 870,
                 location: "Пещеры гоблинов".to_string(),
+                character: "Кирилл".to_string(),
             },
             SessionRow {
                 file: "session_b.json".to_string(),
@@ -5564,6 +5607,7 @@ mod tests {
                 per_hour: 128_000,
                 seconds: 1800,
                 location: "Шахты Аранты".to_string(),
+                character: "Альт".to_string(),
             },
         ];
         assert_eq!(history_view(&s).key_ref(), Some("history-section"));
@@ -5843,6 +5887,7 @@ mod tests {
             per_hour: 1,
             seconds: 1,
             location: "Пещеры".to_string(),
+            character: "Кирилл".to_string(),
         }];
         s.panel.pending.push((2, "switch_profile".to_string()));
         s.panel.apply_result(

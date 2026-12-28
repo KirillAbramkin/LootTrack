@@ -152,6 +152,13 @@ impl SessionStore {
 
     fn update_history(&mut self, payload: &Value) {
         let location = payload.get("location").and_then(Value::as_str).unwrap_or("Неизвестно").to_string();
+        let character = payload
+            .get("character")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Неизвестно")
+            .to_string();
         let locations: Vec<String> = payload
             .get("location_stats")
             .and_then(Value::as_array)
@@ -170,6 +177,12 @@ impl SessionStore {
             "location": location,
             "locations": locations,
         });
+        let mut entry = entry;
+        if character != "Неизвестно" {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("character".to_string(), json!(character));
+            }
+        }
         if let Some(pos) = self.history.iter().position(|e| e.get("file").and_then(Value::as_str) == Some(self.current_file.as_str())) {
             self.history[pos] = entry;
         } else {
@@ -260,6 +273,21 @@ impl SessionStore {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Неизвестно")
                 .to_string();
+            let character = entry
+                .get("character")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "Неизвестно")
+                .or_else(|| {
+                    payload
+                        .as_ref()
+                        .and_then(|p| p.get("character"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != "Неизвестно")
+                })
+                .unwrap_or("Неизвестно")
+                .to_string();
             let mut record = SessionRecord {
                 file,
                 date: entry.get("date").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -275,6 +303,7 @@ impl SessionStore {
                 exp_per_hour: 0,
                 kills_total: 0,
                 location: location.clone(),
+                character,
                 items: Vec::new(),
                 kills: Vec::new(),
                 locations: Vec::new(),
@@ -461,6 +490,35 @@ impl SessionStore {
             } else if let Some(s) = entry.get("location").and_then(Value::as_str) {
                 if !s.is_empty() && s != "Неизвестно" {
                     found.insert(s.to_string());
+                }
+            }
+        }
+        found
+    }
+
+    /// Известные ники персонажей из сохранённых сессий (без «Неизвестно»).
+    pub fn known_characters(&self) -> HashSet<String> {
+        if let Some(db) = &self.db {
+            return db.lock().unwrap().known_characters();
+        }
+        let mut found = HashSet::new();
+        for entry in &self.history {
+            if let Some(s) = entry.get("character").and_then(Value::as_str) {
+                let s = s.trim();
+                if !s.is_empty() && s != "Неизвестно" {
+                    found.insert(s.to_string());
+                }
+            }
+            if let Some(payload) = entry
+                .get("file")
+                .and_then(Value::as_str)
+                .and_then(|name| self.load_session(name))
+            {
+                if let Some(s) = payload.get("character").and_then(Value::as_str) {
+                    let s = s.trim();
+                    if !s.is_empty() && s != "Неизвестно" {
+                        found.insert(s.to_string());
+                    }
                 }
             }
         }

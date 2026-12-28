@@ -1438,6 +1438,14 @@ fn meta_row(s: &State, location_in_header: bool) -> El {
         meta = meta.child(el().w(6.0));
     }
     if !location_in_header {
+        if !s.stats.character.is_empty() && s.stats.character != "Неизвестно" {
+            meta = meta.child(
+                text(s.stats.character.clone())
+                    .font(theme::section(theme))
+                    .color(c_dim(theme)),
+            );
+            meta = meta.child(el().w(6.0));
+        }
         meta = meta.child(text(s.stats.location.clone()).font(theme::section(theme)).color(c_dim(theme)));
     }
     meta
@@ -1828,6 +1836,7 @@ mod tests {
             title: "Сохранённая сессия".to_string(),
             current: false,
             location: "Старая".to_string(),
+            character: "Кирилл".to_string(),
             seconds: 5,
             total: 1,
             gold: 0,
@@ -1927,6 +1936,7 @@ mod tests {
             title: "Сохранённая сессия".to_string(),
             current: false,
             location: "Пещеры".to_string(),
+            character: "Кирилл".to_string(),
             seconds: 1,
             total: 0,
             gold: 0,

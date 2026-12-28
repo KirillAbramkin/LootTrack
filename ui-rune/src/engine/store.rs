@@ -660,8 +660,10 @@ pub fn parse_slot_key(name: &str) -> (String, i64) {
 // SQLite (data/db.py)
 // ---------------------------------------------------------------------------
 
-/// Версия схемы SQLite (v2 — нормализованные факты сессий; v3 — цены со слотами).
-pub const SCHEMA_VERSION: &str = "3";
+/// Версия схемы SQLite (v2 — нормализованные факты сессий; v3 — цены со слотами;
+/// v4 — колонка character у сессий).
+pub const SCHEMA_VERSION: &str = "4";
+const SCHEMA_VERSION_V3: &str = "3";
 const SCHEMA_VERSION_V2: &str = "2";
 const SCHEMA_VERSION_V1: &str = "1";
 const MAX_EVENT_LOG: usize = 800;
@@ -692,6 +694,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     items_count INTEGER NOT NULL DEFAULT 0,
     unknown_items INTEGER NOT NULL DEFAULT 0,
     location TEXT,
+    character TEXT,
     saved_at TEXT,
     payload TEXT,
     exp INTEGER NOT NULL DEFAULT 0,
@@ -881,6 +884,8 @@ pub struct SessionRecord {
     pub exp_per_hour: i64,
     pub kills_total: i64,
     pub location: String,
+    /// Ник персонажа сессии («Неизвестно» для старых сессий без ника).
+    pub character: String,
     pub items: Vec<ItemFact>,
     pub kills: Vec<KillFact>,
     pub locations: Vec<LocationFact>,
@@ -1199,6 +1204,13 @@ fn payload_from_raw(raw: Option<String>) -> Option<Value> {
     if v.is_object() { Some(v) } else { None }
 }
 
+fn normalize_character(character: Option<String>) -> String {
+    character
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "Неизвестно")
+        .unwrap_or_else(|| "Неизвестно".to_string())
+}
+
 fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let file: String = row.get(0)?;
     let date: Option<String> = row.get(1)?;
@@ -1211,6 +1223,8 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let unknown_items: i64 = row.get(8)?;
     let location: Option<String> = row.get(9)?;
     let loc: Option<String> = row.get(10)?;
+    let character: Option<String> = row.get(12)?;
+    let character = normalize_character(character);
     let location = location.filter(|s| !s.is_empty()).unwrap_or_else(|| "Неизвестно".to_string());
     let mut locations: Vec<String> = loc
         .unwrap_or_default()
@@ -1221,7 +1235,7 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     if locations.is_empty() {
         locations.push(location.clone());
     }
-    Ok(json!({
+    let mut entry = json!({
         "file": file,
         "date": date.unwrap_or_default(),
         "duration_seconds": duration,
@@ -1233,13 +1247,21 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "unknown_items": unknown_items,
         "location": location,
         "locations": locations,
-    }))
+    });
+    // Ключ `character` — только для известного ника: старые сессии и
+    // парити-фикстуры истории сохраняют прежний формат записи.
+    if character != "Неизвестно" {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("character".to_string(), json!(character));
+        }
+    }
+    Ok(entry)
 }
 
 const HISTORY_SELECT: &str = "SELECT s.file, s.date, s.duration, s.gold, s.items_value, s.total, \
     s.per_hour, s.items_count, s.unknown_items, s.location, \
     (SELECT group_concat(l.location, '\u{1f}') FROM session_locations l WHERE l.session_id = s.id) AS loc, \
-    s.payload \
+    s.payload, s.character \
     FROM sessions s";
 
 // ---------------------------------------------------------------------------
@@ -1290,6 +1312,27 @@ const V3_REQUIRED: [(&str, &[&str]); 8] = [
         &[
             "id", "file", "date", "duration", "gold", "items_value", "total", "per_hour",
             "items_count", "unknown_items", "location", "saved_at", "payload", "exp",
+            "exp_per_hour", "kills_total", "unknown_count",
+        ],
+    ),
+    ("session_items", &["id", "session_id", "name", "qty", "price", "value", "location", "time"]),
+    ("session_unknowns", &["id", "session_id", "name", "qty", "location"]),
+    ("session_kills", &["id", "session_id", "monster", "qty", "location"]),
+    (
+        "session_locations",
+        &["session_id", "location", "seconds", "gold", "items_value", "total", "exp", "kills_total"],
+    ),
+    ("meta", &["key", "value"]),
+];
+
+const V4_REQUIRED: [(&str, &[&str]); 8] = [
+    ("prices", &["name", "slots", "price"]),
+    ("aliases", &["raw", "target"]),
+    (
+        "sessions",
+        &[
+            "id", "file", "date", "duration", "gold", "items_value", "total", "per_hour",
+            "items_count", "unknown_items", "location", "character", "saved_at", "payload", "exp",
             "exp_per_hour", "kills_total", "unknown_count",
         ],
     ),
@@ -1362,6 +1405,10 @@ fn validate_v3_schema(conn: &Connection, tables: &[String]) -> Result<(), String
     validate_schema(conn, tables, &V3_REQUIRED, "v3")
 }
 
+fn validate_v4_schema(conn: &Connection, tables: &[String]) -> Result<(), String> {
+    validate_schema(conn, tables, &V4_REQUIRED, "v4")
+}
+
 fn payload_kills_total(payload: &Value) -> i64 {
     payload
         .get("kills")
@@ -1401,6 +1448,7 @@ fn hydrate_payload(mut payload: Value, entry: &Value) -> Value {
         ("items_count", "items_count"),
         ("unknown_items", "unknown_items"),
         ("location", "location"),
+        ("character", "character"),
     ] {
         let missing = match obj.get(key) {
             None | Some(Value::Null) => true,
@@ -1630,6 +1678,33 @@ fn migrate_v2_to_v3(conn: &mut Connection, backup: &Path) -> Result<(), String> 
     tx.commit().map_err(|e| e.to_string())
 }
 
+/// v3 → v4: колонка `character` у сессий (ник персонажа; старые сессии — пусто).
+fn migrate_v3_to_v4(conn: &mut Connection, backup: &Path) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
+        "ALTER TABLE sessions ADD COLUMN character TEXT NOT NULL DEFAULT ''",
+        [],
+    )
+    .map_err(|e| format!("миграция v3→v4: {}", e))?;
+    let backup_name = backup
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('schema_version', '4') \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO meta(key, value) VALUES('v3_backup', ?1) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![backup_name],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 pub struct Database {
     pub path: PathBuf,
     conn: Connection,
@@ -1647,6 +1722,7 @@ impl Database {
         let tables = existing_tables(&conn)?;
         let mut need_v1_migration = false;
         let mut need_v2_migration = false;
+        let mut need_v3_migration = false;
         if !tables.is_empty() {
             let has_meta = tables.iter().any(|t| t == "meta");
             if !has_meta {
@@ -1657,14 +1733,21 @@ impl Database {
                 .optional()
                 .map_err(|e| e.to_string())?;
             match version.as_deref() {
-                Some(v) if v == SCHEMA_VERSION => validate_v3_schema(&conn, &tables)?,
+                Some(v) if v == SCHEMA_VERSION => validate_v4_schema(&conn, &tables)?,
+                Some(SCHEMA_VERSION_V3) => {
+                    validate_v3_schema(&conn, &tables)?;
+                    need_v3_migration = true;
+                }
                 Some(SCHEMA_VERSION_V2) => {
                     validate_v2_schema(&conn, &tables)?;
                     need_v2_migration = true;
+                    need_v3_migration = true;
                 }
                 Some(SCHEMA_VERSION_V1) | None => {
                     validate_v1_schema(&conn, &tables)?;
                     need_v1_migration = true;
+                    need_v2_migration = true;
+                    need_v3_migration = true;
                 }
                 Some(other) => {
                     return Err(format!(
@@ -1689,6 +1772,15 @@ impl Database {
             super::log_info(
                 "data.db",
                 &format!("Миграция БД v2 → v3 (цены со слотами) выполнена; бэкап: {}", backup.display()),
+            );
+            need_v3_migration = true;
+        }
+        if need_v3_migration {
+            let backup = backup_db_file(&conn, path, "v3")?;
+            migrate_v3_to_v4(&mut conn, &backup)?;
+            super::log_info(
+                "data.db",
+                &format!("Миграция БД v3 → v4 (ник персонажа) выполнена; бэкап: {}", backup.display()),
             );
         }
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
@@ -1976,6 +2068,13 @@ impl Database {
             .filter(|s| !s.is_empty())
             .unwrap_or("Неизвестно")
             .to_string();
+        let character = payload
+            .get("character")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "Неизвестно")
+            .unwrap_or("")
+            .to_string();
         let exp = as_int(payload.get("exp")).max(0);
         let exp_per_hour = as_int(payload.get("exp_per_hour"));
         let kills_total = payload_kills_total(&payload);
@@ -1989,11 +2088,12 @@ impl Database {
         let session_id = if let Some(id) = existing {
             tx.execute(
                 "UPDATE sessions SET date=?1, duration=?2, gold=?3, items_value=?4, total=?5, per_hour=?6, \
-                 items_count=?7, unknown_items=?8, location=?9, saved_at=?10, payload=?11, \
-                 exp=?12, exp_per_hour=?13, kills_total=?14, unknown_count=?15 WHERE id=?16",
+                 items_count=?7, unknown_items=?8, location=?9, character=?10, saved_at=?11, payload=?12, \
+                 exp=?13, exp_per_hour=?14, kills_total=?15, unknown_count=?16 WHERE id=?17",
                 params![
                     date, duration, gold, items_value, total, per_hour, items_count, unknown_items,
-                    location, saved_at, payload_json, exp, exp_per_hour, kills_total, unknown_count, id
+                    location, character, saved_at, payload_json, exp, exp_per_hour, kills_total,
+                    unknown_count, id
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -2005,11 +2105,12 @@ impl Database {
         } else {
             tx.execute(
                 "INSERT INTO sessions(file, date, duration, gold, items_value, total, per_hour, items_count, \
-                 unknown_items, location, saved_at, payload, exp, exp_per_hour, kills_total, unknown_count) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 unknown_items, location, character, saved_at, payload, exp, exp_per_hour, kills_total, unknown_count) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     file_name, date, duration, gold, items_value, total, per_hour, items_count,
-                    unknown_items, location, saved_at, payload_json, exp, exp_per_hour, kills_total, unknown_count
+                    unknown_items, location, character, saved_at, payload_json, exp, exp_per_hour,
+                    kills_total, unknown_count
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -2110,7 +2211,7 @@ impl Database {
         {
             let mut stmt = match self.conn.prepare(
                 "SELECT id, file, date, duration, gold, items_value, total, per_hour, items_count, \
-                 unknown_items, location, payload, exp, exp_per_hour, kills_total, unknown_count \
+                 unknown_items, location, payload, exp, exp_per_hour, kills_total, unknown_count, character \
                  FROM sessions WHERE (?1 IS NULL OR file != ?1) ORDER BY date DESC, id DESC",
             ) {
                 Ok(stmt) => stmt,
@@ -2134,6 +2235,7 @@ impl Database {
                     row.get::<_, i64>(13)?,
                     row.get::<_, i64>(14)?,
                     row.get::<_, i64>(15)?,
+                    row.get::<_, Option<String>>(16)?,
                 ))
             }) {
                 Ok(rows) => rows,
@@ -2142,13 +2244,15 @@ impl Database {
             for row in mapped.flatten() {
                 let (
                     id, file, date, duration, gold, items_value, total, per_hour, items_count,
-                    unknown_items, location, raw_payload, exp, exp_per_hour, kills_total, unknown_count,
+                    unknown_items, location, raw_payload, exp, exp_per_hour, kills_total,
+                    unknown_count, character_raw,
                 ) = row;
                 let payload = payload_from_raw(raw_payload);
                 let location_text = location
                     .clone()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "Неизвестно".to_string());
+                let character_text = normalize_character(character_raw);
                 let entry = json!({
                     "file": file,
                     "date": date.clone().unwrap_or_default(),
@@ -2160,6 +2264,7 @@ impl Database {
                     "items_count": items_count,
                     "unknown_items": unknown_items,
                     "location": location_text.clone(),
+                    "character": character_text.clone(),
                 });
                 if session_entry_is_empty(&entry, payload.as_ref()) {
                     continue;
@@ -2180,6 +2285,7 @@ impl Database {
                     exp_per_hour,
                     kills_total,
                     location: location_text,
+                    character: character_text,
                     items: Vec::new(),
                     kills: Vec::new(),
                     locations: Vec::new(),
@@ -2461,6 +2567,24 @@ impl Database {
         out
     }
 
+    /// Все известные ники персонажей из сохранённых сессий (без «Неизвестно»).
+    pub fn known_characters(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT DISTINCT character FROM sessions WHERE character IS NOT NULL AND character != ''",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, Option<String>>(0)) {
+                for name in rows.flatten().flatten() {
+                    let name = name.trim().to_string();
+                    if !name.is_empty() && name != "Неизвестно" {
+                        out.insert(name);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn migrate_json(
         &mut self,
         prices_file: &Path,
@@ -2584,6 +2708,7 @@ impl Database {
                     ("items_count", "items_count"),
                     ("unknown_items", "unknown_items"),
                     ("location", "location"),
+                    ("character", "character"),
                 ] {
                     let missing = match obj.get(key) {
                         None | Some(Value::Null) => true,
@@ -2601,6 +2726,13 @@ impl Database {
             }
             let date = entry_date(&payload, entry.get("date").and_then(Value::as_str).unwrap_or(""));
             let location = payload.get("location").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("Неизвестно").to_string();
+            let character = payload
+                .get("character")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "Неизвестно")
+                .unwrap_or("")
+                .to_string();
             let saved_at = payload.get("saved_at").and_then(Value::as_str).map(|s| s.to_string()).filter(|s| !s.is_empty())
                 .or_else(|| entry.get("date").and_then(Value::as_str).map(|s| s.to_string()))
                 .unwrap_or_default();
@@ -2611,13 +2743,13 @@ impl Database {
             let unknown_count = payload_unknown_count(&payload);
             tx.execute(
                 "INSERT INTO sessions(file, date, duration, gold, items_value, total, per_hour, items_count, \
-                 unknown_items, location, saved_at, payload, exp, exp_per_hour, kills_total, unknown_count) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 unknown_items, location, character, saved_at, payload, exp, exp_per_hour, kills_total, unknown_count) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     name, date, as_int(payload.get("elapsed_seconds")), as_int(payload.get("gold_picked")),
                     as_int(payload.get("items_value")), as_int(payload.get("total")), as_int(payload.get("per_hour")),
-                    as_int(payload.get("items_count")), as_int(payload.get("unknown_items")), location, saved_at,
-                    payload_json, exp, exp_per_hour, kills_total, unknown_count
+                    as_int(payload.get("items_count")), as_int(payload.get("unknown_items")), location, character,
+                    saved_at, payload_json, exp, exp_per_hour, kills_total, unknown_count
                 ],
             ).map_err(|e| e.to_string())?;
             let session_id = tx.last_insert_rowid();
@@ -4130,7 +4262,7 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
             let count: i64 = bconn.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0)).unwrap();
             assert_eq!(count, 3);
         }
-        assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("4"));
         assert!(db.meta_get("v1_backup").is_some());
         let count = |sql: &str| -> i64 { db.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(count("SELECT count(*) FROM session_items"), 4);
@@ -4302,7 +4434,7 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
         )
         .expect("битый prices.json не блокирует открытие БД");
         let db = shared.lock().unwrap();
-        assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("4"));
         assert_eq!(db.meta_get("migrated_json").as_deref(), Some("1"));
         assert!(db.load_prices().is_empty());
         assert!(db.meta_get("prices_json_imported").is_none(), "битый файл не помечается импортированным");
@@ -4603,7 +4735,7 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
         let shared = open_database(&db_path, Some(&prices_path), Some(&aliases_path), Some(&sessions_dir), None)
             .expect("open_database с миграцией JSON");
         let db = shared.lock().unwrap();
-        assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("4"));
         assert_eq!(db.meta_get("migrated_json").as_deref(), Some("1"));
         let map: HashMap<String, i64> = db.load_prices().into_iter().collect();
         assert_eq!(map.get("Морион"), Some(&100));
@@ -4710,7 +4842,7 @@ INSERT INTO meta(key, value) VALUES('schema_version', '1');
         assert_eq!(old_version, "1");
         assert_eq!(b_ver, "1");
         assert_eq!(b_sessions, old_sessions);
-        assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("4"));
         assert_eq!(records.len() as i64, old_sessions - old_empty);
         assert_eq!(locations, old_locations, "локации перенесены 1:1");
         assert_eq!(prices, old_prices, "количество цен не изменилось");
@@ -5055,7 +5187,7 @@ INSERT INTO meta(key, value) VALUES('schema_version', '2');
             let prices: i64 = bconn.query_row("SELECT count(*) FROM prices", [], |r| r.get(0)).unwrap();
             assert_eq!(prices, 2);
         }
-        assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("4"));
         assert!(db.meta_get("v2_backup").is_some());
         let cols = table_columns(&db.conn, "prices").unwrap();
         assert_eq!(cols, vec!["name", "slots", "price"]);
@@ -5138,12 +5270,12 @@ INSERT INTO meta(key, value) VALUES('schema_version', '2');
             "REAL V2 COPY: old_ver={old_ver} prices {old_prices}->{new_prices} aliases {old_aliases}->{new_aliases} sessions {old_sessions}->{new_sessions} items {old_items}->{new_items} unknowns {old_unknowns}->{new_unknowns} slot_rows={slot_rows} backup_ver={b_ver} backup_prices={b_prices} backup_sessions={b_sessions}"
         );
         if old_ver == "2" {
-            assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
+            assert_eq!(db.meta_get("schema_version").as_deref(), Some("4"));
             assert_eq!(b_ver, "2");
             assert_eq!(b_prices, old_prices);
             assert_eq!(b_sessions, old_sessions);
         } else {
-            assert_eq!(db.meta_get("schema_version").as_deref(), Some("3"));
+            assert_eq!(db.meta_get("schema_version").as_deref(), Some("4"));
         }
         assert_eq!(new_prices, old_prices, "все цены сохранены (slots=0)");
         assert_eq!(new_aliases, old_aliases);
@@ -5340,6 +5472,92 @@ INSERT INTO meta(key, value) VALUES('schema_version', '2');
         assert_eq!((ic, ui, uc), (2, 0, 0));
         // Повторная очистка безопасна.
         assert_eq!(db.clear_unknown_history().unwrap(), 0);
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_migration_adds_character_column_with_backup_and_character_is_stored() {
+        let dir = temp_dir("v3_to_v4");
+        let path = dir.join("loottrack.db");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            conn.execute_batch(V2_TEST_SCHEMA).unwrap();
+            conn.execute("INSERT INTO prices(name, price) VALUES('Морион', 100)", []).unwrap();
+            migrate_v2_to_v3(&mut conn, &dir.join("dummy.bak")).unwrap();
+            let payload = json!({
+                "saved_at": "2026-12-01T10:00:00", "elapsed_seconds": 60, "gold_picked": 100,
+                "items_value": 0, "total": 100, "per_hour": 6000, "items_count": 0,
+                "unknown_items": 0, "location": "Пещеры", "items": {}, "unknown": {},
+                "event_log": []
+            });
+            conn.execute(
+                "INSERT INTO sessions(file, date, duration, gold, items_value, total, per_hour, \
+                 items_count, unknown_items, location, saved_at, payload, exp, exp_per_hour, \
+                 kills_total, unknown_count) VALUES('session_old.json', '2026-12-01 10:00', 60, \
+                 100, 0, 100, 6000, 0, 0, 'Пещеры', '2026-12-01T10:00:00', ?1, 0, 0, 0, 0)",
+                params![payload.to_string()],
+            )
+            .unwrap();
+            let ver: String = conn
+                .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, "3");
+        }
+        let mut db = Database::open(&path).expect("миграция v3→v4");
+        let v3_backups: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().contains(".v3-backup-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(v3_backups.len(), 1, "бэкап v3 перед миграцией");
+        {
+            let bconn = Connection::open(&v3_backups[0]).unwrap();
+            let ver: String = bconn
+                .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, "3", "бэкап — исходная v3");
+        }
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some("4"));
+        assert!(db.meta_get("v3_backup").is_some());
+        assert!(table_columns(&db.conn, "sessions").unwrap().iter().any(|c| c == "character"));
+        let old = db.analytics_sessions();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].gold, 100);
+        assert_eq!(old[0].character, "Неизвестно");
+        assert!(db.known_characters().is_empty());
+
+        // Сохранение сессии с ником: колонка, история и список персонажей.
+        let payload = json!({
+            "saved_at": "2026-12-02T10:00:00", "elapsed_seconds": 60, "gold_picked": 200,
+            "items_value": 0, "total": 200, "per_hour": 12000, "items_count": 0,
+            "unknown_items": 0, "location": "Шахты", "character": "Кирилл",
+            "items": {}, "unknown": {}, "event_log": []
+        });
+        db.save_session_facts("session_nick.json", &payload, &SessionFacts::default()).unwrap();
+        let recs = db.analytics_sessions();
+        let nick = recs.iter().find(|r| r.file == "session_nick.json").expect("сессия с ником");
+        assert_eq!(nick.character, "Кирилл");
+        assert_eq!(db.known_characters().into_iter().collect::<Vec<_>>(), vec!["Кирилл".to_string()]);
+        let hist = db.history(10);
+        let entry = hist.iter().find(|e| e["file"] == "session_nick.json").expect("история");
+        assert_eq!(entry["character"], json!("Кирилл"));
+        // «Неизвестно» не хранится как ник и не попадает в known_characters.
+        let mut payload2 = payload.clone();
+        payload2["character"] = json!("Неизвестно");
+        db.save_session_facts("session_nick.json", &payload2, &SessionFacts::default()).unwrap();
+        let recs = db.analytics_sessions();
+        let nick = recs.iter().find(|r| r.file == "session_nick.json").unwrap();
+        assert_eq!(nick.character, "Неизвестно");
+        assert!(db.known_characters().is_empty());
+        let hist = db.history(10);
+        let entry = hist.iter().find(|e| e["file"] == "session_nick.json").unwrap();
+        assert!(entry.get("character").is_none(), "«Неизвестно» не пишется в запись истории");
         drop(db);
         let _ = fs::remove_dir_all(&dir);
     }

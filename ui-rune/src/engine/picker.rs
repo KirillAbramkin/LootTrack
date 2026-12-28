@@ -1,5 +1,5 @@
-//! Нативный Win32-выбор областей чата, локации и опыта поверх застывшего кадра
-//! (замена Tk `tools/select_region.py`; команда `pick_regions`).
+//! Нативный Win32-выбор областей чата, локации, опыта и ника персонажа поверх
+//! застывшего кадра (замена Tk `tools/select_region.py`; команда `pick_regions`).
 
 use super::capture::CaptureConfig;
 
@@ -179,10 +179,10 @@ mod imp {
         client_w: i32,
         client_h: i32,
         shot_bgr: Vec<u8>,
-        mode: u8, // 0 = chat, 1 = location, 2 = exp, 3 = done
+        mode: u8, // 0 = chat, 1 = location, 2 = exp, 3 = character, 4 = done
         start: Option<(i32, i32)>,
         drag: Option<(i32, i32)>,
-        rects: [Option<Region>; 3],
+        rects: [Option<Region>; 4],
         hint: String,
         info: String,
         hint_visible: bool,
@@ -206,9 +206,10 @@ mod imp {
 
     fn hint_for_mode(mode: u8) -> &'static str {
         match mode {
-            0 => "Шаг 1 из 3: выделите мышью область ЧАТА · Esc или × — отмена · R — заново",
-            1 => "Шаг 2 из 3: выделите область ЛОКАЦИИ (строка с названием)",
-            2 => "Шаг 3 из 3: выделите область ОПЫТА (лог боя) или Enter — пропустить",
+            0 => "Шаг 1 из 4: выделите мышью область ЧАТА · Esc или × — отмена · R — заново",
+            1 => "Шаг 2 из 4: выделите область ЛОКАЦИИ (строка с названием)",
+            2 => "Шаг 3 из 4: выделите область ОПЫТА (лог боя) или Enter — пропустить",
+            3 => "Шаг 4 из 4: выделите область НИКА ПЕРСОНАЖА или Enter — пропустить",
             _ => "Готово. Enter — сохранить, R — заново",
         }
     }
@@ -237,7 +238,7 @@ mod imp {
         st.mode = 0;
         st.start = None;
         st.drag = None;
-        st.rects = [None, None, None];
+        st.rects = [None, None, None, None];
         st.hint = hint_for_mode(0).to_string();
         st.info.clear();
         show_hint(st);
@@ -265,8 +266,18 @@ mod imp {
                     unsafe { InvalidateRect(st.hwnd, std::ptr::null(), 1) };
                     return;
                 }
-                // Область опыта необязательна: Enter на шаге опыта сохраняет без неё.
-                DECISION.with(|d| *d.borrow_mut() = Some((st.rects[0], st.rects[1], st.rects[2], (st.client_w, st.client_h))));
+                // Область опыта необязательна: Enter на шаге опыта переходит к нику.
+                if st.mode == 2 {
+                    st.mode = 3;
+                    st.hint = hint_for_mode(3).to_string();
+                    show_hint(st);
+                    unsafe { InvalidateRect(st.hwnd, std::ptr::null(), 1) };
+                    return;
+                }
+                // Область ника персонажа необязательна: Enter на шаге ника сохраняет без неё.
+                DECISION.with(|d| {
+                    *d.borrow_mut() = Some((st.rects[0], st.rects[1], st.rects[2], st.rects[3], (st.client_w, st.client_h)))
+                });
                 unsafe { DestroyWindow(st.hwnd) };
             }
             _ => {}
@@ -274,8 +285,8 @@ mod imp {
     }
 
     thread_local! {
-        // (chat, location, exp, client_size): что сохранить при Enter (решение принимает внешний код).
-        static DECISION: RefCell<Option<(Option<Region>, Option<Region>, Option<Region>, (i32, i32))>> = RefCell::new(None);
+        // (chat, location, exp, character, client_size): что сохранить при Enter (решает внешний код).
+        static DECISION: RefCell<Option<(Option<Region>, Option<Region>, Option<Region>, Option<Region>, (i32, i32))>> = RefCell::new(None);
         static SAVED: RefCell<bool> = RefCell::new(false);
     }
 
@@ -316,8 +327,9 @@ mod imp {
         // (у GDI по умолчанию выбрана белая кисть, поэтому явно берём NULL_BRUSH).
         unsafe {
             let null_brush = GetStockObject(NULL_BRUSH);
-            // COLORREF — 0x00BBGGRR: chat — золото #e8c25a, location — голубой #7fd1ff, exp — зелёный #7ce38b.
-            let colors = [0x5AC2E8u32, 0xFFD17Fu32, 0x8BE37Cu32];
+            // COLORREF — 0x00BBGGRR: chat — золото #e8c25a, location — голубой #7fd1ff,
+            // exp — зелёный #7ce38b, character — сиреневый #c58bff.
+            let colors = [0x5AC2E8u32, 0xFFD17Fu32, 0x8BE37Cu32, 0xFF8BC5u32];
             for (i, region) in st.rects.iter().enumerate() {
                 if let Some(r) = region {
                     let pen = CreatePen(0, 2, colors[i]);
@@ -449,7 +461,7 @@ mod imp {
                 }
                 STATE.with(|s| {
                     if let Some(st) = s.borrow_mut().as_deref_mut() {
-                        if st.mode <= 2 {
+                        if st.mode <= 3 {
                             st.start = Some((x, y));
                             st.drag = Some((x, y));
                             st.hint_visible = false;
@@ -489,18 +501,12 @@ mod imp {
                             if right - left < 12 || bottom - top < 6 {
                                 st.info = "Слишком маленькая область — растяните прямоугольник".to_string();
                                 show_hint(st);
-                            } else if st.mode <= 2 {
+                            } else if st.mode <= 3 {
                                 let region = Region::new(left + st.off_x, top + st.off_y, right + st.off_x, bottom + st.off_y);
                                 st.rects[st.mode as usize] = Some(region);
-                                let name = ["chat", "location", "exp"][st.mode as usize];
+                                let name = ["chat", "location", "exp", "character"][st.mode as usize];
                                 st.info = format!("{}: {}×{}", name, region.width(), region.height());
-                                if st.mode == 0 {
-                                    st.mode = 1;
-                                } else if st.mode == 1 {
-                                    st.mode = 2;
-                                } else {
-                                    st.mode = 3;
-                                }
+                                st.mode += 1;
                                 st.hint = hint_for_mode(st.mode).to_string();
                                 show_hint(st);
                             }
@@ -576,7 +582,7 @@ mod imp {
             STATE.with(|s| {
                 *s.borrow_mut() = Some(Box::new(State {
                     w: vis_w, h: vis_h, off_x, off_y, client_w, client_h, shot_bgr,
-                    mode: 0, start: None, drag: None, rects: [None, None, None],
+                    mode: 0, start: None, drag: None, rects: [None, None, None, None],
                     hint: String::new(), info: String::new(),
                     hint_visible: false,
                     close_hover: false,
@@ -619,8 +625,8 @@ mod imp {
         }
         STATE.with(|s| { *s.borrow_mut() = None; });
         let decision = DECISION.with(|d| d.borrow_mut().take());
-        if let Some((chat, location, exp, (cw, ch))) = decision {
-            if capture.set_regions(chat, location, exp, (cw, ch)) {
+        if let Some((chat, location, exp, character, (cw, ch))) = decision {
+            if capture.set_regions(chat, location, exp, character, (cw, ch)) {
                 Ok(())
             } else {
                 Err("не удалось записать config.json — проверьте права на папку".to_string())
@@ -637,13 +643,15 @@ mod imp {
         #[test]
         fn hints_describe_every_step() {
             let chat = hint_for_mode(0);
-            assert!(chat.contains("Шаг 1 из 3"), "на первом шаге нужна подсказка: {}", chat);
+            assert!(chat.contains("Шаг 1 из 4"), "на первом шаге нужна подсказка: {}", chat);
             assert!(chat.contains("ЧАТА") && chat.contains("Esc") && chat.contains("×") && chat.contains("R"));
             let location = hint_for_mode(1);
-            assert!(location.contains("Шаг 2 из 3") && location.contains("ЛОКАЦИИ"));
+            assert!(location.contains("Шаг 2 из 4") && location.contains("ЛОКАЦИИ"));
             let exp = hint_for_mode(2);
-            assert!(exp.contains("Шаг 3 из 3") && exp.contains("ОПЫТА") && exp.contains("Enter"));
-            let done = hint_for_mode(3);
+            assert!(exp.contains("Шаг 3 из 4") && exp.contains("ОПЫТА") && exp.contains("Enter"));
+            let character = hint_for_mode(3);
+            assert!(character.contains("Шаг 4 из 4") && character.contains("НИКА") && character.contains("Enter"));
+            let done = hint_for_mode(4);
             assert!(done.contains("Enter") && done.contains("сохранить"));
         }
 
@@ -651,7 +659,7 @@ mod imp {
         fn close_button_is_in_top_right_corner() {
             let st = State {
                 w: 800, h: 400, off_x: 0, off_y: 0, client_w: 800, client_h: 400,
-                shot_bgr: Vec::new(), mode: 0, start: None, drag: None, rects: [None, None, None],
+                shot_bgr: Vec::new(), mode: 0, start: None, drag: None, rects: [None, None, None, None],
                 hint: String::new(), info: String::new(), hint_visible: true,
                 close_hover: false, hwnd: std::ptr::null_mut(),
             };

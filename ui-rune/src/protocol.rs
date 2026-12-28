@@ -34,6 +34,8 @@ pub struct Stats {
     pub unknown_count: i64,
     pub elapsed: i64,
     pub location: String,
+    /// Ник персонажа текущей сессии (пусто/«Неизвестно», пока не распознан).
+    pub character: String,
     pub window_found: bool,
     pub paused: bool,
     /// Разбирается для отладки; на HUD имена добычи не показываем —
@@ -166,6 +168,7 @@ pub fn parse(line: &str) -> Option<Message> {
                 unknown_count: int(&value, "unknown_count"),
                 elapsed: int(&value, "elapsed_seconds"),
                 location: text(&value, "location"),
+                character: text(&value, "character"),
                 window_found: flag(&value, "window_found"),
                 paused: flag(&value, "paused"),
                 last_event: text(&value, "last_event"),
@@ -245,6 +248,18 @@ mod tests {
         let Message::Stats(s) = parse(r#"{"t":"stats"}"#).unwrap() else { panic!() };
         assert_eq!(s.total, 0);
         assert!(!s.window_found);
+        assert!(s.character.is_empty());
+    }
+
+    #[test]
+    fn parses_character_nick() {
+        let Message::Stats(s) =
+            parse(r#"{"t":"stats","v":2,"character":"Кирилл","location":"Пещеры"}"#).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(s.character, "Кирилл");
+        assert_eq!(s.location, "Пещеры");
     }
 
     #[test]

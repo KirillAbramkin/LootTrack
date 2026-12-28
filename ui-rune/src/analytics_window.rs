@@ -32,6 +32,7 @@ pub struct SessionTableRow {
     pub file: String,
     pub date: String,
     pub location: String,
+    pub character: String,
     pub duration_seconds: i64,
     pub gold_picked: i64,
     pub items_value: i64,
@@ -57,6 +58,19 @@ pub struct MonsterTableRow {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocationTableRow {
     pub location: String,
+    pub seconds: i64,
+    pub gold: i64,
+    pub items_value: i64,
+    pub total: i64,
+    pub per_hour: i64,
+    pub exp: i64,
+    pub kills_total: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CharacterTableRow {
+    pub character: String,
+    pub sessions: i64,
     pub seconds: i64,
     pub gold: i64,
     pub items_value: i64,
@@ -99,6 +113,7 @@ pub struct FullAnalytics {
     pub days: i64,
     pub group: String,
     pub location: String,
+    pub character: String,
     pub kpi: Kpi,
     pub buckets: Vec<BucketRow>,
     pub sessions: Vec<SessionTableRow>,
@@ -107,6 +122,8 @@ pub struct FullAnalytics {
     pub kills_total: i64,
     pub locations: Vec<LocationTableRow>,
     pub location_options: Vec<String>,
+    pub characters: Vec<CharacterTableRow>,
+    pub character_options: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -117,15 +134,17 @@ pub enum AnalyticsTab {
     Trophies,
     Monsters,
     Locations,
+    Characters,
 }
 
 impl AnalyticsTab {
-    pub const ALL: [AnalyticsTab; 5] = [
+    pub const ALL: [AnalyticsTab; 6] = [
         AnalyticsTab::Overview,
         AnalyticsTab::Sessions,
         AnalyticsTab::Trophies,
         AnalyticsTab::Monsters,
         AnalyticsTab::Locations,
+        AnalyticsTab::Characters,
     ];
 
     pub fn label(self) -> &'static str {
@@ -135,6 +154,7 @@ impl AnalyticsTab {
             AnalyticsTab::Trophies => "Трофеи",
             AnalyticsTab::Monsters => "Монстры",
             AnalyticsTab::Locations => "Локации",
+            AnalyticsTab::Characters => "Персонажи",
         }
     }
 
@@ -145,6 +165,7 @@ impl AnalyticsTab {
             AnalyticsTab::Trophies => "trophies",
             AnalyticsTab::Monsters => "monsters",
             AnalyticsTab::Locations => "locations",
+            AnalyticsTab::Characters => "characters",
         }
     }
 
@@ -156,6 +177,7 @@ impl AnalyticsTab {
             AnalyticsTab::Trophies => "items",
             AnalyticsTab::Monsters => "monsters",
             AnalyticsTab::Locations => "locations",
+            AnalyticsTab::Characters => "characters",
         }
     }
 
@@ -167,6 +189,7 @@ impl AnalyticsTab {
             AnalyticsTab::Trophies => (SortKey::Value, false),
             AnalyticsTab::Monsters => (SortKey::Qty, false),
             AnalyticsTab::Locations => (SortKey::Total, false),
+            AnalyticsTab::Characters => (SortKey::Total, false),
         }
     }
 }
@@ -178,6 +201,7 @@ pub enum SortKey {
     Date,
     Name,
     Location,
+    Character,
     Duration,
     Gold,
     Items,
@@ -191,7 +215,7 @@ pub enum SortKey {
 
 /// Направление по умолчанию для нового ключа: имена — по возрастанию, числа — по убыванию.
 pub fn default_asc(key: SortKey) -> bool {
-    matches!(key, SortKey::Name | SortKey::Location)
+    matches!(key, SortKey::Name | SortKey::Location | SortKey::Character)
 }
 
 /// Состояние окна (хранится в общем `hud::State`).
@@ -202,9 +226,12 @@ pub struct AnalyticsWindowState {
     /// Период в сутках (1 = «24 часа», 7/30/90/365; пусто/0 = «Всё»).
     pub days: TextEdit,
     pub location: TextEdit,
+    pub character: TextEdit,
     pub group: String,
     pub location_pick: bool,
     pub location_options: Vec<String>,
+    pub character_pick: bool,
+    pub character_options: Vec<String>,
     pub data: Option<FullAnalytics>,
     pub pending: Vec<(i64, String)>,
     pub status: String,
@@ -221,9 +248,12 @@ impl Default for AnalyticsWindowState {
             today: false,
             days: TextEdit::default(),
             location: TextEdit::default(),
+            character: TextEdit::default(),
             group: "month".to_string(),
             location_pick: false,
             location_options: Vec::new(),
+            character_pick: false,
+            character_options: Vec::new(),
             data: None,
             pending: Vec::new(),
             status: String::new(),
@@ -298,6 +328,7 @@ pub fn parse_full_analytics(data: &Value) -> Option<FullAnalytics> {
                         file: str_of(o.get("file")),
                         date: str_of(o.get("date")),
                         location: str_of(o.get("location")),
+                        character: str_of(o.get("character")),
                         duration_seconds: as_i64(o.get("duration_seconds")),
                         gold_picked: as_i64(o.get("gold_picked")),
                         items_value: as_i64(o.get("items_value")),
@@ -362,22 +393,48 @@ pub fn parse_full_analytics(data: &Value) -> Option<FullAnalytics> {
                 .collect()
         })
         .unwrap_or_default();
-    let location_options = obj
-        .get("location_options")
+    let characters = obj
+        .get("characters")
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| {
+                    let o = r.as_object()?;
+                    Some(CharacterTableRow {
+                        character: str_of(o.get("character")),
+                        sessions: as_i64(o.get("sessions")),
+                        seconds: as_i64(o.get("seconds")),
+                        gold: as_i64(o.get("gold")),
+                        items_value: as_i64(o.get("items_value")),
+                        total: as_i64(o.get("total")),
+                        per_hour: as_i64(o.get("per_hour")),
+                        exp: as_i64(o.get("exp")),
+                        kills_total: as_i64(o.get("kills_total")),
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
+    let string_options = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<String>>()
+            })
+            .unwrap_or_default()
+    };
+    let location_options = string_options("location_options");
+    let character_options = string_options("character_options");
     Some(FullAnalytics {
         days: as_i64(obj.get("days")),
         group: str_of(obj.get("group")),
         location: str_of(obj.get("location")),
+        character: str_of(obj.get("character")),
         kpi,
         buckets,
         sessions,
@@ -386,6 +443,8 @@ pub fn parse_full_analytics(data: &Value) -> Option<FullAnalytics> {
         kills_total: as_i64(obj.get("kills_total")),
         locations,
         location_options,
+        characters,
+        character_options,
     })
 }
 
@@ -399,6 +458,7 @@ pub fn sort_sessions(rows: &[SessionTableRow], key: SortKey, asc: bool) -> Vec<S
     out.sort_by(|a, b| {
         let ord = match key {
             SortKey::Location => a.location.to_lowercase().cmp(&b.location.to_lowercase()),
+            SortKey::Character => a.character.to_lowercase().cmp(&b.character.to_lowercase()),
             SortKey::Duration => a.duration_seconds.cmp(&b.duration_seconds),
             SortKey::Gold => a.gold_picked.cmp(&b.gold_picked),
             SortKey::Items => a.items_value.cmp(&b.items_value),
@@ -464,12 +524,33 @@ pub fn sort_locations(rows: &[LocationTableRow], key: SortKey, asc: bool) -> Vec
     out
 }
 
+/// Сортировка таблицы персонажей.
+pub fn sort_characters(rows: &[CharacterTableRow], key: SortKey, asc: bool) -> Vec<CharacterTableRow> {
+    let mut out = rows.to_vec();
+    out.sort_by(|a, b| {
+        let ord = match key {
+            SortKey::Character => a.character.to_lowercase().cmp(&b.character.to_lowercase()),
+            SortKey::Qty => a.sessions.cmp(&b.sessions),
+            SortKey::Duration => a.seconds.cmp(&b.seconds),
+            SortKey::Gold => a.gold.cmp(&b.gold),
+            SortKey::Items => a.items_value.cmp(&b.items_value),
+            SortKey::PerHour => a.per_hour.cmp(&b.per_hour),
+            SortKey::Exp => a.exp.cmp(&b.exp),
+            SortKey::Kills => a.kills_total.cmp(&b.kills_total),
+            _ => a.total.cmp(&b.total),
+        };
+        dir_ord(ord, asc).then_with(|| a.character.to_lowercase().cmp(&b.character.to_lowercase()))
+    });
+    out
+}
+
 fn query_params(w: &AnalyticsWindowState) -> Value {
     let group = if w.group.is_empty() { "month".to_string() } else { w.group.clone() };
     json!({
         "days": num(&w.days.text),
         "group": group,
         "location": w.location.text.trim(),
+        "character": w.character.text.trim(),
         "today": w.today,
     })
 }
@@ -517,6 +598,7 @@ pub fn apply_result(s: &mut State, id: i64, ok: bool, data: &Value, error: &str)
         "get_analytics_full" => match parse_full_analytics(data) {
             Some(parsed) => {
                 s.analytics_win.location_options = parsed.location_options.clone();
+                s.analytics_win.character_options = parsed.character_options.clone();
                 s.analytics_win.data = Some(parsed);
             }
             None => {
@@ -793,6 +875,23 @@ fn overview_view(w: &AnalyticsWindowState) -> El {
         loc_rows.push(empty_state("Нет данных по локациям"));
     }
     out.push_child(panel_card("aw-top-locations", "ТОП-5 ЛОКАЦИЙ", loc_rows));
+    let mut char_rows: Vec<El> = Vec::new();
+    for (i, ch) in sort_characters(&d.characters, SortKey::Total, false).iter().take(5).enumerate() {
+        char_rows.push(
+            row()
+                .key(format!("top-char-{i}"))
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(cell_name(ch.character.clone(), TEXT))
+                .child(cell_num(hud::money(ch.total), 110.0, GOLD))
+                .child(cell_num(hud::duration(ch.seconds), 90.0, DIM)),
+        );
+    }
+    if char_rows.is_empty() {
+        char_rows.push(empty_state("Нет данных по персонажам"));
+    }
+    out.push_child(panel_card("aw-top-characters", "ТОП-5 ПЕРСОНАЖЕЙ", char_rows));
     let mut item_rows: Vec<El> = Vec::new();
     for (i, item) in sort_items(&d.items, SortKey::Value, false).iter().take(5).enumerate() {
         item_rows.push(
@@ -851,6 +950,7 @@ fn sessions_view(s: &State) -> El {
             .padding(4.0)
             .items_center()
             .child(sort_header("sessions", SortKey::Date, "Дата", Some(108.0), w))
+            .child(sort_header("sessions", SortKey::Character, "Персонаж", Some(104.0), w))
             .child(sort_header("sessions", SortKey::Location, "Локация", None, w))
             .child(sort_header("sessions", SortKey::Duration, "Время", Some(64.0), w))
             .child(sort_header("sessions", SortKey::Gold, "Золото", Some(78.0), w))
@@ -871,6 +971,14 @@ fn sessions_view(s: &State) -> El {
                 .padding(4.0)
                 .items_center()
                 .child(text(row_data.date.clone()).font(SECTION).color(TEXT).w(108.0))
+                .child(
+                    text(row_data.character.clone())
+                        .font(SECTION)
+                        .color(TEXT)
+                        .w(104.0)
+                        .truncate()
+                        .help(row_data.character.clone()),
+                )
                 .child(cell_name(row_data.location.clone(), TEXT))
                 .child(cell_num(hud::duration(row_data.duration_seconds), 64.0, TEXT))
                 .child(cell_num(hud::money(row_data.gold_picked), 78.0, GOLD))
@@ -1040,6 +1148,58 @@ fn locations_view(w: &AnalyticsWindowState) -> El {
     panel_card("aw-locations", &format!("ЛОКАЦИИ · {}", rows.len()), vec![list])
 }
 
+fn characters_view(w: &AnalyticsWindowState) -> El {
+    let Some(d) = &w.data else {
+        return panel_card("aw-characters", "ПЕРСОНАЖИ", vec![empty_state("Нет данных — нажмите «Обновить»")]);
+    };
+    if d.characters.is_empty() {
+        return panel_card(
+            "aw-characters",
+            "ПЕРСОНАЖИ",
+            vec![empty_state("За выбранный период нет данных по персонажам")],
+        );
+    }
+    let rows = sort_characters(&d.characters, w.sort_key, w.sort_asc);
+    let mut list = col().key("aw-characters-list").w_full().gap(2.0);
+    list.push_child(
+        row()
+            .key("aw-characters-header")
+            .w_full()
+            .gap(6.0)
+            .padding(4.0)
+            .items_center()
+            .child(sort_header("characters", SortKey::Character, "Персонаж", None, w))
+            .child(sort_header("characters", SortKey::Qty, "Сессий", Some(60.0), w))
+            .child(sort_header("characters", SortKey::Duration, "Время", Some(70.0), w))
+            .child(sort_header("characters", SortKey::Gold, "Золото", Some(84.0), w))
+            .child(sort_header("characters", SortKey::Items, "Трофеи", Some(84.0), w))
+            .child(sort_header("characters", SortKey::Total, "Итог", Some(92.0), w))
+            .child(sort_header("characters", SortKey::PerHour, "В час", Some(84.0), w))
+            .child(sort_header("characters", SortKey::Exp, "Опыт", Some(78.0), w))
+            .child(sort_header("characters", SortKey::Kills, "Убито", Some(64.0), w)),
+    );
+    for ch in &rows {
+        list.push_child(
+            row()
+                .key(format!("char-row-{}", ch.character))
+                .w_full()
+                .gap(6.0)
+                .padding(4.0)
+                .items_center()
+                .child(cell_name(ch.character.clone(), TEXT))
+                .child(cell_num(ch.sessions.to_string(), 60.0, TEXT))
+                .child(cell_num(hud::duration(ch.seconds), 70.0, TEXT))
+                .child(cell_num(hud::money(ch.gold), 84.0, GOLD))
+                .child(cell_num(hud::money(ch.items_value), 84.0, TEXT))
+                .child(cell_num(hud::money(ch.total), 92.0, GOLD))
+                .child(cell_num(hud::money(ch.per_hour), 84.0, TEXT))
+                .child(cell_num(hud::money(ch.exp), 78.0, TEXT))
+                .child(cell_num(ch.kills_total.to_string(), 64.0, TEXT)),
+        );
+    }
+    panel_card("aw-characters", &format!("ПЕРСОНАЖИ · {}", rows.len()), vec![list])
+}
+
 fn plural(n: i64, one: &'static str, few: &'static str, many: &'static str) -> String {
     let n = n.abs();
     let tail = n % 100;
@@ -1114,6 +1274,7 @@ pub fn embedded_view(s: &State) -> El {
                         s.analytics_win.sort_asc = asc;
                     }
                     s.analytics_win.location_pick = false;
+                    s.analytics_win.character_pick = false;
                 }),
         );
     }
@@ -1185,10 +1346,27 @@ pub fn embedded_view(s: &State) -> El {
         }
     };
     filters.push_child(
-        trunc_btn("aw-location", &loc_label, 230.0, DIM)
+        trunc_btn("aw-location", &loc_label, 170.0, DIM)
             .help(format!("Фильтр по локации: {loc_label}. Нажмите, чтобы выбрать другую"))
             .on_press(|s: &mut State| {
                 s.analytics_win.location_pick = !s.analytics_win.location_pick;
+                s.analytics_win.character_pick = false;
+            }),
+    );
+    let ch_label = {
+        let cur = w.character.text.trim();
+        if cur.is_empty() {
+            "Персонаж: все".to_string()
+        } else {
+            format!("Персонаж: {cur}")
+        }
+    };
+    filters.push_child(
+        trunc_btn("aw-character", &ch_label, 160.0, DIM)
+            .help(format!("Фильтр по персонажу: {ch_label}. Нажмите, чтобы выбрать другого"))
+            .on_press(|s: &mut State| {
+                s.analytics_win.character_pick = !s.analytics_win.character_pick;
+                s.analytics_win.location_pick = false;
             }),
     );
     filters.push_child(
@@ -1268,12 +1446,77 @@ pub fn embedded_view(s: &State) -> El {
         root.push_child(picker);
     }
 
+    if w.character_pick {
+        let mut picker = col()
+            .key("aw-character-picker")
+            .w_full()
+            .gap(4.0)
+            .padding(10.0)
+            .radius(8.0)
+            .fill(CARD)
+            .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
+            .child(text(format!(
+                "ФИЛЬТР ПО ПЕРСОНАЖУ · {} {}",
+                plural(w.character_options.len() as i64, "персонаж", "персонажа", "персонажей"),
+                if w.character_options.is_empty() { "в истории".to_string() } else { String::new() }
+            ))
+            .font(SECTION)
+            .color(DIM));
+        let mut grid = col().key("aw-character-grid").w_full().gap(4.0).max_h(170.0)
+            .scroll(ScrollSpec { stick_bottom: false });
+        let mut line = row().w_full().gap(6.0).items_center();
+        let mut in_line = 0usize;
+        line.push_child(
+            trunc_btn(
+                "aw-char-all",
+                "Все персонажи",
+                220.0,
+                if w.character.text.trim().is_empty() { GOLD } else { DIM },
+            )
+            .on_press(|s: &mut State| {
+                s.analytics_win.character.text.clear();
+                s.analytics_win.character_pick = false;
+                request_refresh(s);
+            }),
+        );
+        in_line += 1;
+        for name in &w.character_options {
+            if in_line == 4 {
+                grid.push_child(line);
+                line = row().w_full().gap(6.0).items_center();
+                in_line = 0;
+            }
+            let pick = name.clone();
+            let active = w.character.text.trim() == name;
+            line.push_child(
+                trunc_btn(
+                    &format!("aw-char-{name}"),
+                    name,
+                    220.0,
+                    if active { GOLD } else { DIM },
+                )
+                .on_press(move |s: &mut State| {
+                    s.analytics_win.character.text = pick.clone();
+                    s.analytics_win.character_pick = false;
+                    request_refresh(s);
+                }),
+            );
+            in_line += 1;
+        }
+        if in_line > 0 {
+            grid.push_child(line);
+        }
+        picker.push_child(grid);
+        root.push_child(picker);
+    }
+
     let content = match w.tab {
         AnalyticsTab::Overview => overview_view(w),
         AnalyticsTab::Sessions => sessions_view(s),
         AnalyticsTab::Trophies => items_view(w),
         AnalyticsTab::Monsters => monsters_view(w),
         AnalyticsTab::Locations => locations_view(w),
+        AnalyticsTab::Characters => characters_view(w),
     };
     let mut body = col().key("aw-body").w_full().gap(8.0);
     body.push_child(content);
@@ -1284,7 +1527,7 @@ pub fn embedded_view(s: &State) -> El {
 /// Демо-данные для headless-сцен окна (только тесты/скриншоты).
 pub fn demo_data() -> Value {
     json!({
-        "days": 0, "group": "month", "location": "",
+        "days": 0, "group": "month", "location": "", "character": "",
         "overview": {
             "sessions": 3, "total": 4_100_000, "gold": 1_500_000, "items_value": 2_600_000,
             "items_qty": 142, "unique_items": 23, "seconds": 10_800, "per_hour": 1_366_666,
@@ -1296,9 +1539,9 @@ pub fn demo_data() -> Value {
             {"label": "2026-12", "sessions": 1, "total": 1_100_000, "gold": 500_000, "items_value": 600_000, "seconds": 3_000, "per_hour": 1_320_000}
         ],
         "sessions": [
-            {"file": "session_20261212_010000.json", "date": "2026-12-12 01:00", "location": "Пещеры голбинов", "duration_seconds": 870, "gold_picked": 428_166, "items_value": 856_334, "total": 1_284_500, "per_hour": 184_500, "exp": 12_345, "kills_total": 17},
-            {"file": "session_20261110_204500.json", "date": "2026-11-10 20:45", "location": "Шахты Аранты", "duration_seconds": 1_800, "gold_picked": 210_000, "items_value": 430_000, "total": 640_000, "per_hour": 128_000, "exp": 21_000, "kills_total": 40},
-            {"file": "session_20261009_150000.json", "date": "2026-10-09 15:00", "location": "Адамант", "duration_seconds": 7_200, "gold_picked": 105_000, "items_value": 0, "total": 105_000, "per_hour": 52_500, "exp": 5_000, "kills_total": 9}
+            {"file": "session_20261212_010000.json", "date": "2026-12-12 01:00", "location": "Пещеры голбинов", "character": "Кирилл", "duration_seconds": 870, "gold_picked": 428_166, "items_value": 856_334, "total": 1_284_500, "per_hour": 184_500, "exp": 12_345, "kills_total": 17},
+            {"file": "session_20261110_204500.json", "date": "2026-11-10 20:45", "location": "Шахты Аранты", "character": "Кирилл", "duration_seconds": 1_800, "gold_picked": 210_000, "items_value": 430_000, "total": 640_000, "per_hour": 128_000, "exp": 21_000, "kills_total": 40},
+            {"file": "session_20261009_150000.json", "date": "2026-10-09 15:00", "location": "Адамант", "character": "Альт", "duration_seconds": 7_200, "gold_picked": 105_000, "items_value": 0, "total": 105_000, "per_hour": 52_500, "exp": 5_000, "kills_total": 9}
         ],
         "items": [
             {"name": "Морион", "qty": 40, "value": 396_000},
@@ -1320,7 +1563,12 @@ pub fn demo_data() -> Value {
             {"location": "Шахты Аранты", "seconds": 3_600, "gold": 400_000, "items_value": 900_000, "total": 1_300_000, "per_hour": 1_300_000, "exp": 48_000, "kills_total": 42},
             {"location": "Адамант", "seconds": 3_000, "gold": 200_000, "items_value": 100_000, "total": 300_000, "per_hour": 360_000, "exp": 20_000, "kills_total": 15}
         ],
-        "location_options": ["Адамант", "Пещеры голбинов", "Шахты Аранты"]
+        "location_options": ["Адамант", "Пещеры голбинов", "Шахты Аранты"],
+        "characters": [
+            {"character": "Кирилл", "sessions": 2, "seconds": 2_670, "gold": 638_166, "items_value": 1_286_334, "total": 1_924_500, "per_hour": 2_595_056, "exp": 33_345, "kills_total": 57},
+            {"character": "Альт", "sessions": 1, "seconds": 7_200, "gold": 105_000, "items_value": 0, "total": 105_000, "per_hour": 52_500, "exp": 5_000, "kills_total": 9}
+        ],
+        "character_options": ["Альт", "Кирилл"]
     })
 }
 
@@ -1345,7 +1593,13 @@ mod tests {
         assert_eq!(d.locations.len(), 3);
         assert_eq!(d.kills_total, 117);
         assert_eq!(d.location_options.len(), 3);
+        assert_eq!(d.characters.len(), 2);
+        assert_eq!(d.character_options.len(), 2);
+        assert_eq!(d.character_options[0], "Альт");
+        assert_eq!(d.characters[0].character, "Кирилл");
+        assert_eq!(d.characters[0].sessions, 2);
         assert_eq!(d.sessions[0].location, "Пещеры голбинов");
+        assert_eq!(d.sessions[0].character, "Кирилл");
         // Пустой/неполный ответ не роняет разбор.
         let empty = parse_full_analytics(&json!({})).expect("object");
         assert_eq!(empty.kpi.sessions, 0);
@@ -1372,14 +1626,15 @@ mod tests {
             }
         }
         let sessions = vec![
-            SessionTableRow { file: "a".into(), date: "2026-12-02 10:00".into(), location: "Шахты".into(), duration_seconds: 30, gold_picked: 300, items_value: 30, total: 330, per_hour: 39_600, exp: 15, kills_total: 3 },
-            SessionTableRow { file: "b".into(), date: "2026-12-01 10:00".into(), location: "Адамант".into(), duration_seconds: 60, gold_picked: 100, items_value: 50, total: 150, per_hour: 9_000, exp: 30, kills_total: 1 },
-            SessionTableRow { file: "c".into(), date: "2026-12-03 10:00".into(), location: "Пещеры".into(), duration_seconds: 20, gold_picked: 300, items_value: 10, total: 310, per_hour: 55_800, exp: 5, kills_total: 2 },
-            SessionTableRow { file: "d".into(), date: "2026-12-04 10:00".into(), location: "Пещеры".into(), duration_seconds: 20, gold_picked: 100, items_value: 50, total: 150, per_hour: 27_000, exp: 30, kills_total: 5 },
+            SessionTableRow { file: "a".into(), date: "2026-12-02 10:00".into(), location: "Шахты".into(), character: "Кирилл".into(), duration_seconds: 30, gold_picked: 300, items_value: 30, total: 330, per_hour: 39_600, exp: 15, kills_total: 3 },
+            SessionTableRow { file: "b".into(), date: "2026-12-01 10:00".into(), location: "Адамант".into(), character: "Альт".into(), duration_seconds: 60, gold_picked: 100, items_value: 50, total: 150, per_hour: 9_000, exp: 30, kills_total: 1 },
+            SessionTableRow { file: "c".into(), date: "2026-12-03 10:00".into(), location: "Пещеры".into(), character: "Борис".into(), duration_seconds: 20, gold_picked: 300, items_value: 10, total: 310, per_hour: 55_800, exp: 5, kills_total: 2 },
+            SessionTableRow { file: "d".into(), date: "2026-12-04 10:00".into(), location: "Пещеры".into(), character: "Кирилл".into(), duration_seconds: 20, gold_picked: 100, items_value: 50, total: 150, per_hour: 27_000, exp: 30, kills_total: 5 },
         ];
-        let session_keys: [(SortKey, fn(&SessionTableRow, &SessionTableRow) -> Ordering); 9] = [
+        let session_keys: [(SortKey, fn(&SessionTableRow, &SessionTableRow) -> Ordering); 10] = [
             (SortKey::Date, |a, b| a.date.cmp(&b.date)),
             (SortKey::Location, |a, b| a.location.to_lowercase().cmp(&b.location.to_lowercase())),
+            (SortKey::Character, |a, b| a.character.to_lowercase().cmp(&b.character.to_lowercase())),
             (SortKey::Duration, |a, b| a.duration_seconds.cmp(&b.duration_seconds)),
             (SortKey::Gold, |a, b| a.gold_picked.cmp(&b.gold_picked)),
             (SortKey::Items, |a, b| a.items_value.cmp(&b.items_value)),
@@ -1476,7 +1731,34 @@ mod tests {
         assert_eq!(loc_names(sort_locations(&locations, SortKey::Location, true)), vec!["Адамант", "Лес", "Пещеры", "Шахты"]);
         assert_eq!(default_asc(SortKey::Name), true);
         assert_eq!(default_asc(SortKey::Location), true);
+        assert_eq!(default_asc(SortKey::Character), true);
         assert_eq!(default_asc(SortKey::Total), false);
+
+        let characters = vec![
+            CharacterTableRow { character: "Кирилл".into(), sessions: 2, seconds: 300, gold: 400, items_value: 100, total: 500, per_hour: 6000, exp: 50, kills_total: 7 },
+            CharacterTableRow { character: "Альт".into(), sessions: 5, seconds: 100, gold: 900, items_value: 0, total: 900, per_hour: 32400, exp: 10, kills_total: 2 },
+            CharacterTableRow { character: "Борис".into(), sessions: 1, seconds: 200, gold: 400, items_value: 100, total: 500, per_hour: 9000, exp: 80, kills_total: 4 },
+        ];
+        let char_keys: [(SortKey, fn(&CharacterTableRow, &CharacterTableRow) -> Ordering); 9] = [
+            (SortKey::Character, |a, b| a.character.to_lowercase().cmp(&b.character.to_lowercase())),
+            (SortKey::Qty, |a, b| a.sessions.cmp(&b.sessions)),
+            (SortKey::Duration, |a, b| a.seconds.cmp(&b.seconds)),
+            (SortKey::Gold, |a, b| a.gold.cmp(&b.gold)),
+            (SortKey::Items, |a, b| a.items_value.cmp(&b.items_value)),
+            (SortKey::Total, |a, b| a.total.cmp(&b.total)),
+            (SortKey::PerHour, |a, b| a.per_hour.cmp(&b.per_hour)),
+            (SortKey::Exp, |a, b| a.exp.cmp(&b.exp)),
+            (SortKey::Kills, |a, b| a.kills_total.cmp(&b.kills_total)),
+        ];
+        for (key, cmp) in char_keys {
+            for asc in [true, false] {
+                let sorted = sort_characters(&characters, key, asc);
+                check(&characters, &sorted, &cmp, asc, &format!("characters {key:?} asc={asc}"));
+            }
+        }
+        let char_names = |v: Vec<CharacterTableRow>| v.into_iter().map(|r| r.character).collect::<Vec<_>>();
+        assert_eq!(char_names(sort_characters(&characters, SortKey::Total, false)), vec!["Альт", "Борис", "Кирилл"]);
+        assert_eq!(char_names(sort_characters(&characters, SortKey::Character, true)), vec!["Альт", "Борис", "Кирилл"]);
     }
 
     #[test]
@@ -1503,6 +1785,7 @@ mod tests {
         let data = s.analytics_win.data.as_ref().expect("data");
         assert_eq!(data.kpi.sessions, 3);
         assert_eq!(s.analytics_win.location_options.len(), 3);
+        assert_eq!(s.analytics_win.character_options, vec!["Альт", "Кирилл"]);
         assert!(s.analytics_win.pending.is_empty());
 
         // Ошибка запроса.
@@ -1526,6 +1809,8 @@ mod tests {
         assert_eq!(AnalyticsTab::Trophies.export_table(), "items");
         assert_eq!(AnalyticsTab::Monsters.export_table(), "monsters");
         assert_eq!(AnalyticsTab::Locations.export_table(), "locations");
+        assert_eq!(AnalyticsTab::Characters.export_table(), "characters");
+        assert_eq!(AnalyticsTab::Characters.label(), "Персонажи");
     }
 
     #[test]
@@ -1537,6 +1822,10 @@ mod tests {
         assert_eq!(params["days"], json!(1));
         assert_eq!(params["today"], json!(false));
         assert_eq!(params["group"], json!("month"));
+        assert_eq!(params["character"], json!(""));
+        let mut w_ch = AnalyticsWindowState::default();
+        w_ch.character.text = "Кирилл".to_string();
+        assert_eq!(query_params(&w_ch)["character"], json!("Кирилл"));
         // «Сегодня» — календарный день с 00:00 (флаг today = true).
         let mut w2 = AnalyticsWindowState::default();
         w2.today = true;
@@ -1563,7 +1852,9 @@ mod tests {
         }
         s.analytics_win.data = Some(sample());
         s.analytics_win.location_options = s.analytics_win.data.as_ref().unwrap().location_options.clone();
+        s.analytics_win.character_options = s.analytics_win.data.as_ref().unwrap().character_options.clone();
         s.analytics_win.location_pick = true;
+        s.analytics_win.character_pick = true;
         for tab in AnalyticsTab::ALL {
             s.analytics_win.tab = tab;
             let (key, asc) = tab.default_sort();
@@ -1586,6 +1877,7 @@ mod tests {
         empty.items.clear();
         empty.monsters.clear();
         empty.locations.clear();
+        empty.characters.clear();
         empty.buckets.clear();
         empty.kpi = Kpi::default();
         s.analytics_win.data = Some(empty);

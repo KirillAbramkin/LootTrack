@@ -69,7 +69,7 @@ impl Region {
 pub fn default_capture_config() -> Value {
     json!({
         "game": {"window_title": "Royal Quest", "client_size": [0, 0]},
-        "regions": {"chat": null, "location": null, "exp": null}
+        "regions": {"chat": null, "location": null, "exp": null, "character": null}
     })
 }
 
@@ -128,7 +128,7 @@ impl CaptureConfig {
             }
         }
         let mut regions = serde_json::Map::new();
-        for name in ["chat", "location", "exp"] {
+        for name in ["chat", "location", "exp", "character"] {
             let region = parse_region(raw.get("regions").and_then(|r| r.get(name)));
             regions.insert(
                 name.to_string(),
@@ -177,6 +177,7 @@ impl CaptureConfig {
     pub fn chat(&self) -> Option<Region> { self.region("chat") }
     pub fn location(&self) -> Option<Region> { self.region("location") }
     pub fn exp(&self) -> Option<Region> { self.region("exp") }
+    pub fn character(&self) -> Option<Region> { self.region("character") }
     pub fn has_chat(&self) -> bool { self.chat().is_some() }
 
     pub fn resolve(&self, name: &str, client_size: (i32, i32)) -> Option<Region> {
@@ -220,6 +221,7 @@ impl CaptureConfig {
         chat: Option<Region>,
         location: Option<Region>,
         exp: Option<Region>,
+        character: Option<Region>,
         client_size: (i32, i32),
     ) -> bool {
         let make = |region: Option<Region>| match region {
@@ -230,6 +232,7 @@ impl CaptureConfig {
             regions.insert("chat".to_string(), make(chat));
             regions.insert("location".to_string(), make(location));
             regions.insert("exp".to_string(), make(exp));
+            regions.insert("character".to_string(), make(character));
         }
         if let Some(game) = self.data.get_mut("game").and_then(Value::as_object_mut) {
             game.insert("client_size".to_string(), json!([client_size.0, client_size.1]));
@@ -238,10 +241,11 @@ impl CaptureConfig {
         super::log_info(
             "capture.config",
             &format!(
-                "Области: chat={:?}, location={:?}, exp={:?} (окно {}x{}){}",
+                "Области: chat={:?}, location={:?}, exp={:?}, character={:?} (окно {}x{}){}",
                 chat.map(|r| r.as_list()),
                 location.map(|r| r.as_list()),
                 exp.map(|r| r.as_list()),
+                character.map(|r| r.as_list()),
                 client_size.0,
                 client_size.1,
                 if written { "" } else { " — НЕ УДАЛОСЬ ЗАПИСАТЬ config.json" }
@@ -931,5 +935,55 @@ mod tests {
         assert_eq!(pts[8], (29, 29));
         let single = region_sample_points(5, 5, 1, 1);
         assert!(single.iter().all(|p| *p == (5, 5)));
+    }
+
+    fn temp_config(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "loottrack_capture_test_{}_{}_{}",
+            name,
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir.join("config.json")
+    }
+
+    #[test]
+    fn migrates_legacy_config_and_saves_character_region() {
+        let path = temp_config("legacy");
+        // Старый конфиг без character: три области сохраняются, character → null.
+        fs::write(
+            &path,
+            r#"{"game":{"window_title":"Royal Quest","client_size":[1920,1080]},
+                "regions":{"chat":[1,2,300,200],"location":[4,5,160,40],"exp":[6,7,400,200]}}"#,
+        )
+        .unwrap();
+        let mut cfg = CaptureConfig::load(path.clone());
+        assert_eq!(cfg.chat(), Some(Region::new(1, 2, 300, 200)));
+        assert_eq!(cfg.location(), Some(Region::new(4, 5, 160, 40)));
+        assert_eq!(cfg.exp(), Some(Region::new(6, 7, 400, 200)));
+        assert!(cfg.character().is_none());
+        assert!(cfg.set_regions(
+            cfg.chat(),
+            cfg.location(),
+            cfg.exp(),
+            Some(Region::new(10, 20, 210, 50)),
+            (1920, 1080),
+        ));
+        let cfg2 = CaptureConfig::load(path.clone());
+        assert_eq!(cfg2.character(), Some(Region::new(10, 20, 210, 50)));
+        assert_eq!(cfg2.chat(), Some(Region::new(1, 2, 300, 200)));
+        let raw = read_json(&path, Value::Null);
+        assert_eq!(raw["regions"]["character"]["rect"], json!([10, 20, 210, 50]));
+        // Без character в новой записи область сбрасывается в null.
+        let mut cfg3 = cfg2;
+        assert!(cfg3.set_regions(cfg3.chat(), cfg3.location(), cfg3.exp(), None, (1920, 1080)));
+        let raw3 = read_json(&path, Value::Null);
+        assert!(raw3["regions"]["character"].is_null());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

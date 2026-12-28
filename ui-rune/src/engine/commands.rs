@@ -129,9 +129,9 @@ fn analytics_cutoff(days: i64, today: bool) -> Option<NaiveDateTime> {
     }
 }
 
-/// Общие параметры аналитики (`days`, `group`, `location`, `today`) с той же
-/// валидацией, что у `get_analytics`.
-fn parse_analytics_params(data: &Value) -> Result<(i64, String, String, bool), CommandError> {
+/// Общие параметры аналитики (`days`, `group`, `location`, `character`, `today`)
+/// с той же валидацией, что у `get_analytics`.
+fn parse_analytics_params(data: &Value) -> Result<(i64, String, String, String, bool), CommandError> {
     let _ = data_obj(data)?;
     let days_val = data.get("days").cloned().unwrap_or(json!(0));
     let days = cmd_as_int(Some(&days_val), "days")?.clamp(0, 3650);
@@ -140,8 +140,9 @@ fn parse_analytics_params(data: &Value) -> Result<(i64, String, String, bool), C
         return err("group: ожидается day, week, month или year");
     }
     let only_location = py_str(data.get("location")).trim().to_string();
+    let only_character = py_str(data.get("character")).trim().to_string();
     let today = analytics_today(data)?;
-    Ok((days, group, only_location, today))
+    Ok((days, group, only_location, only_character, today))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -160,6 +161,7 @@ struct SessionReportRow {
     file: String,
     date: String,
     location: String,
+    character: String,
     duration_seconds: i64,
     gold_picked: i64,
     items_value: i64,
@@ -194,12 +196,26 @@ struct LocationReportRow {
     kills_total: i64,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CharacterReportRow {
+    character: String,
+    sessions: i64,
+    seconds: i64,
+    gold: i64,
+    items_value: i64,
+    total: i64,
+    per_hour: i64,
+    exp: i64,
+    kills_total: i64,
+}
+
 /// Полный расчёт для окна «Аналитика и история» (без top-50 и без лимита 500).
 #[derive(Debug, Clone, Default)]
 struct FullReport {
     days: i64,
     group: String,
     location: String,
+    character: String,
     sessions_count: i64,
     total: i64,
     gold: i64,
@@ -219,6 +235,8 @@ struct FullReport {
     monsters: Vec<MonsterReportRow>,
     locations: Vec<LocationReportRow>,
     location_options: Vec<String>,
+    characters: Vec<CharacterReportRow>,
+    character_options: Vec<String>,
 }
 
 fn full_report_json(r: &FullReport) -> Value {
@@ -237,7 +255,7 @@ fn full_report_json(r: &FullReport) -> Value {
         .iter()
         .map(|s| {
             json!({
-                "file": s.file, "date": s.date, "location": s.location,
+                "file": s.file, "date": s.date, "location": s.location, "character": s.character,
                 "duration_seconds": s.duration_seconds, "gold_picked": s.gold_picked,
                 "items_value": s.items_value, "total": s.total, "per_hour": s.per_hour,
                 "exp": s.exp, "kills_total": s.kills_total,
@@ -265,10 +283,22 @@ fn full_report_json(r: &FullReport) -> Value {
             })
         })
         .collect();
+    let characters: Vec<Value> = r
+        .characters
+        .iter()
+        .map(|c| {
+            json!({
+                "character": c.character, "sessions": c.sessions, "seconds": c.seconds,
+                "gold": c.gold, "items_value": c.items_value, "total": c.total,
+                "per_hour": c.per_hour, "exp": c.exp, "kills_total": c.kills_total,
+            })
+        })
+        .collect();
     json!({
         "days": r.days,
         "group": r.group,
         "location": r.location,
+        "character": r.character,
         "overview": {
             "sessions": r.sessions_count,
             "total": r.total,
@@ -291,6 +321,8 @@ fn full_report_json(r: &FullReport) -> Value {
         "kills_total": r.kills,
         "locations": locations,
         "location_options": r.location_options,
+        "characters": characters,
+        "character_options": r.character_options,
     })
 }
 
@@ -333,8 +365,8 @@ fn table_data(report: &FullReport, table: &str) -> Result<TableData, CommandErro
         }
         "sessions" => Ok(TableData {
             headers: vec![
-                "date", "location", "duration_seconds", "gold_picked", "items_value", "total",
-                "per_hour", "exp", "kills_total",
+                "date", "location", "character", "duration_seconds", "gold_picked", "items_value",
+                "total", "per_hour", "exp", "kills_total",
             ],
             rows: report
                 .sessions
@@ -343,6 +375,7 @@ fn table_data(report: &FullReport, table: &str) -> Result<TableData, CommandErro
                     vec![
                         s.date.clone(),
                         s.location.clone(),
+                        s.character.clone(),
                         s.duration_seconds.to_string(),
                         s.gold_picked.to_string(),
                         s.items_value.to_string(),
@@ -358,7 +391,7 @@ fn table_data(report: &FullReport, table: &str) -> Result<TableData, CommandErro
                 .iter()
                 .map(|s| {
                     json!({
-                        "date": s.date, "location": s.location,
+                        "date": s.date, "location": s.location, "character": s.character,
                         "duration_seconds": s.duration_seconds, "gold_picked": s.gold_picked,
                         "items_value": s.items_value, "total": s.total, "per_hour": s.per_hour,
                         "exp": s.exp, "kills_total": s.kills_total,
@@ -425,7 +458,41 @@ fn table_data(report: &FullReport, table: &str) -> Result<TableData, CommandErro
                 })
                 .collect(),
         }),
-        _ => err("table: ожидается sessions, items, monsters, locations или overview"),
+        "characters" => Ok(TableData {
+            headers: vec![
+                "character", "sessions", "seconds", "gold", "items_value", "total", "per_hour",
+                "exp", "kills_total",
+            ],
+            rows: report
+                .characters
+                .iter()
+                .map(|c| {
+                    vec![
+                        c.character.clone(),
+                        c.sessions.to_string(),
+                        c.seconds.to_string(),
+                        c.gold.to_string(),
+                        c.items_value.to_string(),
+                        c.total.to_string(),
+                        c.per_hour.to_string(),
+                        c.exp.to_string(),
+                        c.kills_total.to_string(),
+                    ]
+                })
+                .collect(),
+            json_rows: report
+                .characters
+                .iter()
+                .map(|c| {
+                    json!({
+                        "character": c.character, "sessions": c.sessions, "seconds": c.seconds,
+                        "gold": c.gold, "items_value": c.items_value, "total": c.total,
+                        "per_hour": c.per_hour, "exp": c.exp, "kills_total": c.kills_total,
+                    })
+                })
+                .collect(),
+        }),
+        _ => err("table: ожидается sessions, items, monsters, locations, characters или overview"),
     }
 }
 
@@ -461,7 +528,12 @@ impl Engine {
             "clear_unknown" => self.cmd_clear_unknown(data),
             "get_unknowns" => self.cmd_get_unknowns(data),
             "reset" => {
+                let character = self.stats.character.clone();
                 self.stats.reset();
+                // Ник персонажа — свойство текущего окна игры, при сбросе остаётся.
+                if character != super::parser::UNKNOWN_CHARACTER {
+                    self.stats.set_character(&character);
+                }
                 Ok(json!({}))
             }
             "get_sessions" => self.cmd_get_sessions(data),
@@ -813,14 +885,21 @@ impl Engine {
         let chat = self.capture.chat().map(|r| r.as_list()).unwrap_or(Value::Null);
         let location = self.capture.location().map(|r| r.as_list()).unwrap_or(Value::Null);
         let exp = self.capture.exp().map(|r| r.as_list()).unwrap_or(Value::Null);
+        let character = self.capture.character().map(|r| r.as_list());
         let (cw, ch) = self.capture.calibrated_size();
-        json!({
+        let mut out = json!({
             "window_title": self.capture.window_title(),
             "client_size": [cw, ch],
             "chat": chat,
             "location": location,
             "exp": exp,
-        })
+        });
+        // Ключ `character` добавляется только когда область ника задана:
+        // старые конфиги/парити-фикстуры без него видят прежний ответ.
+        if let (Some(obj), Some(character)) = (out.as_object_mut(), character) {
+            obj.insert("character".to_string(), character);
+        }
+        out
     }
 
     fn cmd_check_regions(&mut self) -> Result<Value, CommandError> {
@@ -836,12 +915,14 @@ impl Engine {
         let chat = self.capture.resolve("chat", size);
         let loc = self.capture.resolve("location", size);
         let exp = self.capture.resolve("exp", size);
+        let character = self.capture.resolve("character", size);
         if self.ocr.is_none() {
             return err("OCR недоступен");
         }
         let mut chat_lines: Vec<String> = Vec::new();
         let mut exp_lines: Vec<String> = Vec::new();
         let mut location = String::new();
+        let mut character_text = String::new();
         if let Some(chat_region) = chat {
             if let Some(image) = self.grabber.grab_region(hwnd, &chat_region, origin) {
                 if let Some(ocr) = self.ocr.as_mut() {
@@ -865,13 +946,22 @@ impl Engine {
                 }
             }
         }
+        if let Some(char_region) = character {
+            if let Some(image) = self.grabber.grab_region(hwnd, &char_region, origin) {
+                if let Some(ocr) = self.ocr.as_mut() {
+                    character_text = ocr.read_line(&image).unwrap_or_default();
+                }
+            }
+        }
         Ok(json!({
             "chat": chat_lines,
             "location": location,
             "exp": exp_lines,
+            "character": character_text,
             "chat_region": chat.map(|r: Region| r.as_list()).unwrap_or(Value::Null),
             "location_region": loc.map(|r: Region| r.as_list()).unwrap_or(Value::Null),
             "exp_region": exp.map(|r: Region| r.as_list()).unwrap_or(Value::Null),
+            "character_region": character.map(|r: Region| r.as_list()).unwrap_or(Value::Null),
             "client_size": [size.0, size.1],
         }))
     }
@@ -896,6 +986,7 @@ impl Engine {
             return err("group: ожидается day, week, month или year");
         }
         let only_location = py_str(data.get("location")).trim().to_string();
+        let only_character = py_str(data.get("character")).trim().to_string();
         let today = analytics_today(data)?;
         let excluded: HashSet<String> = self.settings.excluded_locations();
         let cutoff: Option<NaiveDateTime> = analytics_cutoff(days, today);
@@ -932,6 +1023,9 @@ impl Engine {
                 if stamp.map(|s| s < cut).unwrap_or(true) {
                     continue;
                 }
+            }
+            if !only_character.is_empty() && rec.character != only_character {
+                continue;
             }
             let mut session_gold = rec.gold;
             let mut session_items = rec.items_value;
@@ -1103,6 +1197,7 @@ impl Engine {
         days: i64,
         group: &str,
         only_location: &str,
+        only_character: &str,
         today: bool,
         cap: Option<usize>,
     ) -> FullReport {
@@ -1112,6 +1207,7 @@ impl Engine {
             days,
             group: group.to_string(),
             location: only_location.to_string(),
+            character: only_character.to_string(),
             ..Default::default()
         };
         let mut item_order: Vec<String> = Vec::new();
@@ -1120,6 +1216,8 @@ impl Engine {
         let mut monster_qty: HashMap<String, i64> = HashMap::new();
         // (локация, [seconds, total, gold, items_value, exp, kills_total])
         let mut locations: Vec<(String, [i64; 6])> = Vec::new();
+        // (персонаж, [sessions, seconds, total, gold, items_value, exp, kills_total])
+        let mut characters: Vec<(String, [i64; 7])> = Vec::new();
         // sessions, total, gold, items_value, seconds
         let mut buckets: std::collections::BTreeMap<String, [i64; 5]> = std::collections::BTreeMap::new();
 
@@ -1152,6 +1250,9 @@ impl Engine {
                     continue;
                 }
             }
+            if !only_character.is_empty() && rec.character != only_character {
+                continue;
+            }
             let mut session_gold = rec.gold;
             let mut session_items = rec.items_value;
             let mut session_total = rec.total;
@@ -1180,6 +1281,7 @@ impl Engine {
                 file: rec.file.clone(),
                 date: rec.date.clone(),
                 location: rec.location.clone(),
+                character: rec.character.clone(),
                 duration_seconds: rec.duration,
                 gold_picked: rec.gold,
                 items_value: rec.items_value,
@@ -1188,6 +1290,7 @@ impl Engine {
                 exp: rec.exp,
                 kills_total: rec.kills_total,
             });
+            let mut session_kills = 0i64;
             for kill in &rec.kills {
                 if kill.monster.is_empty() || kill.qty <= 0 {
                     continue;
@@ -1197,7 +1300,28 @@ impl Engine {
                 }
                 *monster_qty.entry(kill.monster.clone()).or_insert(0) += kill.qty;
                 report.kills += kill.qty;
+                session_kills += kill.qty;
             }
+            let ch_name = if rec.character.trim().is_empty() {
+                "Неизвестно"
+            } else {
+                rec.character.as_str()
+            };
+            let ch_idx = match characters.iter().position(|(n, _)| n == ch_name) {
+                Some(i) => i,
+                None => {
+                    characters.push((ch_name.to_string(), [0; 7]));
+                    characters.len() - 1
+                }
+            };
+            let c = &mut characters[ch_idx].1;
+            c[0] += 1;
+            c[1] += session_seconds;
+            c[2] += session_total;
+            c[3] += session_gold;
+            c[4] += session_items;
+            c[5] += session_exp;
+            c[6] += session_kills;
             let key = match stamp {
                 None => "без даты".to_string(),
                 Some(s) => match group {
@@ -1345,26 +1469,59 @@ impl Engine {
             .collect();
         opts.sort();
         report.location_options = opts;
+        let mut ch_rows: Vec<CharacterReportRow> = characters
+            .into_iter()
+            .map(|(character, b)| {
+                let (sessions, seconds, total, gold, items_value, exp, kills_total) =
+                    (b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+                CharacterReportRow {
+                    character,
+                    sessions,
+                    seconds,
+                    gold,
+                    items_value,
+                    total,
+                    per_hour: if seconds != 0 { (total as f64 / seconds as f64 * 3600.0) as i64 } else { 0 },
+                    exp,
+                    kills_total,
+                }
+            })
+            .collect();
+        ch_rows.sort_by(|a, b| b.total.cmp(&a.total).then(a.character.cmp(&b.character)));
+        if let Some(cap) = cap {
+            if ch_rows.len() > cap {
+                ch_rows.truncate(cap);
+            }
+        }
+        report.characters = ch_rows;
+        let mut ch_opts: Vec<String> = self.store.known_characters().into_iter().collect();
+        ch_opts.sort_by_key(|s| s.to_lowercase());
+        report.character_options = ch_opts;
         report
     }
 
     fn cmd_get_analytics_full(&mut self, data: &Value) -> Result<Value, CommandError> {
-        let (days, group, only_location, today) = parse_analytics_params(data)?;
-        let report = self.compute_full_report(days, &group, &only_location, today, Some(2000));
+        let (days, group, only_location, only_character, today) = parse_analytics_params(data)?;
+        let report =
+            self.compute_full_report(days, &group, &only_location, &only_character, today, Some(2000));
         Ok(full_report_json(&report))
     }
 
     fn cmd_export_analytics(&mut self, data: &Value) -> Result<Value, CommandError> {
-        let (days, group, only_location, today) = parse_analytics_params(data)?;
+        let (days, group, only_location, only_character, today) = parse_analytics_params(data)?;
         let table = py_str(data.get("table")).trim().to_lowercase();
-        if !matches!(table.as_str(), "sessions" | "items" | "monsters" | "locations" | "overview") {
-            return err("table: ожидается sessions, items, monsters, locations или overview");
+        if !matches!(
+            table.as_str(),
+            "sessions" | "items" | "monsters" | "locations" | "characters" | "overview"
+        ) {
+            return err("table: ожидается sessions, items, monsters, locations, characters или overview");
         }
         let format = py_str(data.get("format")).trim().to_lowercase();
         if !matches!(format.as_str(), "csv" | "json") {
             return err("format: ожидается csv или json");
         }
-        let report = self.compute_full_report(days, &group, &only_location, today, None);
+        let report =
+            self.compute_full_report(days, &group, &only_location, &only_character, today, None);
         let td = table_data(&report, &table)?;
         let text = if format == "csv" {
             csv_text(&td)
@@ -1374,6 +1531,7 @@ impl Engine {
                 "days": report.days,
                 "group": report.group,
                 "location": report.location,
+                "character": report.character,
                 "rows": td.json_rows,
             }))
             .unwrap_or_else(|_| "{}".to_string())
@@ -2239,7 +2397,7 @@ mod tests {
         let day = engine.router_apply("get_analytics_full", &json!({"days": 1})).unwrap();
         assert_eq!(day["overview"]["sessions"], 0);
         // Лимит (cap) применяется к таблицам, итоги остаются полными; sessions — самые свежие.
-        let capped = engine.compute_full_report(0, "", "", false, Some(1));
+        let capped = engine.compute_full_report(0, "", "", "", false, Some(1));
         assert_eq!(capped.sessions.len(), 1);
         assert_eq!(capped.sessions[0].location, "Пещеры");
         assert_eq!(capped.sessions_count, 2);
@@ -2438,7 +2596,7 @@ mod tests {
         let texts = std::fs::read_to_string(&paths).unwrap();
         assert!(texts.starts_with('\u{feff}'), "BOM");
         assert!(
-            texts.contains("date,location,duration_seconds,gold_picked,items_value,total,per_hour,exp,kills_total\r\n"),
+            texts.contains("date,location,character,duration_seconds,gold_picked,items_value,total,per_hour,exp,kills_total\r\n"),
             "{texts}"
         );
         // Monsters JSON.
@@ -2767,6 +2925,112 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["Феникс 2"]);
         assert!(!dir.join("profiles").join(&gel_id).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analytics_full_characters_filter_and_export() {
+        let dir = temp_dir("analytics_chars");
+        let mut engine = engine_in(&dir);
+        let saved = |char: Option<&str>, file: &str, date: &str, gold: i64, seconds: i64, location: &str| {
+            let mut p = json!({
+                "saved_at": date, "elapsed_seconds": seconds, "gold_picked": gold,
+                "items_value": 0, "total": gold, "per_hour": gold * 3600 / seconds.max(1),
+                "items_count": 0, "unknown_items": 0, "unknown_count": 0, "location": location,
+                "items": {}, "unknown": {}, "event_log": [],
+                "location_stats": [{"location": location, "seconds": seconds, "gold": gold,
+                    "items_value": 0, "total": gold}]
+            });
+            if let Some(c) = char {
+                p["character"] = json!(c);
+            }
+            engine.db.as_ref().unwrap().lock().unwrap().save_session(file, &p).unwrap();
+        };
+        saved(Some("Кирилл"), "session_20261201_100000.json", "2026-12-01T10:00:00", 100, 60, "Пещеры");
+        saved(Some("Кирилл"), "session_20261202_100000.json", "2026-12-02T10:00:00", 200, 120, "Пещеры");
+        saved(Some("Альт"), "session_20261203_100000.json", "2026-12-03T10:00:00", 1000, 600, "Шахты");
+        saved(None, "session_20261204_100000.json", "2026-12-04T10:00:00", 50, 30, "Шахты");
+
+        let full = engine.router_apply("get_analytics_full", &json!({"days": 0})).unwrap();
+        assert_eq!(full["character"], json!(""));
+        assert_eq!(full["overview"]["sessions"], 4);
+        assert_eq!(full["overview"]["total"], 1350);
+        let chars = full["characters"].as_array().unwrap();
+        assert_eq!(chars.len(), 3, "по персонажу на строку: {chars:?}");
+        assert_eq!(chars[0]["character"], "Альт");
+        assert_eq!(chars[0]["sessions"], 1);
+        assert_eq!(chars[0]["total"], 1000);
+        assert_eq!(chars[1]["character"], "Кирилл");
+        assert_eq!(chars[1]["sessions"], 2);
+        assert_eq!(chars[1]["total"], 300);
+        assert_eq!(chars[1]["seconds"], 180);
+        // «Неизвестно» в списке опций не попадает.
+        assert_eq!(full["character_options"], json!(["Альт", "Кирилл"]));
+        assert!(full["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["character"] == "Кирилл"));
+
+        // Фильтр по персонажу: только его сессии и его строка в таблице.
+        let kir = engine
+            .router_apply("get_analytics_full", &json!({"days": 0, "character": "Кирилл"}))
+            .unwrap();
+        assert_eq!(kir["character"], "Кирилл");
+        assert_eq!(kir["overview"]["sessions"], 2);
+        assert_eq!(kir["overview"]["total"], 300);
+        let chars = kir["characters"].as_array().unwrap();
+        assert_eq!(chars.len(), 1);
+        assert_eq!(chars[0]["character"], "Кирилл");
+        assert_eq!(kir["character_options"], json!(["Альт", "Кирилл"]));
+        let unknown = engine
+            .router_apply("get_analytics_full", &json!({"days": 0, "character": "Неизвестно"}))
+            .unwrap();
+        assert_eq!(unknown["overview"]["sessions"], 1);
+        assert_eq!(unknown["characters"][0]["character"], "Неизвестно");
+        let none = engine
+            .router_apply("get_analytics_full", &json!({"days": 0, "character": "НетТакого"}))
+            .unwrap();
+        assert_eq!(none["overview"]["sessions"], 0);
+
+        // Легаси get_analytics поддерживает фильтр, но не меняет формат ответа.
+        let legacy = engine
+            .router_apply("get_analytics", &json!({"days": 0, "character": "Альт"}))
+            .unwrap();
+        assert_eq!(legacy["sessions"], 1);
+        assert_eq!(legacy["total"], 1000);
+        assert!(legacy.get("character").is_none());
+
+        // Экспорт таблицы персонажей (CSV и JSON).
+        let csv = engine
+            .router_apply("export_analytics", &json!({"table": "characters", "format": "csv", "character": "Кирилл"}))
+            .unwrap();
+        let csv_text = std::fs::read_to_string(csv["path"].as_str().unwrap()).unwrap();
+        assert!(
+            csv_text.starts_with("\u{feff}character,sessions,seconds,gold,items_value,total,per_hour,exp,kills_total\r\n"),
+            "{csv_text}"
+        );
+        assert!(csv_text.contains("\r\nКирилл,2,180,300,0,300,"), "{csv_text}");
+        let js = engine
+            .router_apply("export_analytics", &json!({"table": "characters", "format": "json"}))
+            .unwrap();
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(js["path"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(doc["table"], "characters");
+        assert_eq!(doc["rows"].as_array().unwrap().len(), 3);
+        assert_eq!(doc["rows"][0]["character"], "Альт");
+
+        // get_regions: ключ character только при заданной области ника.
+        assert!(engine.router_apply("get_regions", &json!({})).unwrap().get("character").is_none());
+        let region = crate::engine::capture::Region::new(10, 20, 210, 50);
+        assert!(engine.capture.set_regions(
+            Some(Region::new(1, 2, 300, 200)),
+            Some(Region::new(4, 5, 160, 40)),
+            None,
+            Some(region),
+            (1920, 1080),
+        ));
+        let regions = engine.router_apply("get_regions", &json!({})).unwrap();
+        assert_eq!(regions["character"], json!([10, 20, 210, 50]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
