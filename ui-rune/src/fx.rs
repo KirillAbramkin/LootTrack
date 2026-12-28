@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use rune::tok::TextStyle;
-use rune::{Color, Cx, El, col, el, text};
+use rune::{Color, Cx, El, Pixels, col, el, text};
 use serde_json::{Map, Value as Json};
 
 pub const EXPENSIVE: i64 = 100_000;
@@ -73,6 +73,7 @@ pub enum LayerKind {
         width: f32,
         color: Rgb,
         alpha: f32,
+        glow: f32,
         stagger: f32,
     },
     Cards {
@@ -83,6 +84,9 @@ pub enum LayerKind {
         alpha: f32,
         fade: f32,
         safe_radius: f32,
+        sway_px: f32,
+        sway_cycles: f32,
+        tilt_deg: f32,
     },
     Coins {
         count: usize,
@@ -93,11 +97,16 @@ pub enum LayerKind {
         alpha: f32,
         fade: f32,
         safe_radius: f32,
+        spin_cycles: f32,
+        sway_px: f32,
+        sway_cycles: f32,
+        tilt_deg: f32,
     },
     Sparks {
         count: usize,
         origin_x: f32,
         origin_y: f32,
+        start_radius: f32,
         angle_min: f32,
         angle_max: f32,
         speed_min: f32,
@@ -105,6 +114,7 @@ pub enum LayerKind {
         gravity: f32,
         size_min: f32,
         size_max: f32,
+        trail_length: f32,
         color: Rgb,
         alpha: f32,
         life_ms: f32,
@@ -121,14 +131,18 @@ pub enum LayerKind {
         y_max: f32,
         speed_min: f32,
         speed_max: f32,
+        inner_ratio: f32,
         gravity: f32,
         size_min: f32,
         size_max: f32,
+        trail_length: f32,
+        flash_size: f32,
         alpha: f32,
         life_ms: f32,
     },
     Meteors {
         count: usize,
+        side_spawn: bool,
         angle_deg: f32,
         speed_min: f32,
         speed_max: f32,
@@ -138,7 +152,6 @@ pub enum LayerKind {
         alpha: f32,
         spawn_ms: f32,
         life_ms: f32,
-        trail_dots: usize,
     },
     Lightning {
         bolts: usize,
@@ -152,6 +165,7 @@ pub enum LayerKind {
         y_bottom: f32,
         segments: usize,
         jitter: f32,
+        branches: usize,
         thickness: f32,
         color: Rgb,
         alpha: f32,
@@ -165,9 +179,11 @@ pub enum LayerKind {
         speed_max: f32,
         sway_px: f32,
         sway_cycles: f32,
+        spin_cycles: f32,
         alpha: f32,
         fade: f32,
         ratio: f32,
+        safe_radius: f32,
     },
     Stars {
         count: usize,
@@ -180,6 +196,8 @@ pub enum LayerKind {
         x_max: f32,
         y_min: f32,
         y_max: f32,
+        center_radius: f32,
+        five_point_ratio: f32,
         alpha: f32,
     },
     Flash {
@@ -517,6 +535,13 @@ fn palette_of(o: &Map<String, Json>, key: &str, def: &[Rgb]) -> Vec<Rgb> {
     }
 }
 
+fn bool_of(o: &Map<String, Json>, key: &str, def: bool) -> bool {
+    match o.get(key) {
+        Some(Json::Bool(b)) => *b,
+        _ => def,
+    }
+}
+
 fn parse_layer(v: &Json) -> Option<Layer> {
     let o = v.as_object()?;
     let ty = o.get("type")?.as_str()?;
@@ -527,150 +552,170 @@ fn parse_layer(v: &Json) -> Option<Layer> {
             count: iclamp(o, "count", 3, 1, 12),
             start_radius: fclamp(o, "start_radius", 90.0, 0.0, 900.0),
             end_radius: fclamp(o, "end_radius", 700.0, 10.0, 2200.0),
-            width: fclamp(o, "width", 2.0, 1.0, 20.0),
+            width: fclamp(o, "width", 2.5, 1.0, 20.0),
             color: color_of(o, "color", GOLD),
-            alpha: fclamp(o, "alpha", 0.45, 0.05, 1.0),
+            alpha: fclamp(o, "alpha", 0.5, 0.05, 1.0),
+            glow: fclamp(o, "glow", 0.4, 0.0, 1.0),
             stagger: fclamp(o, "stagger", 0.08, 0.0, 0.5),
         },
         "cards" => LayerKind::Cards {
-            count: iclamp(o, "count", 18, 1, 200),
+            count: iclamp(o, "count", 16, 1, 200),
             speed_min: fclamp(o, "speed_min", 0.75, 0.1, 4.0),
             speed_max: fclamp(o, "speed_max", 1.4, 0.1, 4.0),
             size: fclamp(o, "size", 64.0, 16.0, 200.0),
             alpha: fclamp(o, "alpha", 0.95, 0.05, 1.0),
             fade: fclamp(o, "fade", 0.55, 0.0, 1.0),
             safe_radius: fclamp(o, "safe_radius", SAFE_RADIUS, 0.0, 800.0),
+            sway_px: fclamp(o, "sway_px", 18.0, 0.0, 120.0),
+            sway_cycles: fclamp(o, "sway_cycles", 1.2, 0.0, 5.0),
+            tilt_deg: fclamp(o, "tilt_deg", 7.0, 0.0, 45.0),
         },
         "coins" => LayerKind::Coins {
-            count: iclamp(o, "count", 24, 1, 200),
+            count: iclamp(o, "count", 20, 1, 200),
             speed_min: fclamp(o, "speed_min", 0.7, 0.1, 4.0),
             speed_max: fclamp(o, "speed_max", 1.4, 0.1, 4.0),
-            size_min: fclamp(o, "size_min", 18.0, 4.0, 120.0),
-            size_max: fclamp(o, "size_max", 30.0, 4.0, 120.0),
+            size_min: fclamp(o, "size_min", 20.0, 4.0, 120.0),
+            size_max: fclamp(o, "size_max", 32.0, 4.0, 120.0),
             alpha: fclamp(o, "alpha", 1.0, 0.05, 1.0),
             fade: fclamp(o, "fade", 0.5, 0.0, 1.0),
             safe_radius: fclamp(o, "safe_radius", SAFE_RADIUS, 0.0, 800.0),
+            spin_cycles: fclamp(o, "spin_cycles", 1.6, 0.0, 6.0),
+            sway_px: fclamp(o, "sway_px", 14.0, 0.0, 120.0),
+            sway_cycles: fclamp(o, "sway_cycles", 1.1, 0.0, 5.0),
+            tilt_deg: fclamp(o, "tilt_deg", 8.0, 0.0, 45.0),
         },
         "sparks" => LayerKind::Sparks {
-            count: iclamp(o, "count", 64, 1, 400),
+            count: iclamp(o, "count", 56, 1, 400),
             origin_x: fclamp(o, "origin_x", 0.5, 0.0, 1.0),
             origin_y: fclamp(o, "origin_y", 0.5, 0.0, 1.0),
+            start_radius: fclamp(o, "start_radius", 140.0, 0.0, 900.0),
             angle_min: fclamp(o, "angle_min", 0.0, -360.0, 360.0),
             angle_max: fclamp(o, "angle_max", 360.0, -360.0, 720.0),
-            speed_min: fclamp(o, "speed_min", 300.0, 0.0, 4000.0),
-            speed_max: fclamp(o, "speed_max", 1000.0, 0.0, 4000.0),
-            gravity: fclamp(o, "gravity", 800.0, -3000.0, 4000.0),
-            size_min: fclamp(o, "size_min", 3.0, 1.0, 40.0),
-            size_max: fclamp(o, "size_max", 8.0, 1.0, 60.0),
-            color: color_of(o, "color", Rgb { r: 1.0, g: 0.847, b: 0.4 }),
+            speed_min: fclamp(o, "speed_min", 480.0, 0.0, 4000.0),
+            speed_max: fclamp(o, "speed_max", 1080.0, 0.0, 4000.0),
+            gravity: fclamp(o, "gravity", 560.0, -3000.0, 4000.0),
+            size_min: fclamp(o, "size_min", 4.0, 1.0, 40.0),
+            size_max: fclamp(o, "size_max", 9.0, 1.0, 60.0),
+            trail_length: fclamp(o, "trail_length", 72.0, 0.0, 300.0),
+            color: color_of(o, "color", Rgb { r: 1.0, g: 0.812, b: 0.4 }),
             alpha: fclamp(o, "alpha", 1.0, 0.05, 1.0),
-            life_ms: fclamp(o, "life_ms", 1000.0, 50.0, 5000.0),
-            spawn_ms: fclamp(o, "spawn_ms", 120.0, 0.0, 5000.0),
+            life_ms: fclamp(o, "life_ms", 950.0, 50.0, 5000.0),
+            spawn_ms: fclamp(o, "spawn_ms", 140.0, 0.0, 5000.0),
         },
         "fireworks" => LayerKind::Fireworks {
             bursts: iclamp(o, "bursts", 4, 1, 16),
-            particles: iclamp(o, "particles", 30, 1, 160),
+            particles: iclamp(o, "particles", 24, 1, 160),
             burst_delay_ms: fclamp(o, "burst_delay_ms", 300.0, 20.0, 2000.0),
             colors: palette_of(
                 o,
                 "colors",
                 &[
-                    Rgb { r: 1.0, g: 0.847, b: 0.4 },
-                    Rgb { r: 1.0, g: 0.42, b: 0.42 },
-                    Rgb { r: 0.4, g: 0.8, b: 1.0 },
-                    Rgb { r: 0.533, g: 0.878, b: 0.541 },
+                    Rgb { r: 1.0, g: 0.82, b: 0.4 },
+                    Rgb { r: 1.0, g: 0.365, b: 0.365 },
+                    Rgb { r: 0.357, g: 0.784, b: 0.961 },
+                    Rgb { r: 0.388, g: 0.839, b: 0.545 },
+                    Rgb { r: 0.78, g: 0.573, b: 1.0 },
                 ],
             ),
-            x_min: fclamp(o, "x_min", 0.2, 0.0, 1.0),
-            x_max: fclamp(o, "x_max", 0.8, 0.0, 1.0),
-            y_min: fclamp(o, "y_min", 0.16, 0.0, 1.0),
-            y_max: fclamp(o, "y_max", 0.48, 0.0, 1.0),
-            speed_min: fclamp(o, "speed_min", 220.0, 0.0, 2000.0),
-            speed_max: fclamp(o, "speed_max", 620.0, 0.0, 2000.0),
+            x_min: fclamp(o, "x_min", 0.18, 0.0, 1.0),
+            x_max: fclamp(o, "x_max", 0.82, 0.0, 1.0),
+            y_min: fclamp(o, "y_min", 0.14, 0.0, 1.0),
+            y_max: fclamp(o, "y_max", 0.46, 0.0, 1.0),
+            speed_min: fclamp(o, "speed_min", 260.0, 0.0, 2000.0),
+            speed_max: fclamp(o, "speed_max", 700.0, 0.0, 2000.0),
+            inner_ratio: fclamp(o, "inner_ratio", 0.55, 0.2, 1.0),
             gravity: fclamp(o, "gravity", 320.0, -1000.0, 3000.0),
-            size_min: fclamp(o, "size_min", 3.0, 1.0, 40.0),
-            size_max: fclamp(o, "size_max", 7.0, 1.0, 60.0),
+            size_min: fclamp(o, "size_min", 4.0, 1.0, 40.0),
+            size_max: fclamp(o, "size_max", 9.0, 1.0, 60.0),
+            trail_length: fclamp(o, "trail_length", 42.0, 0.0, 200.0),
+            flash_size: fclamp(o, "flash_size", 200.0, 20.0, 600.0),
             alpha: fclamp(o, "alpha", 1.0, 0.05, 1.0),
             life_ms: fclamp(o, "life_ms", 1300.0, 100.0, 5000.0),
         },
         "meteors" => LayerKind::Meteors {
-            count: iclamp(o, "count", 14, 1, 100),
+            count: iclamp(o, "count", 10, 1, 100),
+            side_spawn: bool_of(o, "side_spawn", true),
             angle_deg: fclamp(o, "angle_deg", 32.0, -80.0, 80.0),
             speed_min: fclamp(o, "speed_min", 950.0, 50.0, 5000.0),
             speed_max: fclamp(o, "speed_max", 1500.0, 50.0, 5000.0),
-            length: fclamp(o, "length", 180.0, 0.0, 800.0),
-            thickness: fclamp(o, "thickness", 6.0, 1.0, 30.0),
-            color: color_of(o, "color", Rgb { r: 1.0, g: 0.847, b: 0.541 }),
+            length: fclamp(o, "length", 240.0, 0.0, 800.0),
+            thickness: fclamp(o, "thickness", 8.0, 1.0, 40.0),
+            color: color_of(o, "color", Rgb { r: 1.0, g: 0.851, b: 0.627 }),
             alpha: fclamp(o, "alpha", 1.0, 0.05, 1.0),
             spawn_ms: fclamp(o, "spawn_ms", 700.0, 0.0, 5000.0),
-            life_ms: fclamp(o, "life_ms", 1500.0, 100.0, 5000.0),
-            trail_dots: iclamp(o, "trail_dots", 6, 2, 16),
+            life_ms: fclamp(o, "life_ms", 1400.0, 100.0, 5000.0),
         },
         "lightning" => LayerKind::Lightning {
             bolts: iclamp(o, "bolts", 2, 1, 8),
             waves: iclamp(o, "waves", 2, 1, 8),
             interval_ms: fclamp(o, "interval_ms", 500.0, 50.0, 2000.0),
             spawn_ms: fclamp(o, "spawn_ms", 250.0, 0.0, 1000.0),
-            life_ms: fclamp(o, "life_ms", 240.0, 40.0, 1500.0),
-            x_min: fclamp(o, "x_min", 0.15, 0.0, 1.0),
-            x_max: fclamp(o, "x_max", 0.85, 0.0, 1.0),
-            y_top: fclamp(o, "y_top", 0.03, 0.0, 1.0),
-            y_bottom: fclamp(o, "y_bottom", 0.72, 0.0, 1.0),
+            life_ms: fclamp(o, "life_ms", 280.0, 40.0, 1500.0),
+            x_min: fclamp(o, "x_min", 0.12, 0.0, 1.0),
+            x_max: fclamp(o, "x_max", 0.88, 0.0, 1.0),
+            y_top: fclamp(o, "y_top", 0.02, 0.0, 1.0),
+            y_bottom: fclamp(o, "y_bottom", 0.66, 0.0, 1.0),
             segments: iclamp(o, "segments", 12, 3, 40),
             jitter: fclamp(o, "jitter", 90.0, 0.0, 400.0),
-            thickness: fclamp(o, "thickness", 6.0, 1.0, 30.0),
-            color: color_of(o, "color", Rgb { r: 0.839, g: 0.925, b: 1.0 }),
-            alpha: fclamp(o, "alpha", 0.95, 0.05, 1.0),
+            branches: iclamp(o, "branches", 2, 0, 4),
+            thickness: fclamp(o, "thickness", 5.0, 1.0, 30.0),
+            color: color_of(o, "color", Rgb { r: 0.749, g: 0.902, b: 1.0 }),
+            alpha: fclamp(o, "alpha", 1.0, 0.05, 1.0),
         },
         "confetti" => LayerKind::Confetti {
-            count: iclamp(o, "count", 80, 1, 400),
+            count: iclamp(o, "count", 60, 1, 400),
             colors: palette_of(
                 o,
                 "colors",
                 &[
                     Rgb { r: 0.949, g: 0.788, b: 0.329 },
-                    Rgb { r: 1.0, g: 0.42, b: 0.42 },
-                    Rgb { r: 0.4, g: 0.8, b: 1.0 },
-                    Rgb { r: 0.533, g: 0.878, b: 0.541 },
-                    Rgb { r: 1.0, g: 0.624, b: 0.953 },
-                    Rgb { r: 1.0, g: 1.0, b: 1.0 },
+                    Rgb { r: 0.910, g: 0.365, b: 0.290 },
+                    Rgb { r: 0.357, g: 0.784, b: 0.961 },
+                    Rgb { r: 0.388, g: 0.839, b: 0.545 },
+                    Rgb { r: 0.725, g: 0.549, b: 1.0 },
+                    Rgb { r: 1.0, g: 0.953, b: 0.839 },
                 ],
             ),
-            size_min: fclamp(o, "size_min", 7.0, 2.0, 60.0),
-            size_max: fclamp(o, "size_max", 16.0, 2.0, 80.0),
+            size_min: fclamp(o, "size_min", 10.0, 2.0, 60.0),
+            size_max: fclamp(o, "size_max", 22.0, 2.0, 80.0),
             speed_min: fclamp(o, "speed_min", 0.55, 0.1, 4.0),
-            speed_max: fclamp(o, "speed_max", 1.1, 0.1, 4.0),
-            sway_px: fclamp(o, "sway_px", 40.0, 0.0, 300.0),
-            sway_cycles: fclamp(o, "sway_cycles", 2.0, 0.0, 10.0),
+            speed_max: fclamp(o, "speed_max", 1.05, 0.1, 4.0),
+            sway_px: fclamp(o, "sway_px", 52.0, 0.0, 300.0),
+            sway_cycles: fclamp(o, "sway_cycles", 1.8, 0.0, 10.0),
+            spin_cycles: fclamp(o, "spin_cycles", 2.4, 0.0, 8.0),
             alpha: fclamp(o, "alpha", 0.95, 0.05, 1.0),
-            fade: fclamp(o, "fade", 0.5, 0.0, 1.0),
-            ratio: fclamp(o, "ratio", 0.55, 0.1, 3.0),
+            fade: fclamp(o, "fade", 0.45, 0.0, 1.0),
+            ratio: fclamp(o, "ratio", 0.6, 0.1, 3.0),
+            safe_radius: fclamp(o, "safe_radius", 250.0, 0.0, 800.0),
         },
         "stars" => LayerKind::Stars {
-            count: iclamp(o, "count", 42, 1, 300),
+            count: iclamp(o, "count", 32, 1, 300),
             colors: palette_of(
                 o,
                 "colors",
                 &[
-                    Rgb { r: 1.0, g: 1.0, b: 1.0 },
-                    Rgb { r: 1.0, g: 0.914, b: 0.659 },
-                    Rgb { r: 0.949, g: 0.788, b: 0.329 },
-                    Rgb { r: 0.812, g: 0.91, b: 1.0 },
+                    Rgb { r: 1.0, g: 0.965, b: 0.863 },
+                    Rgb { r: 1.0, g: 0.878, b: 0.541 },
+                    Rgb { r: 1.0, g: 0.82, b: 0.4 },
+                    Rgb { r: 0.749, g: 0.902, b: 1.0 },
+                    Rgb { r: 0.851, g: 0.769, b: 1.0 },
                 ],
             ),
-            size_min: fclamp(o, "size_min", 5.0, 2.0, 60.0),
-            size_max: fclamp(o, "size_max", 14.0, 2.0, 100.0),
+            size_min: fclamp(o, "size_min", 12.0, 2.0, 80.0),
+            size_max: fclamp(o, "size_max", 28.0, 2.0, 120.0),
             spawn_ms: fclamp(o, "spawn_ms", 900.0, 0.0, 5000.0),
-            life_ms: fclamp(o, "life_ms", 800.0, 50.0, 5000.0),
+            life_ms: fclamp(o, "life_ms", 850.0, 50.0, 5000.0),
             x_min: fclamp(o, "x_min", 0.05, 0.0, 1.0),
             x_max: fclamp(o, "x_max", 0.95, 0.0, 1.0),
             y_min: fclamp(o, "y_min", 0.08, 0.0, 1.0),
-            y_max: fclamp(o, "y_max", 0.85, 0.0, 1.0),
+            y_max: fclamp(o, "y_max", 0.86, 0.0, 1.0),
+            center_radius: fclamp(o, "center_radius", 230.0, 0.0, 800.0),
+            five_point_ratio: fclamp(o, "five_point_ratio", 0.35, 0.0, 1.0),
             alpha: fclamp(o, "alpha", 1.0, 0.05, 1.0),
         },
         "flash" => LayerKind::Flash {
-            color: color_of(o, "color", Rgb { r: 1.0, g: 1.0, b: 1.0 }),
-            alpha: fclamp(o, "alpha", 0.35, 0.02, 1.0),
+            color: color_of(o, "color", Rgb { r: 1.0, g: 0.949, b: 0.8 }),
+            alpha: fclamp(o, "alpha", 0.28, 0.02, 1.0),
             fade_p: fclamp(o, "fade_p", 0.4, 0.05, 1.0),
         },
         _ => return None,
@@ -744,27 +789,9 @@ fn share_count(count: usize, share: f32, min: usize) -> usize {
     ((count as f32 * share).round() as usize).max(min)
 }
 
-fn dot(key: String, x: f32, y: f32, radius: f32, c: Rgb, alpha: f32) -> El {
-    let a = alpha.clamp(0.0, 1.0);
-    let r = radius.max(0.3);
-    el()
-        .key(key)
-        .absolute(x - r, y - r)
-        .w(r * 2.0)
-        .h(r * 2.0)
-        .radius(r)
-        .fill(rgba(c, a))
-}
-
-fn rect(key: String, x: f32, y: f32, w: f32, h: f32, radius: f32, c: Rgb, alpha: f32) -> El {
-    let a = alpha.clamp(0.0, 1.0);
-    el()
-        .key(key)
-        .absolute(x, y)
-        .w(w.max(0.5))
-        .h(h.max(0.5))
-        .radius(radius.max(0.0))
-        .fill(rgba(c, a))
+fn lighten(c: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    Rgb { r: c.r + (1.0 - c.r) * t, g: c.g + (1.0 - c.g) * t, b: c.b + (1.0 - c.b) * t }
 }
 
 fn palette_color(palette: &[Rgb], r: f32) -> Rgb {
@@ -773,6 +800,221 @@ fn palette_color(palette: &[Rgb], r: f32) -> Rgb {
     }
     let idx = ((r * palette.len() as f32).floor() as isize).rem_euclid(palette.len() as isize) as usize;
     palette[idx]
+}
+
+// ---- процедурные спрайты (белые маски, цвет через pixels_tint) --------------------
+
+fn make_pixels(w: usize, h: usize, f: impl Fn(f32, f32) -> f32) -> Pixels {
+    let mut data = vec![255u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let v = (y as f32 + 0.5) / h as f32;
+            let a = f(u, v).clamp(0.0, 1.0);
+            data[(y * w + x) * 4 + 3] = (a * 255.0).round() as u8;
+        }
+    }
+    Pixels::from_rgba(w as u32, h as u32, data)
+}
+
+static SPR_GLOW: OnceLock<Pixels> = OnceLock::new();
+fn spr_glow() -> &'static Pixels {
+    SPR_GLOW.get_or_init(|| {
+        make_pixels(48, 48, |u, v| {
+            let x = u * 2.0 - 1.0;
+            let y = v * 2.0 - 1.0;
+            let r = (x * x + y * y).sqrt();
+            (1.0 - r).max(0.0).powf(2.2)
+        })
+    })
+}
+
+static SPR_STAR4: OnceLock<Pixels> = OnceLock::new();
+fn spr_star4() -> &'static Pixels {
+    SPR_STAR4.get_or_init(|| {
+        make_pixels(64, 64, |u, v| {
+            let x = u * 2.0 - 1.0;
+            let y = v * 2.0 - 1.0;
+            let r2 = x * x + y * y;
+            let core = (-r2 / 0.02).exp();
+            let rx = (1.0 - x.abs()).max(0.0).powf(2.0) * (1.0 - y.abs() * 12.0).max(0.0).powf(1.3);
+            let ry = (1.0 - y.abs()).max(0.0).powf(2.0) * (1.0 - x.abs() * 12.0).max(0.0).powf(1.3);
+            core * 0.95 + 0.9 * rx.max(ry)
+        })
+    })
+}
+
+fn star5_poly() -> [(f32, f32); 10] {
+    let mut p = [(0.0f32, 0.0f32); 10];
+    for (i, slot) in p.iter_mut().enumerate() {
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        let r = if i % 2 == 0 { 0.82 } else { 0.82 * 0.42 };
+        *slot = (a.cos() * r, a.sin() * r);
+    }
+    p
+}
+
+fn point_in_star5(px: f32, py: f32, poly: &[(f32, f32); 10]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+static SPR_STAR5: OnceLock<Pixels> = OnceLock::new();
+fn spr_star5() -> &'static Pixels {
+    SPR_STAR5.get_or_init(|| {
+        let poly = star5_poly();
+        make_pixels(64, 64, |u, v| {
+            let mut cov = 0.0f32;
+            for sy in 0..3 {
+                for sx in 0..3 {
+                    let x = ((u * 64.0 + (sx as f32 + 0.5) / 3.0) / 64.0) * 2.0 - 1.0;
+                    let y = ((v * 64.0 + (sy as f32 + 0.5) / 3.0) / 64.0) * 2.0 - 1.0;
+                    if point_in_star5(x, y, &poly) {
+                        cov += 1.0 / 9.0;
+                    }
+                }
+            }
+            let x = u * 2.0 - 1.0;
+            let y = v * 2.0 - 1.0;
+            let r = (x * x + y * y).sqrt();
+            let halo = (1.0 - r).max(0.0).powf(2.2) * 0.36;
+            (cov + halo).min(1.0)
+        })
+    })
+}
+
+static SPR_PAPER: OnceLock<Pixels> = OnceLock::new();
+fn spr_paper() -> &'static Pixels {
+    SPR_PAPER.get_or_init(|| {
+        make_pixels(32, 24, |u, v| {
+            let px = u * 32.0;
+            let py = v * 24.0;
+            let (cx, cy, rr) = (16.0f32, 12.0f32, 4.0f32);
+            let qx = (px - cx).abs() - (cx - rr);
+            let qy = (py - cy).abs() - (cy - rr);
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rr;
+            (0.5 - d).clamp(0.0, 1.0)
+        })
+    })
+}
+
+static SPR_TAIL: OnceLock<Pixels> = OnceLock::new();
+fn spr_tail() -> &'static Pixels {
+    SPR_TAIL.get_or_init(|| {
+        make_pixels(128, 24, |u, v| {
+            let vy = v * 2.0 - 1.0;
+            let half = 0.16 + 0.84 * u;
+            let q = (vy.abs() / half).min(1.0);
+            u.powf(2.0) * (1.0 - q).powf(1.5)
+        })
+    })
+}
+
+fn sprite(key: String, x: f32, y: f32, w: f32, h: f32, tex: &'static Pixels, c: Rgb, alpha: f32) -> El {
+    el().key(key)
+        .absolute(x, y)
+        .w(w.max(0.5))
+        .h(h.max(0.5))
+        .pixels(tex)
+        .pixels_tint(rgba(c, alpha))
+}
+
+fn glow_el(key: String, x: f32, y: f32, r: f32, c: Rgb, alpha: f32) -> El {
+    sprite(key, x - r, y - r, r * 2.0, r * 2.0, spr_glow(), c, alpha)
+}
+
+fn push_ring(out: &mut Vec<El>, key: String, diameter: f32, width: f32, c: Rgb, alpha: f32, glow: f32) {
+    let mut stack = col().w(diameter).h(diameter).items_center().justify_center();
+    if glow > 0.0 {
+        stack = stack.child(
+            el().w(diameter).h(diameter).radius(diameter / 2.0)
+                .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+                .border_sides([width * 4.4; 4], rgba(c, alpha * glow * 0.85)),
+        );
+    }
+    stack = stack
+        .child(
+            el().w(diameter).h(diameter).radius(diameter / 2.0)
+                .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+                .border_sides([width; 4], rgba(c, alpha)),
+        )
+        .child(
+            el().w(diameter).h(diameter).radius(diameter / 2.0)
+                .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+                .border_sides([(width * 0.38).max(0.7); 4], rgba(lighten(c, 0.65), alpha * 0.75)),
+        );
+    out.push(
+        col().key(key).absolute(0.0, 0.0).w_full().h_full().items_center().justify_center().child(stack),
+    );
+}
+
+fn paper_el(key: String, cx: f32, cy: f32, w: f32, h: f32, angle: f32, sx: f32, c: Rgb, alpha: f32) -> El {
+    let dw = (w * sx).max(1.0);
+    el().key(key)
+        .absolute(cx - dw / 2.0, cy - h / 2.0)
+        .w(dw)
+        .h(h.max(0.5))
+        .pixels(spr_paper())
+        .pixels_tint(rgba(c, alpha))
+        .rotate(angle)
+}
+
+fn push_bolt_segment(out: &mut Vec<El>, key: String, x1: f32, y1: f32, x2: f32, y2: f32, thick: f32, c: Rgb, alpha: f32) {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 0.01 || alpha <= 0.004 {
+        return;
+    }
+    let angle = dy.atan2(dx);
+    let mx = (x1 + x2) / 2.0;
+    let my = (y1 + y2) / 2.0;
+    let glow_h = thick * 3.8;
+    out.push(
+        el().key(format!("{key}-g"))
+            .absolute(mx - len / 2.0, my - glow_h / 2.0)
+            .w(len)
+            .h(glow_h)
+            .radius(glow_h / 2.0)
+            .fill(rgba(c, alpha * 0.22))
+            .rotate(angle),
+    );
+    out.push(
+        el().key(format!("{key}-w"))
+            .absolute(mx - len / 2.0, my - thick * 0.9)
+            .w(len)
+            .h(thick * 1.8)
+            .radius(thick * 0.9)
+            .fill(rgba(c, alpha * 0.65))
+            .rotate(angle),
+    );
+    out.push(
+        el().key(format!("{key}-c"))
+            .absolute(mx - len / 2.0, my - thick / 2.0)
+            .w(len)
+            .h(thick.max(0.8))
+            .radius(thick / 2.0)
+            .fill(rgba(lighten(c, 0.78), alpha))
+            .rotate(angle),
+    );
+}
+
+fn sprite_star4(key: String, x: f32, y: f32, size: f32, c: Rgb, alpha: f32) -> El {
+    sprite(key, x - size / 2.0, y - size / 2.0, size, size, spr_star4(), c, alpha)
+}
+
+fn sprite_star5(key: String, x: f32, y: f32, size: f32, c: Rgb, alpha: f32) -> El {
+    sprite(key, x - size * 1.12 / 2.0, y - size * 1.12 / 2.0, size * 1.12, size * 1.12, spr_star5(), c, alpha)
 }
 
 // =====================================================================================
@@ -957,8 +1199,10 @@ fn effect_elements(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: f32, h: f32, seed: u32, prefix: &str, share: f32) {
+    let tau = std::f32::consts::TAU;
+    let pi = std::f32::consts::PI;
     match kind {
-        LayerKind::Rings { count, start_radius, end_radius, width, color, alpha, stagger } => {
+        LayerKind::Rings { count, start_radius, end_radius, width, color, alpha, glow, stagger } => {
             for i in 0..*count {
                 let off = i as f32 * *stagger;
                 let denom = (1.0 - off).max(0.15);
@@ -969,35 +1213,22 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                     continue;
                 }
                 let diameter = (radius * 2.0).max(1.0);
-                out.push(
-                    col()
-                        .key(format!("fx-{prefix}-ring-{i}"))
-                        .absolute(0.0, 0.0)
-                        .w_full()
-                        .h_full()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            el()
-                                .w(diameter)
-                                .h(diameter)
-                                .radius(diameter / 2.0)
-                                .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
-                                .border_sides([*width; 4], rgba(*color, a)),
-                        ),
-                );
+                push_ring(out, format!("fx-{prefix}-ring-{i}"), diameter, *width, *color, a, *glow);
             }
         }
-        LayerKind::Cards { count, speed_min, speed_max, size, alpha, fade, safe_radius } => {
+        LayerKind::Cards { count, speed_min, speed_max, size, alpha, fade, safe_radius, sway_px, sway_cycles, tilt_deg } => {
             let n = share_count(*count, share, 4);
             for i in 0..n {
                 let iu = i as u32;
-                let r1 = rnd(seed, iu * 4 + 1);
-                let r2 = rnd(seed, iu * 4 + 2);
-                let r3 = rnd(seed, iu * 4 + 3);
+                let r1 = rnd(seed, iu * 6 + 1);
+                let r2 = rnd(seed, iu * 6 + 2);
+                let r4 = rnd(seed, iu * 6 + 4);
+                let r5 = rnd(seed, iu * 6 + 5);
+                let r6 = rnd(seed, iu * 6 + 6);
                 let speed = speed_min + r2 * (speed_max - speed_min);
-                let phase = fract(p * speed + r3);
-                let x = 10.0 + r1 * (w - size - 26.0);
+                let phase = fract(p * speed + r4);
+                let theta = (p * sway_cycles + r5) * tau;
+                let x = 10.0 + r1 * (w - size - 26.0) + theta.sin() * sway_px;
                 let y = -size * 2.5 + phase * (h + size * 5.0);
                 let dx = x + size / 2.0 - w / 2.0;
                 let dy = y + size / 2.0 - h / 2.0;
@@ -1008,30 +1239,34 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 if a <= 0.004 {
                     continue;
                 }
+                let angle = (theta + 0.9 + r6 * 1.4).sin() * tilt_deg.to_radians();
                 out.push(
-                    el()
-                        .key(format!("fx-{prefix}-card-{i}"))
+                    el().key(format!("fx-{prefix}-card-{i}"))
                         .absolute(x, y)
                         .w(*size)
                         .h(*size)
                         .radius((size * 0.1).clamp(2.0, 10.0))
                         .pixels(crate::assets::card())
-                        .opacity(a),
+                        .opacity(a)
+                        .rotate(angle),
                 );
             }
         }
-        LayerKind::Coins { count, speed_min, speed_max, size_min, size_max, alpha, fade, safe_radius } => {
+        LayerKind::Coins { count, speed_min, speed_max, size_min, size_max, alpha, fade, safe_radius, spin_cycles, sway_px, sway_cycles, tilt_deg } => {
             let n = share_count(*count, share, 5);
             for i in 0..n {
                 let iu = i as u32;
-                let r1 = rnd(seed, iu * 5 + 1);
-                let r2 = rnd(seed, iu * 5 + 2);
-                let r3 = rnd(seed, iu * 5 + 3);
-                let r4 = rnd(seed, iu * 5 + 4);
+                let r1 = rnd(seed, iu * 7 + 1);
+                let r2 = rnd(seed, iu * 7 + 2);
+                let r3 = rnd(seed, iu * 7 + 3);
+                let r4 = rnd(seed, iu * 7 + 4);
+                let r5 = rnd(seed, iu * 7 + 5);
+                let r6 = rnd(seed, iu * 7 + 6);
                 let size = size_min + r3 * (size_max - size_min);
                 let speed = speed_min + r2 * (speed_max - speed_min);
                 let phase = fract(p * speed + r4);
-                let x = 10.0 + r1 * (w - size - 20.0);
+                let theta = (p * sway_cycles + r5) * tau;
+                let x = 10.0 + r1 * (w - size - 20.0) + theta.sin() * sway_px;
                 let y = -80.0 + phase * (h + 160.0);
                 let dx = x + size / 2.0 - w / 2.0;
                 let dy = y + size / 2.0 - h / 2.0;
@@ -1042,42 +1277,34 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 if a <= 0.004 {
                     continue;
                 }
+                let spin = (p * spin_cycles + r6) * tau;
+                let sx = 0.28 + 0.72 * spin.cos().abs();
+                let angle = (theta + 0.4).sin() * tilt_deg.to_radians();
+                let dw = (size * sx).max(1.0);
+                let cx = x + size / 2.0;
                 out.push(
-                    el()
-                        .key(format!("fx-{prefix}-coin-{i}"))
-                        .absolute(x, y)
-                        .w(size)
+                    el().key(format!("fx-{prefix}-coin-{i}"))
+                        .absolute(cx - dw / 2.0, y)
+                        .w(dw)
                         .h(size)
                         .pixels(crate::assets::gold())
-                        .opacity(a),
+                        .opacity(a)
+                        .rotate(angle),
                 );
             }
         }
-        LayerKind::Sparks {
-            count,
-            origin_x,
-            origin_y,
-            angle_min,
-            angle_max,
-            speed_min,
-            speed_max,
-            gravity,
-            size_min,
-            size_max,
-            color,
-            alpha,
-            life_ms,
-            spawn_ms,
-        } => {
+        LayerKind::Sparks { count, origin_x, origin_y, start_radius, angle_min, angle_max, speed_min, speed_max, gravity, size_min, size_max, trail_length, color, alpha, life_ms, spawn_ms } => {
             let n = share_count(*count, share, 1);
             let ox = origin_x * w;
             let oy = origin_y * h;
+            let hot = lighten(*color, 0.55);
             for i in 0..n {
                 let iu = i as u32;
                 let r1 = rnd(seed, iu * 6 + 1);
                 let r2 = rnd(seed, iu * 6 + 2);
                 let r3 = rnd(seed, iu * 6 + 3);
                 let r4 = rnd(seed, iu * 6 + 4);
+                let r5 = rnd(seed, iu * 6 + 5);
                 let start = r1 * spawn_ms;
                 let dt = local_ms as f32 - start;
                 if dt < 0.0 || dt >= *life_ms {
@@ -1086,30 +1313,41 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 let sec = dt / 1000.0;
                 let ang = (angle_min + r2 * (angle_max - angle_min)).to_radians();
                 let v = speed_min + r3 * (speed_max - speed_min);
-                let x = ox + ang.cos() * v * sec;
-                let y = oy + ang.sin() * v * sec + 0.5 * gravity * sec * sec;
+                let dist = start_radius + v * sec;
+                let x = ox + ang.cos() * dist;
+                let y = oy + ang.sin() * dist + 0.5 * gravity * sec * sec;
+                let vx = ang.cos() * v;
+                let vy = ang.sin() * v + gravity * sec;
+                let sp = (vx * vx + vy * vy).sqrt().max(1.0);
                 let size = size_min + r4 * (size_max - size_min);
-                let a = ((1.0 - dt / life_ms) * alpha).clamp(0.0, 1.0);
-                out.push(dot(format!("fx-{prefix}-spark-{i}"), x, y, size / 2.0, *color, a));
+                let fade = (1.0 - dt / life_ms).clamp(0.0, 1.0);
+                let twinkle = 0.78 + 0.22 * (dt * 0.05 + r5 * tau).sin();
+                let a = (fade * alpha * twinkle).clamp(0.0, 1.0);
+                if a <= 0.004 {
+                    continue;
+                }
+                let trail = trail_length * (0.4 + 0.6 * fade);
+                if trail > 1.0 {
+                    for q in 1..=2 {
+                        let f = (q as f32 / 2.0) * trail;
+                        let ta = a * (0.44 - 0.17 * q as f32);
+                        if ta > 0.004 {
+                            let tr = size * (1.7 - 0.45 * q as f32);
+                            out.push(glow_el(
+                                format!("fx-{prefix}-spark-{i}-t{q}"),
+                                x - vx / sp * f,
+                                y - vy / sp * f,
+                                tr,
+                                *color,
+                                ta,
+                            ));
+                        }
+                    }
+                }
+                out.push(glow_el(format!("fx-{prefix}-spark-{i}"), x, y, size * 2.2, hot, a));
             }
         }
-        LayerKind::Fireworks {
-            bursts,
-            particles,
-            burst_delay_ms,
-            colors,
-            x_min,
-            x_max,
-            y_min,
-            y_max,
-            speed_min,
-            speed_max,
-            gravity,
-            size_min,
-            size_max,
-            alpha,
-            life_ms,
-        } => {
+        LayerKind::Fireworks { bursts, particles, burst_delay_ms, colors, x_min, x_max, y_min, y_max, speed_min, speed_max, inner_ratio, gravity, size_min, size_max, trail_length, flash_size, alpha, life_ms } => {
             let per = share_count(*particles, share, 1);
             for b in 0..*bursts {
                 let start = b as f32 * burst_delay_ms;
@@ -1122,45 +1360,79 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 let cx = (x_min + rnd(seed, base + 1) * (x_max - x_min)) * w;
                 let cy = (y_min + rnd(seed, base + 2) * (y_max - y_min)) * h;
                 let color = palette_color(colors, rnd(seed, base + 3));
+                let hot = lighten(color, 0.35);
+                let flash_p = (age / 220.0).clamp(0.0, 1.0);
+                if flash_p < 1.0 {
+                    let fa = (alpha * (1.0 - flash_p) * (1.0 - flash_p) * 0.85).clamp(0.0, 1.0);
+                    if fa > 0.004 {
+                        out.push(glow_el(
+                            format!("fx-{prefix}-fw-flash-{b}"),
+                            cx,
+                            cy,
+                            flash_size * (0.7 + 0.3 * (1.0 - flash_p)),
+                            hot,
+                            fa,
+                        ));
+                    }
+                }
                 let sec = age / 1000.0;
+                let life_fade = (1.0 - age / life_ms).clamp(0.0, 1.0);
                 for k in 0..per {
                     let ib = bu * 100_003 + (k as u32) * 5 + 11;
                     let r1 = rnd(seed, ib);
                     let r2 = rnd(seed, ib + 1);
                     let r3 = rnd(seed, ib + 2);
                     let r4 = rnd(seed, ib + 3);
-                    let ang = r1 * TAU;
-                    let v = speed_min + r2 * (speed_max - speed_min);
+                    let r5 = rnd(seed, ib + 4);
+                    let ang = r1 * tau;
+                    let mut v = speed_min + r2 * (speed_max - speed_min);
+                    if k % 5 < 2 {
+                        v *= inner_ratio;
+                    }
                     let x = cx + ang.cos() * v * sec;
                     let y = cy + ang.sin() * v * sec + 0.5 * gravity * sec * sec;
+                    let vx = ang.cos() * v;
+                    let vy = ang.sin() * v + gravity * sec;
+                    let sp = (vx * vx + vy * vy).sqrt().max(1.0);
                     let size = size_min + r3 * (size_max - size_min);
-                    let a = ((1.0 - age / life_ms) * alpha).clamp(0.0, 1.0) * (0.75 + 0.25 * r4);
-                    out.push(dot(format!("fx-{prefix}-fw-{b}-{k}"), x, y, size / 2.0, color, a));
+                    let twinkle = 0.62 + 0.38 * (age * 0.035 + r4 * tau).sin();
+                    let a = (life_fade * alpha * twinkle).clamp(0.0, 1.0);
+                    if a <= 0.004 {
+                        continue;
+                    }
+                    let trail = trail_length * (0.4 + 0.6 * life_fade);
+                    if trail > 1.0 {
+                        let ta = (a * 0.45 * (0.7 + 0.3 * r5)).clamp(0.0, 1.0);
+                        if ta > 0.004 {
+                            out.push(glow_el(
+                                format!("fx-{prefix}-fw-{b}-{k}-t"),
+                                x - vx / sp * trail,
+                                y - vy / sp * trail,
+                                size * 1.5,
+                                color,
+                                ta,
+                            ));
+                        }
+                    }
+                    out.push(glow_el(format!("fx-{prefix}-fw-{b}-{k}"), x, y, size * 2.1, hot, a));
                 }
             }
         }
-        LayerKind::Meteors {
-            count,
-            angle_deg,
-            speed_min,
-            speed_max,
-            length,
-            thickness,
-            color,
-            alpha,
-            spawn_ms,
-            life_ms,
-            trail_dots,
-        } => {
+        LayerKind::Meteors { count, side_spawn, angle_deg, speed_min, speed_max, length, thickness, color, alpha, spawn_ms, life_ms } => {
             let n = share_count(*count, share, 1);
             let a = angle_deg.to_radians();
-            let (dx, dy) = (a.sin(), a.cos());
             for i in 0..n {
                 let iu = i as u32;
-                let r1 = rnd(seed, iu * 6 + 1);
-                let r2 = rnd(seed, iu * 6 + 2);
-                let r3 = rnd(seed, iu * 6 + 3);
-                let r5 = rnd(seed, iu * 6 + 5);
+                let r1 = rnd(seed, iu * 7 + 1);
+                let r2 = rnd(seed, iu * 7 + 2);
+                let r3 = rnd(seed, iu * 7 + 3);
+                let r4 = rnd(seed, iu * 7 + 4);
+                let r5 = rnd(seed, iu * 7 + 5);
+                let r6 = rnd(seed, iu * 7 + 6);
+                let r7 = rnd(seed, iu * 7 + 7);
+                let sign = if *side_spawn { if i % 2 == 0 { 1.0 } else { -1.0 } } else { 1.0 };
+                let ang = if *side_spawn { a * sign } else { a };
+                let (dx, dy) = (ang.sin(), ang.cos());
                 let start = r1 * spawn_ms;
                 let dt = local_ms as f32 - start;
                 if dt < 0.0 || dt >= *life_ms {
@@ -1168,41 +1440,56 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 }
                 let sec = dt / 1000.0;
                 let v = speed_min + r2 * (speed_max - speed_min);
-                let x0 = r3 * (w + 0.6 * w) - 0.3 * w;
-                let y0 = -length - 20.0;
+                let x0 = if *side_spawn {
+                    if sign > 0.0 { -0.08 + r3 * 0.44 } else { 0.64 + r3 * 0.44 }
+                } else {
+                    -0.15 + r3 * 1.3
+                } * w;
+                let y0 = -30.0 - r4 * length * 0.5;
                 let x = x0 + dx * v * sec;
                 let y = y0 + dy * v * sec;
                 if x < -length || x > w + length || y > h + length {
                     continue;
                 }
-                let dots = (*trail_dots).max(2);
-                let life_a = (1.0 - dt / life_ms).clamp(0.0, 1.0);
-                for q in 0..dots {
-                    let f = q as f32 / (dots - 1) as f32;
-                    let px = x - dx * f * length;
-                    let py = y - dy * f * length;
-                    let size = thickness * (1.0 - 0.65 * f);
-                    let al = (life_a * (1.0 - 0.75 * f) * alpha).clamp(0.0, 1.0) * (0.7 + 0.3 * r5);
-                    out.push(dot(format!("fx-{prefix}-meteor-{i}-{q}"), px, py, size / 2.0, *color, al));
+                let life_fade = (1.0 - dt / life_ms).clamp(0.0, 1.0);
+                let tail_len = length * (0.75 + 0.25 * r5);
+                let head = thickness * (0.85 + 0.35 * r6);
+                let al = (life_fade * alpha).clamp(0.0, 1.0);
+                if al <= 0.004 {
+                    continue;
                 }
+                let bx = x - dx * tail_len;
+                let by = y - dy * tail_len;
+                let _ = (bx, by);
+                if tail_len > 0.5 {
+                    let mx = x - dx * tail_len / 2.0;
+                    let my = y - dy * tail_len / 2.0;
+                    let th = (head * 2.6).max(0.5);
+                    out.push(
+                        el().key(format!("fx-{prefix}-meteor-{i}-tail"))
+                            .absolute(mx - tail_len / 2.0, my - th / 2.0)
+                            .w(tail_len)
+                            .h(th)
+                            .pixels(spr_tail())
+                            .pixels_tint(rgba(*color, (al * 0.92).clamp(0.0, 1.0)))
+                            .rotate(dy.atan2(dx)),
+                    );
+                }
+                let dust_a = (al * 0.55).clamp(0.0, 1.0);
+                if dust_a > 0.004 {
+                    let dl = tail_len * 0.42;
+                    let px = x - dx * dl + (r7 - 0.5) * head * 1.5;
+                    let py = y - dy * dl;
+                    out.push(glow_el(format!("fx-{prefix}-meteor-{i}-dust"), px, py, head * 0.75, *color, dust_a));
+                }
+                let ga = (al * 0.9).clamp(0.0, 1.0);
+                if ga > 0.004 {
+                    out.push(glow_el(format!("fx-{prefix}-meteor-{i}-glow"), x, y, head * 3.3, *color, ga));
+                }
+                out.push(glow_el(format!("fx-{prefix}-meteor-{i}-core"), x, y, head * 1.25, lighten(*color, 0.78), al));
             }
         }
-        LayerKind::Lightning {
-            bolts,
-            waves,
-            interval_ms,
-            spawn_ms,
-            life_ms,
-            x_min,
-            x_max,
-            y_top,
-            y_bottom,
-            segments,
-            jitter,
-            thickness,
-            color,
-            alpha,
-        } => {
+        LayerKind::Lightning { bolts, waves, interval_ms, spawn_ms, life_ms, x_min, x_max, y_top, y_bottom, segments, jitter, branches, thickness, color, alpha } => {
             let n = (*segments).max(3);
             for wi in 0..*waves {
                 let wave_start = wi as f32 * interval_ms;
@@ -1210,59 +1497,82 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                     let idx = (wi as u32) * 1000 + (bi as u32) * 37;
                     let r1 = rnd(seed, idx + 1);
                     let r2 = rnd(seed, idx + 2);
+                    let r3 = rnd(seed, idx + 3);
                     let start = wave_start + r1 * spawn_ms;
                     let dt = local_ms as f32 - start;
                     if dt < 0.0 || dt >= *life_ms {
                         continue;
                     }
                     let phase = dt / life_ms;
+                    let flicker = if phase < 0.18 {
+                        1.0
+                    } else if phase < 0.36 {
+                        0.35
+                    } else if phase < 0.58 {
+                        0.95
+                    } else {
+                        ((1.0 - phase) / 0.42).clamp(0.0, 1.0)
+                    };
+                    let al = (flicker * alpha).clamp(0.0, 1.0);
+                    if al <= 0.004 {
+                        continue;
+                    }
                     let base_x = (x_min + r2 * (x_max - x_min)) * w;
                     let y0 = y_top * h;
                     let y1 = y_bottom * h;
+                    let slant = (r3 - 0.5) * w * 0.07;
                     let mut verts: Vec<(f32, f32)> = Vec::with_capacity(n + 1);
                     for k in 0..=n {
                         let fr = k as f32 / n as f32;
-                        let env = (std::f32::consts::PI * fr).sin();
-                        let j = (rnd(seed, idx * 53 + (k as u32) * 3 + 5) - 0.5) * 2.0 * jitter * env;
-                        verts.push((base_x + j, y0 + (y1 - y0) * fr));
+                        let env = (pi * fr).sin().max(0.0).powf(0.7);
+                        let jx = (rnd(seed, idx * 53 + (k as u32) * 3 + 5) - 0.5) * 2.0 * jitter * env;
+                        let jy = (rnd(seed, idx * 53 + (k as u32) * 3 + 6) - 0.5) * jitter * 0.3 * env;
+                        verts.push((base_x + slant * fr + jx, y0 + (y1 - y0) * fr + jy));
                     }
-                    let a = ((1.0 - phase) * alpha).clamp(0.0, 1.0);
                     for k in 0..n {
                         let (ax, ay) = verts[k];
                         let (bx, by) = verts[k + 1];
-                        for sub in 0..3 {
-                            let f = sub as f32 / 3.0;
-                            let x = ax + (bx - ax) * f;
-                            let y = ay + (by - ay) * f;
-                            let frac = ((k as f32 + f) / n as f32).clamp(0.0, 1.0);
-                            let beat = (std::f32::consts::PI * frac).sin();
-                            let radius = (thickness / 2.0) * (0.55 + 0.45 * beat);
-                            out.push(dot(
-                                format!("fx-{prefix}-bolt-{wi}-{bi}-{k}-{sub}"),
-                                x,
-                                y,
-                                radius,
-                                *color,
-                                a,
-                            ));
+                        push_bolt_segment(out, format!("fx-{prefix}-bolt-{wi}-{bi}-{k}"), ax, ay, bx, by, *thickness, *color, al);
+                    }
+                    let brs = *branches;
+                    for br in 0..brs {
+                        let bru = br as u32;
+                        let rb1 = rnd(seed, idx * 97 + bru * 29 + 7);
+                        let rb2 = rnd(seed, idx * 97 + bru * 29 + 8);
+                        let rb3 = rnd(seed, idx * 97 + bru * 29 + 9);
+                        let k0 = (2 + (rb1 * ((n as f32 - 4.0).max(1.0))).floor() as usize).min(n - 1);
+                        let (mut bx, mut by) = verts[k0];
+                        let sign = if rb2 < 0.5 { -1.0 } else { 1.0 };
+                        let bseg = 4usize;
+                        let step_y = ((y1 - y0) / n as f32) * 0.72;
+                        for q in 1..=bseg {
+                            let qu = q as u32;
+                            let nx = bx + sign * (8.0 + rb3 * 10.0)
+                                + (rnd(seed, idx * 131 + bru * 17 + qu * 3 + 1) - 0.5) * jitter * 0.55;
+                            let ny = by + step_y
+                                + (rnd(seed, idx * 131 + bru * 17 + qu * 3 + 2) - 0.5) * step_y * 0.4;
+                            let th = thickness * 0.5 * (1.0 - (q as f32 / bseg as f32) * 0.35);
+                            let ba = al * 0.75 * (1.0 - (q as f32 / (bseg as f32 + 1.0)) * 0.45);
+                            push_bolt_segment(out, format!("fx-{prefix}-br-{wi}-{bi}-{br}-{q}"), bx, by, nx, ny, th, *color, ba);
+                            bx = nx;
+                            by = ny;
+                        }
+                    }
+                    if flicker > 0.5 {
+                        let (tx, ty) = verts[n];
+                        let ga = (al * 0.35).clamp(0.0, 1.0);
+                        if ga > 0.004 {
+                            out.push(glow_el(format!("fx-{prefix}-bolt-{wi}-{bi}-tipg"), tx, ty, thickness * 10.0, *color, ga));
+                        }
+                        let ca = (al * 0.7).clamp(0.0, 1.0);
+                        if ca > 0.004 {
+                            out.push(glow_el(format!("fx-{prefix}-bolt-{wi}-{bi}-tip"), tx, ty, thickness * 3.5, lighten(*color, 0.8), ca));
                         }
                     }
                 }
             }
         }
-        LayerKind::Confetti {
-            count,
-            colors,
-            size_min,
-            size_max,
-            speed_min,
-            speed_max,
-            sway_px,
-            sway_cycles,
-            alpha,
-            fade,
-            ratio,
-        } => {
+        LayerKind::Confetti { count, colors, size_min, size_max, speed_min, speed_max, sway_px, sway_cycles, spin_cycles, alpha, fade, ratio, safe_radius } => {
             let n = share_count(*count, share, 2);
             for i in 0..n {
                 let iu = i as u32;
@@ -1272,32 +1582,31 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 let r4 = rnd(seed, iu * 7 + 4);
                 let r5 = rnd(seed, iu * 7 + 5);
                 let r6 = rnd(seed, iu * 7 + 6);
+                let r7 = rnd(seed, iu * 7 + 7);
                 let size = size_min + r3 * (size_max - size_min);
+                let ph = (size * ratio).max(2.0);
                 let speed = speed_min + r2 * (speed_max - speed_min);
                 let phase = fract(p * speed + r4);
-                let sway = ((p * sway_cycles + r5) * TAU).sin() * sway_px;
-                let x = 10.0 + r1 * (w - size - 20.0) + sway;
-                let y = -30.0 + phase * (h + 60.0);
-                let sw = size;
-                let sh = (size * ratio).max(2.0);
-                let color = palette_color(colors, r6);
-                let a = ((1.0 - p * fade) * alpha).clamp(0.0, 1.0);
-                out.push(rect(format!("fx-{prefix}-conf-{i}"), x, y, sw, sh, (sw / 4.0).min(2.0), color, a));
+                let theta = (p * sway_cycles + r5) * tau;
+                let x = 10.0 + r1 * (w - size - 20.0) + theta.sin() * sway_px;
+                let y = -40.0 + phase * (h + 80.0);
+                let dx = x + size / 2.0 - w / 2.0;
+                let dy = y + ph / 2.0 - h / 2.0;
+                if (dx * dx + dy * dy).sqrt() < *safe_radius {
+                    continue;
+                }
+                let spin = (p * spin_cycles + r6) * tau;
+                let sx = 0.22 + 0.78 * (spin * 2.0).cos().abs();
+                let angle = spin * 0.35 + (theta + 1.1).sin() * 0.55;
+                let color = palette_color(colors, r7);
+                let al = ((1.0 - p * fade) * alpha).clamp(0.0, 1.0);
+                if al <= 0.004 {
+                    continue;
+                }
+                out.push(paper_el(format!("fx-{prefix}-conf-{i}"), x + size / 2.0, y + ph / 2.0, size, ph, angle, sx, color, al));
             }
         }
-        LayerKind::Stars {
-            count,
-            colors,
-            size_min,
-            size_max,
-            spawn_ms,
-            life_ms,
-            x_min,
-            x_max,
-            y_min,
-            y_max,
-            alpha,
-        } => {
+        LayerKind::Stars { count, colors, size_min, size_max, spawn_ms, life_ms, x_min, x_max, y_min, y_max, center_radius, five_point_ratio, alpha } => {
             let n = share_count(*count, share, 1);
             for i in 0..n {
                 let iu = i as u32;
@@ -1306,25 +1615,33 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 let r3 = rnd(seed, iu * 6 + 3);
                 let r4 = rnd(seed, iu * 6 + 4);
                 let r5 = rnd(seed, iu * 6 + 5);
+                let r6 = rnd(seed, iu * 6 + 6);
                 let start = r1 * spawn_ms;
                 let dt = local_ms as f32 - start;
                 if dt < 0.0 || dt >= *life_ms {
                     continue;
                 }
-                let local = dt / life_ms;
+                let lp = dt / life_ms;
                 let x = (x_min + r2 * (x_max - x_min)) * w;
                 let y = (y_min + r3 * (y_max - y_min)) * h;
-                let full = size_min + r4 * (size_max - size_min);
-                let scale = (std::f32::consts::PI * local).sin();
-                let arm = full * scale;
-                if arm < 0.5 {
+                if *center_radius > 0.0 && (x - w / 2.0).hypot(y - h / 2.0) < *center_radius {
                     continue;
                 }
-                let th = (full * 0.22).max(1.5);
+                let env = (pi * lp).sin();
+                let size = (size_min + r4 * (size_max - size_min)) * env.max(0.0).powf(0.75);
+                if size < 1.0 {
+                    continue;
+                }
+                let al = (env.max(0.0).powf(0.8) * alpha).clamp(0.0, 1.0);
+                if al <= 0.004 {
+                    continue;
+                }
                 let color = palette_color(colors, r5);
-                let a = (scale * alpha).clamp(0.0, 1.0);
-                out.push(rect(format!("fx-{prefix}-star-{i}-h"), x - arm, y - th / 2.0, arm * 2.0, th, th / 2.0, color, a));
-                out.push(rect(format!("fx-{prefix}-star-{i}-v"), x - th / 2.0, y - arm, th, arm * 2.0, th / 2.0, color, a));
+                if r6 < *five_point_ratio {
+                    out.push(sprite_star5(format!("fx-{prefix}-star5-{i}"), x, y, size, color, al));
+                } else {
+                    out.push(sprite_star4(format!("fx-{prefix}-star4-{i}"), x, y, size, color, al));
+                }
             }
         }
         LayerKind::Flash { color, alpha, fade_p } => {
@@ -1334,8 +1651,7 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 return;
             }
             out.push(
-                el()
-                    .key(format!("fx-{prefix}-flash"))
+                el().key(format!("fx-{prefix}-flash"))
                     .absolute(0.0, 0.0)
                     .w(w)
                     .h(h)
@@ -1574,7 +1890,7 @@ mod tests {
     fn every_embedded_effect_builds_elements_at_multiple_times() {
         for eff in &embedded_effects() {
             let mut total = 0usize;
-            for t in [0u64, 150, 600, 1100, eff.duration_ms.saturating_sub(50)] {
+            for t in [0u64, 60, 150, 300, 450, 600, 800, 1100, 1500, eff.duration_ms.saturating_sub(50)] {
                 let els = effect_elements(eff, t, 1920.0, 1080.0, 12345, 1.0, 1.0, "b0");
                 total += els.len();
             }
@@ -1600,16 +1916,17 @@ mod tests {
             r#"{"id":"late","name":"Поздний","duration_ms":1000,
                 "layers":[{"type":"flash","delay_ms":1000,"alpha":1.0},
                           {"type":"stars","delay_ms":500,"count":1,"spawn_ms":0,"life_ms":1000,
-                           "size_min":10,"size_max":10,"x_min":0.5,"x_max":0.5,"y_min":0.5,"y_max":0.5}]}"#,
+                           "size_min":10,"size_max":10,"x_min":0.5,"x_max":0.5,"y_min":0.5,"y_max":0.5,
+                           "center_radius":0}]}"#,
         )
         .unwrap();
         let eff = parse_effect(&raw, "late", "late").unwrap();
         assert!(effect_elements(&eff, 0, 1920.0, 1080.0, 1, 1.0, 1.0, "p").is_empty());
-        // Слой stars (delay 500) виден после 500 (две полоски креста); flash с
+        // Слой stars (delay 500) виден после 500 (один спрайт звезды); flash с
         // delay == duration не рисуется никогда (в т.ч. на 999 мс).
         let at_600 = effect_elements(&eff, 600, 1920.0, 1080.0, 1, 1.0, 1.0, "p");
-        assert_eq!(at_600.len(), 2);
+        assert_eq!(at_600.len(), 1);
         let at_999 = effect_elements(&eff, 999, 1920.0, 1080.0, 1, 1.0, 1.0, "p");
-        assert_eq!(at_999.len(), 2);
+        assert_eq!(at_999.len(), 1);
     }
 }

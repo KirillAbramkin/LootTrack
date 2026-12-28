@@ -185,12 +185,26 @@
   function paramRow(layer, schema, onChange) {
     const p = schema;
     const row = document.createElement("div");
-    row.className = "param" + (p.kind === "color" || p.kind === "colors" ? " wide" : "");
+    row.className = "param" + (p.kind === "color" || p.kind === "colors" || p.kind === "bool" ? " wide" : "");
     const label = document.createElement("label");
     label.textContent = p.label;
     label.title = p.label + " (" + p.key + ")";
     row.appendChild(label);
 
+    if (p.kind === "bool") {
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = !!layer[p.key];
+      input.style.width = "18px";
+      input.style.height = "18px";
+      input.style.accentColor = "var(--gold)";
+      input.addEventListener("change", () => {
+        layer[p.key] = input.checked;
+        onChange();
+      });
+      row.appendChild(input);
+      return row;
+    }
     if (p.kind === "color") {
       const input = document.createElement("input");
       input.type = "color";

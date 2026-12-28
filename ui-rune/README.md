@@ -391,9 +391,13 @@ python main.py --headless  ──stdout: JSON-строки──▶  loottrack-u
 
 - Полноэкранный эффект — **data-driven**: файл `effects/<id>.json` (`id`, `name`,
   `duration_ms`, `layers`); слой = `type` + параметры + `delay_ms`/`seed`. Типы слоёв:
-  `rings` (кольца), `cards` (карты), `coins` (монеты), `sparks` (искры), `fireworks`
-  (фейерверк), `meteors` (метеоры), `lightning` (молния), `confetti` (конфетти),
-  `stars` (звёзды), `flash` (вспышка). В одном эффекте можно комбинировать любые слои.
+  `rings` (кольца со свечением), `cards` (карты с покачиванием), `coins` (монеты с вращением),
+  `sparks` (светящиеся искры с шлейфами от кольца вокруг центра), `fireworks` (вспышка-заря и
+  частицы с хвостиками в верхней части), `meteors` (голова + длинный хвост, из верхних углов),
+  `lightning` (ветвящиеся молнии со свечением и вспышкой удара), `confetti` (бумажки с бликом и
+  кувырком, обходят центр), `stars` (спрайты 4-лучевых и 5-конечных звёзд по периферии),
+  `flash` (мягкая вспышка). В одном эффекте можно комбинировать любые слои; стиль — Royal Quest,
+  центр экрана по возможности свободен (`start_radius`/`center_radius`/`safe_radius`/`side_spawn`).
 - **Встроенные эффекты** (`effects/rings.json`, `cards`, `coins`, `sparks`, `fireworks`,
   `meteors`, `lightning`, `confetti`, `stars`, `flash`) зашиты в exe через `include_str!`.
   Внешние `effects/*.json` рядом с exe / в `data_dir/effects` / `./effects` дополняют

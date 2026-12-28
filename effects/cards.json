@@ -8,13 +8,16 @@
       "type": "cards",
       "delay_ms": 0,
       "seed": 0,
-      "count": 18,
+      "count": 16,
       "speed_min": 0.75,
       "speed_max": 1.4,
       "size": 64,
       "alpha": 0.95,
       "fade": 0.55,
-      "safe_radius": 300
+      "safe_radius": 300,
+      "sway_px": 18,
+      "sway_cycles": 1.2,
+      "tilt_deg": 7
     }
   ]
 }

@@ -8,14 +8,18 @@
       "type": "coins",
       "delay_ms": 0,
       "seed": 0,
-      "count": 24,
+      "count": 20,
       "speed_min": 0.7,
       "speed_max": 1.4,
-      "size_min": 18,
-      "size_max": 30,
+      "size_min": 20,
+      "size_max": 32,
       "alpha": 1.0,
       "fade": 0.5,
-      "safe_radius": 300
+      "safe_radius": 300,
+      "spin_cycles": 1.6,
+      "sway_px": 14,
+      "sway_cycles": 1.1,
+      "tilt_deg": 8
     }
   ]
 }

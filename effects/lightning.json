@@ -12,16 +12,17 @@
       "waves": 2,
       "interval_ms": 500,
       "spawn_ms": 250,
-      "life_ms": 240,
-      "x_min": 0.15,
-      "x_max": 0.85,
-      "y_top": 0.03,
-      "y_bottom": 0.72,
+      "life_ms": 280,
+      "x_min": 0.12,
+      "x_max": 0.88,
+      "y_top": 0.02,
+      "y_bottom": 0.66,
       "segments": 12,
       "jitter": 90,
-      "thickness": 6,
-      "color": "#d6ecff",
-      "alpha": 0.95
+      "branches": 2,
+      "thickness": 5,
+      "color": "#bfe6ff",
+      "alpha": 1.0
     }
   ]
 }

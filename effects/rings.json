@@ -11,9 +11,10 @@
       "count": 3,
       "start_radius": 90,
       "end_radius": 700,
-      "width": 2,
+      "width": 2.5,
       "color": "#f2c954",
-      "alpha": 0.45,
+      "alpha": 0.5,
+      "glow": 0.4,
       "stagger": 0.08
     }
   ]

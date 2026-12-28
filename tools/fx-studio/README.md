@@ -43,18 +43,21 @@
 Общие поля слоя: `type`, `delay_ms` (0–5000), `seed` (сдвиг сида слоя).
 Типы слоёв (дефолты и диапазоны — в `renderer.js`, `FX.TYPES`, они же в `ui-rune/src/fx.rs`):
 
+Стиль — Royal Quest: золото, тёплые искры, холодные молнии, магические звёзды; центр экрана по
+возможности свободен (лучи/искры расходятся от центра наружу, падающее и метеоры обходят центр).
+
 | type | что рисует |
 | --- | --- |
-| `rings` | расходящиеся кольца из центра (`count`, `start_radius`, `end_radius`, `width`, `color`, `alpha`, `stagger`) |
-| `cards` | падающие карты (`count`, `speed_min/max`, `size`, `alpha`, `fade`, `safe_radius`) |
-| `coins` | падающие монеты (`count`, `speed_min/max`, `size_min/max`, `alpha`, `fade`, `safe_radius`) |
-| `sparks` | радиальный разлёт точек (`count`, `origin_x/y`, `angle_min/max`, `speed_min/max`, `gravity`, `size_min/max`, `color`, `alpha`, `life_ms`, `spawn_ms`) |
-| `fireworks` | серия взрывов в верхней части (`bursts`, `particles`, `burst_delay_ms`, `colors[]`, `x_min/max`, `y_min/max`, `speed_min/max`, `gravity`, `size_min/max`, `alpha`, `life_ms`) |
-| `meteors` | диагональные метеоры со шлейфом (`count`, `angle_deg`, `speed_min/max`, `length`, `thickness`, `color`, `alpha`, `spawn_ms`, `life_ms`, `trail_dots`) |
-| `lightning` | зигзаги молний волнами (`bolts`, `waves`, `interval_ms`, `spawn_ms`, `life_ms`, `x_min/max`, `y_top`, `y_bottom`, `segments`, `jitter`, `thickness`, `color`, `alpha`) |
-| `confetti` | конфетти с покачиванием (`count`, `colors[]`, `size_min/max`, `speed_min/max`, `sway_px`, `sway_cycles`, `alpha`, `fade`, `ratio`) |
-| `stars` | звёздочки-плюсики (`count`, `colors[]`, `size_min/max`, `spawn_ms`, `life_ms`, `x_min/max`, `y_min/max`, `alpha`) |
-| `flash` | вспышка на весь экран (`color`, `alpha`, `fade_p`) |
+| `rings` | кольца из центра наружу: мягкое свечение + тонкое яркое ядро (`count`, `start_radius`, `end_radius`, `width`, `color`, `alpha`, `glow`, `stagger`) |
+| `cards` | падающие карты с покачиванием и наклоном (`count`, `speed_min/max`, `size`, `alpha`, `fade`, `safe_radius`, `sway_px`, `sway_cycles`, `tilt_deg`) |
+| `coins` | падающие монеты: покачивание, наклон и вращение вокруг оси (сжатие по X) (`count`, `speed_min/max`, `size_min/max`, `alpha`, `fade`, `safe_radius`, `spin_cycles`, `sway_px`, `sway_cycles`, `tilt_deg`) |
+| `sparks` | светящиеся искры с ядром и шлейфом из 2 точек; стартуют с кольца вокруг центра (`count`, `origin_x/y`, `start_radius`, `angle_min/max`, `speed_min/max`, `gravity`, `size_min/max`, `trail_length`, `color`, `alpha`, `life_ms`, `spawn_ms`) |
+| `fireworks` | взрывы в верхней части: вспышка-заря, частицы с хвостиками, внутреннее кольцо (`bursts`, `particles`, `burst_delay_ms`, `colors[]`, `x_min/max`, `y_min/max`, `speed_min/max`, `inner_ratio`, `gravity`, `size_min/max`, `trail_length`, `flash_size`, `alpha`, `life_ms`) |
+| `meteors` | метеоры: яркая голова + длинный сужающийся хвост, пылинки; из верхних углов в обе стороны (`side_spawn` — чекбокс), (`count`, `angle_deg`, `speed_min/max`, `length`, `thickness`, `color`, `alpha`, `spawn_ms`, `life_ms`) |
+| `lightning` | ветвящиеся молнии волнами: свечение + ядро + белая сердцевина, двойное мерцание, вспышка в точке удара (`bolts`, `waves`, `interval_ms`, `spawn_ms`, `life_ms`, `x_min/max`, `y_top`, `y_bottom`, `segments`, `jitter`, `branches`, `thickness`, `color`, `alpha`) |
+| `confetti` | бумажные прямоугольники с бликом: кувыркаются (вращение + сжатие), покачиваются, обходят центр (`count`, `colors[]`, `size_min/max`, `speed_min/max`, `sway_px`, `sway_cycles`, `spin_cycles`, `alpha`, `fade`, `ratio`, `safe_radius`) |
+| `stars` | настоящие звёзды: 4-лучевые искорки и 5-конечные звёзды, свечение, мерцание; центр свободен (`count`, `colors[]`, `size_min/max`, `spawn_ms`, `life_ms`, `x_min/max`, `y_min/max`, `center_radius`, `five_point_ratio`, `alpha`) |
+| `flash` | мягкая вспышка на весь экран (`color`, `alpha`, `fade_p`) |
 
 В одном эффекте можно комбинировать любые слои — например, `rings` + `sparks` + `flash`.
 В пороге настроек можно отметить несколько эффектов-файлов галочками: они запустятся
