@@ -281,10 +281,10 @@ fn stats_message(
     Value::Object(obj)
 }
 
-fn drop_message(name: &str, total: i64, threshold: i64, animation: &str) -> Value {
+fn drop_message(name: &str, total: i64, threshold: i64, animation: &str, category: &str) -> Value {
     json!({
         "t": "drop", "v": PROTOCOL_VERSION, "name": name, "total": total,
-        "threshold": threshold, "animation": animation,
+        "threshold": threshold, "animation": animation, "category": category,
     })
 }
 
@@ -793,7 +793,11 @@ impl Engine {
                 self.audio.play(Some(&path));
             }
         }
-        let msg = drop_message(&event.name, event.total, tier.threshold, &tier.animation);
+        let category = self
+            .stats
+            .item_category(&event.name)
+            .unwrap_or_else(|| "Трофей".to_string());
+        let msg = drop_message(&event.name, event.total, tier.threshold, &tier.animation, &category);
         self.emit_json(msg);
     }
 

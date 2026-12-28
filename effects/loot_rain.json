@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "id": "loot_rain",
+  "name": "Дождь добычи",
+  "duration_ms": 2200,
+  "layers": [
+    {
+      "type": "loot",
+      "delay_ms": 0,
+      "seed": 0,
+      "count": 26,
+      "speed_min": 0.5,
+      "speed_max": 0.95,
+      "size_min": 42,
+      "size_max": 68,
+      "sway_px": 24,
+      "sway_cycles": 1.1,
+      "tilt_deg": 14,
+      "alpha": 0.95,
+      "fade": 0.5,
+      "safe_radius": 260
+    }
+  ]
+}

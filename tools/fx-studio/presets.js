@@ -2,6 +2,30 @@
 window.FX_PRESETS = [
   {
     "version": 1,
+    "id": "card_vortex",
+    "name": "Вихрь карт",
+    "duration_ms": 2200,
+    "layers": [
+      {
+        "type": "vortex",
+        "delay_ms": 0,
+        "seed": 0,
+        "count": 18,
+        "radius_start": 150,
+        "radius_end": 430,
+        "turns": 1.35,
+        "wobble_px": 24,
+        "size_min": 44,
+        "size_max": 64,
+        "spin_cycles": 0.9,
+        "clockwise": true,
+        "alpha": 0.92,
+        "fade": 0.25
+      }
+    ]
+  },
+  {
+    "version": 1,
     "id": "cards",
     "name": "Карты",
     "duration_ms": 2200,
@@ -20,6 +44,33 @@ window.FX_PRESETS = [
         "sway_px": 18,
         "sway_cycles": 1.2,
         "tilt_deg": 7
+      }
+    ]
+  },
+  {
+    "version": 1,
+    "id": "coin_fountain",
+    "name": "Фонтан монет",
+    "duration_ms": 2200,
+    "layers": [
+      {
+        "type": "fountain",
+        "delay_ms": 0,
+        "seed": 0,
+        "count": 34,
+        "start_radius": 90,
+        "angle_min": 195,
+        "angle_max": 345,
+        "speed_min": 620,
+        "speed_max": 1150,
+        "gravity": 1400,
+        "size_min": 30,
+        "size_max": 54,
+        "spin_speed": 5.0,
+        "glow": 0.55,
+        "alpha": 1.0,
+        "spawn_ms": 220,
+        "life_ms": 1200
       }
     ]
   },
@@ -159,6 +210,30 @@ window.FX_PRESETS = [
         "thickness": 5,
         "color": "#bfe6ff",
         "alpha": 1.0
+      }
+    ]
+  },
+  {
+    "version": 1,
+    "id": "loot_rain",
+    "name": "Дождь добычи",
+    "duration_ms": 2200,
+    "layers": [
+      {
+        "type": "loot",
+        "delay_ms": 0,
+        "seed": 0,
+        "count": 26,
+        "speed_min": 0.5,
+        "speed_max": 0.95,
+        "size_min": 42,
+        "size_max": 68,
+        "sway_px": 24,
+        "sway_cycles": 1.1,
+        "tilt_deg": 14,
+        "alpha": 0.95,
+        "fade": 0.5,
+        "safe_radius": 260
       }
     ]
   },

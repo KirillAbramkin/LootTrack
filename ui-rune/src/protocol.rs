@@ -34,6 +34,11 @@ pub struct Stats {
     pub unknown_count: i64,
     pub elapsed: i64,
     pub location: String,
+    /// Локация не распознана по справочнику/не подтверждена: сохранение сессии
+    /// заблокировано до выбора локации пользователем (новые движки).
+    pub location_pending: bool,
+    /// Сырой текст OCR нераспознанной локации для подсказки в UI.
+    pub location_raw: String,
     pub window_found: bool,
     pub paused: bool,
     /// Разбирается для отладки; на HUD имена добычи не показываем —
@@ -81,6 +86,8 @@ pub enum Message {
         threshold: i64,
         /// Какую анимацию проигрывать (none/rings/cards/coins).
         animation: String,
+        /// Категория предмета из справочника типов (Карта/Трофей/Экипировка/…), если есть.
+        category: String,
     },
     Notice { text: String, level: String },
     SessionSaved(String),
@@ -164,6 +171,8 @@ pub fn parse(line: &str) -> Option<Message> {
                 unknown_count: int(&value, "unknown_count"),
                 elapsed: int(&value, "elapsed_seconds"),
                 location: text(&value, "location"),
+                location_pending: flag(&value, "location_pending"),
+                location_raw: text(&value, "location_raw"),
                 window_found: flag(&value, "window_found"),
                 paused: flag(&value, "paused"),
                 last_event: text(&value, "last_event"),
@@ -189,6 +198,7 @@ pub fn parse(line: &str) -> Option<Message> {
             total: int(&value, "total"),
             threshold: int(&value, "threshold"),
             animation: text(&value, "animation"),
+            category: text(&value, "category"),
         }),
         "notice" => Some(Message::Notice {
             text: text(&value, "text"),
@@ -349,5 +359,23 @@ mod tests {
         assert!(parse("not json").is_none());
         assert!(parse(r#"{"t":"unknown"}"#).is_none());
         assert!(parse("[1,2]").is_none());
+    }
+
+    #[test]
+    fn stats_parses_location_pending_fields_with_defaults() {
+        let Message::Stats(old) = parse(r#"{"t":"stats","location":"Адамант"}"#).unwrap() else {
+            panic!("stats");
+        };
+        assert!(!old.location_pending);
+        assert!(old.location_raw.is_empty());
+        let Message::Stats(pending) = parse(
+            r#"{"t":"stats","location":"Адамант","location_pending":true,"location_raw":"Пес Теней"}"#,
+        )
+        .unwrap()
+        else {
+            panic!("stats");
+        };
+        assert!(pending.location_pending);
+        assert_eq!(pending.location_raw, "Пес Теней");
     }
 }

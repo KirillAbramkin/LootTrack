@@ -1973,6 +1973,13 @@ impl SessionStats {
         }
         totals
     }
+
+    /// Категория предмета по справочнику типов (без суффикса слотов);
+    /// `None`, если справочника нет или предмет в нём не найден.
+    pub fn item_category(&self, raw_name: &str) -> Option<String> {
+        let base = parse_slot_key(raw_name).0;
+        self.types.as_ref().and_then(|t| t.lookup(&base))
+    }
 }
 
 #[cfg(test)]

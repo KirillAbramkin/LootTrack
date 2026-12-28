@@ -396,8 +396,22 @@ python main.py --headless  ──stdout: JSON-строки──▶  loottrack-u
   частицы с хвостиками в верхней части), `meteors` (голова + длинный хвост, из верхних углов),
   `lightning` (ветвящиеся молнии со свечением и вспышкой удара), `confetti` (бумажки с бликом и
   кувырком, обходят центр), `stars` (спрайты 4-лучевых и 5-конечных звёзд по периферии),
-  `flash` (мягкая вспышка). В одном эффекте можно комбинировать любые слои; стиль — Royal Quest,
-  центр экрана по возможности свободен (`start_radius`/`center_radius`/`safe_radius`/`side_spawn`).
+  `flash` (мягкая вспышка), `fountain` (фонтан монет `assets::gold` из кольца вокруг центра),
+  `loot` (дождь добычи: `trophy/gear/consumable/resource/items`), `vortex` (вихрь карт по орбите).
+  В одном эффекте можно комбинировать любые слои; стиль — Royal Quest, центр экрана по
+  возможности свободен (`start_radius`/`center_radius`/`safe_radius`/`side_spawn`). Всего 13
+  встроенных эффектов (`effects/*.json`).
+- **Карточка дропа** (`drop_card` в `fx.rs`, `FX.banner` в студии): тёмная панель 700 px с
+  золотой рамкой вверху экрана; слот 88×88 с реальной иконкой **типа предмета** и пульсирующим
+  свечением; заголовок `ДОРОГОЙ ДРОП` и название предмета крупно (Palatino Linotype/Georgia,
+  как в теме Royal) — **без стоимости**. Тип приходит из движка: `Engine::fire_alert` кладёт в
+  сообщение `drop` поле `category` (`SessionStats::item_category` по `TypeBook`, без суффикса
+  слотов; по умолчанию «Трофей»), `protocol::Message::Drop.category` → `hud::DropFx.category` →
+  `FxState::trigger_with_category` → `FxBurst.category`; `banner_icon` сопоставляет
+  Карта→card, Трофей→trophy, Экипировка/Оружие→gear, Расходник→consumable, Ресурс→resource,
+  иначе items. Без категории (предпросмотр) — выбор по эффектам дропа. Вход с подъездом/масштабом
+  220 мс, плавное затухание (за 2.2 с/дорогой дроп). В студии — те же иконки (`assets.js` из
+  `ui-rune/assets`), выбор типа и названия для предпросмотра.
 - **Встроенные эффекты** (`effects/rings.json`, `cards`, `coins`, `sparks`, `fireworks`,
   `meteors`, `lightning`, `confetti`, `stars`, `flash`) зашиты в exe через `include_str!`.
   Внешние `effects/*.json` рядом с exe / в `data_dir/effects` / `./effects` дополняют

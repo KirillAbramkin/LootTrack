@@ -29,7 +29,7 @@
     bgImage: null,
     showBanner: true,
     sampleName: "Карта Борозубки",
-    sampleTotal: 1600000,
+    bannerIcon: "auto",
   };
 
   const canvas = $("stage");
@@ -100,7 +100,11 @@
       FX.renderKinds(ctx, [state.effect], state.elapsed, W, H, { seed: state.seed, intensity: state.intensity });
     }
     if (state.showBanner) {
-      FX.banner(ctx, state.elapsed, Math.max(2200, dur), W, H, { name: state.sampleName, total: state.sampleTotal });
+      const icon = state.bannerIcon === "auto" ? FX.bannerIcon(state.effect) : state.bannerIcon;
+      FX.banner(ctx, state.elapsed, Math.max(2200, dur), W, H, {
+        name: state.sampleName,
+        icon,
+      });
     }
     // таймлайн
     const tl = $("timeline");
@@ -495,10 +499,7 @@
     });
     $("show-banner").addEventListener("change", () => { state.showBanner = $("show-banner").checked; });
     $("sample-name").addEventListener("input", () => { state.sampleName = $("sample-name").value; });
-    $("sample-total").addEventListener("input", () => {
-      const v = parseInt(String($("sample-total").value).replace(/\s+/g, ""), 10);
-      state.sampleTotal = isFinite(v) ? v : 0;
-    });
+    $("banner-icon").addEventListener("change", () => { state.bannerIcon = $("banner-icon").value; });
 
     // мета
     $("eff-id").addEventListener("change", () => {

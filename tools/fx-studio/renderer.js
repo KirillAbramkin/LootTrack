@@ -184,6 +184,60 @@
       ],
     },
     {
+      type: "fountain",
+      label: "Фонтан монет",
+      params: [
+        { key: "count", label: "Количество монет", min: 1, max: 200, step: 1, def: 34 },
+        { key: "start_radius", label: "Стартовое кольцо от центра, px", min: 0, max: 600, step: 5, def: 90 },
+        { key: "angle_min", label: "Угол от, ° (270 — вверх)", min: -360, max: 360, step: 1, def: 195 },
+        { key: "angle_max", label: "Угол до, °", min: -360, max: 720, step: 1, def: 345 },
+        { key: "speed_min", label: "Скорость мин, px/с", min: 0, max: 3000, step: 10, def: 620 },
+        { key: "speed_max", label: "Скорость макс, px/с", min: 0, max: 3000, step: 10, def: 1150 },
+        { key: "gravity", label: "Гравитация, px/с²", min: -3000, max: 4000, step: 20, def: 1400 },
+        { key: "size_min", label: "Размер монеты мин, px", min: 8, max: 120, step: 1, def: 30 },
+        { key: "size_max", label: "Размер монеты макс, px", min: 8, max: 160, step: 1, def: 54 },
+        { key: "spin_speed", label: "Скорость вращения, рад/с", min: 0, max: 20, step: 0.1, def: 5.0 },
+        { key: "glow", label: "Свечение монет", min: 0, max: 1, step: 0.01, def: 0.55 },
+        { key: "alpha", label: "Прозрачность", min: 0.05, max: 1, step: 0.01, def: 1.0 },
+        { key: "spawn_ms", label: "Разброс старта, мс", min: 0, max: 3000, step: 10, def: 220 },
+        { key: "life_ms", label: "Жизнь монеты, мс", min: 100, max: 5000, step: 10, def: 1200 },
+      ],
+    },
+    {
+      type: "loot",
+      label: "Дождь добычи",
+      params: [
+        { key: "count", label: "Количество", min: 1, max: 200, step: 1, def: 26 },
+        { key: "speed_min", label: "Скорость мин (кругов)", min: 0.1, max: 4, step: 0.05, def: 0.5 },
+        { key: "speed_max", label: "Скорость макс", min: 0.1, max: 4, step: 0.05, def: 0.95 },
+        { key: "size_min", label: "Размер мин, px", min: 16, max: 160, step: 1, def: 42 },
+        { key: "size_max", label: "Размер макс, px", min: 16, max: 160, step: 1, def: 68 },
+        { key: "sway_px", label: "Покачивание, px", min: 0, max: 120, step: 1, def: 24 },
+        { key: "sway_cycles", label: "Колебаний за эффект", min: 0, max: 5, step: 0.1, def: 1.1 },
+        { key: "tilt_deg", label: "Наклон, °", min: 0, max: 45, step: 1, def: 14 },
+        { key: "alpha", label: "Прозрачность", min: 0.05, max: 1, step: 0.01, def: 0.95 },
+        { key: "fade", label: "Затухание", min: 0, max: 1, step: 0.01, def: 0.5 },
+        { key: "safe_radius", label: "Свободный круг в центре, px", min: 0, max: 800, step: 10, def: 260 },
+      ],
+    },
+    {
+      type: "vortex",
+      label: "Вихрь карт",
+      params: [
+        { key: "count", label: "Количество карт", min: 1, max: 120, step: 1, def: 18 },
+        { key: "radius_start", label: "Радиус орбиты начальный, px", min: 0, max: 900, step: 5, def: 150 },
+        { key: "radius_end", label: "Радиус орбиты конечный, px", min: 10, max: 1600, step: 10, def: 430 },
+        { key: "turns", label: "Оборотов за эффект", min: 0, max: 6, step: 0.05, def: 1.35 },
+        { key: "wobble_px", label: "Колебание радиуса, px", min: 0, max: 200, step: 2, def: 24 },
+        { key: "size_min", label: "Размер мин, px", min: 16, max: 200, step: 1, def: 44 },
+        { key: "size_max", label: "Размер макс, px", min: 16, max: 200, step: 1, def: 64 },
+        { key: "spin_cycles", label: "Кувырков карты за эффект", min: 0, max: 6, step: 0.05, def: 0.9 },
+        { key: "clockwise", label: "По часовой стрелке", kind: "bool", def: true },
+        { key: "alpha", label: "Прозрачность", min: 0.05, max: 1, step: 0.01, def: 0.92 },
+        { key: "fade", label: "Затухание", min: 0, max: 1, step: 0.01, def: 0.25 },
+      ],
+    },
+    {
       type: "flash",
       label: "Вспышка",
       params: [
@@ -262,6 +316,20 @@
   }
 
   function lighten(hex, t) { return mixHex(hex, "#ffffff", t); }
+
+  // Реальные иконки игры (assets.js генерируется build_assets.py из ui-rune/assets).
+  const imageCache = {};
+  function img(name) {
+    const src = global.FX_IMAGES && global.FX_IMAGES[name];
+    if (!src || typeof Image === "undefined") return null;
+    let im = imageCache[name];
+    if (!im) {
+      im = new Image();
+      im.src = src;
+      imageCache[name] = im;
+    }
+    return im.complete && im.naturalWidth > 0 ? im : null;
+  }
 
   // ---------- детерминированный RNG (совпадает с Rust) ----------
   function hash32(x) {
@@ -364,8 +432,8 @@
     if (glowAmt > 0) {
       ctx.beginPath();
       ctx.arc(cx, cy, radius, 0, TAU);
-      ctx.lineWidth = width * 4.6;
-      ctx.strokeStyle = rgba(color, alpha * glowAmt * 0.9);
+      ctx.lineWidth = width * 4.4;
+      ctx.strokeStyle = rgba(color, alpha * glowAmt * 0.85);
       ctx.stroke();
     }
     ctx.beginPath();
@@ -382,12 +450,22 @@
 
   function drawCardSpriteAt(ctx, cx, cy, size, angle, alpha) {
     if (alpha <= 0.004) return;
+    const im = img("card");
+    if (im) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(angle);
+      ctx.globalAlpha = clamp(alpha, 0, 1);
+      ctx.drawImage(im, -size / 2, -size / 2, size, size);
+      ctx.restore();
+      return;
+    }
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(angle);
     ctx.globalAlpha = clamp(alpha, 0, 1);
     const x = -size / 2, y = -size / 2;
-    const r = Math.max(2, size * 0.12);
+    const r = Math.max(2, size * 0.1);
     roundRect(ctx, x, y, size, size, r);
     const bg = ctx.createLinearGradient(x, y, x + size, y + size);
     bg.addColorStop(0, "#2a3448");
@@ -427,6 +505,16 @@
 
   function drawGoldSpriteAt(ctx, cx, cy, w, h, angle, alpha) {
     if (alpha <= 0.004 || w <= 0.5) return;
+    const im = img("gold");
+    if (im) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(angle);
+      ctx.globalAlpha = clamp(alpha, 0, 1);
+      ctx.drawImage(im, -w / 2, -h / 2, w, h);
+      ctx.restore();
+      return;
+    }
     ctx.save();
     ctx.translate(cx, cy);
     ctx.rotate(angle);
@@ -455,6 +543,31 @@
     ctx.beginPath();
     ctx.arc(-r * 0.28, -r * 0.32, r * 0.2, 0, TAU);
     ctx.fillStyle = "rgba(255,255,255,0.7)";
+    ctx.fill();
+    ctx.restore();
+  }
+
+  /** Рисует реальную иконку приложения (card/gold/trophy/gear/...); иначе — векторный fallback. */
+  function drawIconAt(ctx, name, cx, cy, w, h, angle, alpha) {
+    if (alpha <= 0.004) return;
+    const im = img(name);
+    if (im) {
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(angle);
+      ctx.globalAlpha = clamp(alpha, 0, 1);
+      ctx.drawImage(im, -w / 2, -h / 2, w, h);
+      ctx.restore();
+      return;
+    }
+    if (name === "card") { drawCardSpriteAt(ctx, cx, cy, Math.min(w, h), angle, alpha); return; }
+    if (name === "gold") { drawGoldSpriteAt(ctx, cx, cy, w, h, angle, alpha); return; }
+    const colors = { trophy: "#f2c954", gear: "#9aa7b8", consumable: "#e0604f", resource: "#8fd07a", items: "#c89b58" };
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angle);
+    roundRect(ctx, -w / 2, -h / 2, w, h, Math.min(6, w * 0.15));
+    ctx.fillStyle = rgba(colors[name] || "#c89b58", alpha);
     ctx.fill();
     ctx.restore();
   }
@@ -879,6 +992,85 @@
     }
   }
 
+  function drawFountain(ctx, s, local_ms, p, W, H, seed, share) {
+    const n = Math.max(1, Math.round(s.count * share));
+    const ox = W / 2, oy = H / 2;
+    for (let i = 0; i < n; i++) {
+      const r1 = rnd(seed, i * 6 + 1);
+      const r2 = rnd(seed, i * 6 + 2);
+      const r3 = rnd(seed, i * 6 + 3);
+      const r4 = rnd(seed, i * 6 + 4);
+      const r5 = rnd(seed, i * 6 + 5);
+      const r6 = rnd(seed, i * 6 + 6);
+      const start = r1 * s.spawn_ms;
+      const dt = local_ms - start;
+      if (dt < 0 || dt >= s.life_ms) continue;
+      const sec = dt / 1000;
+      const ang = (s.angle_min + r2 * (s.angle_max - s.angle_min)) * Math.PI / 180;
+      const v = s.speed_min + r3 * (s.speed_max - s.speed_min);
+      const sx0 = ox + Math.cos(ang) * s.start_radius;
+      const sy0 = oy + Math.sin(ang) * s.start_radius;
+      const x = sx0 + Math.cos(ang) * v * sec;
+      const y = sy0 + Math.sin(ang) * v * sec + 0.5 * s.gravity * sec * sec;
+      const size = s.size_min + r4 * (s.size_max - s.size_min);
+      const dir = r6 < 0.5 ? -1 : 1;
+      const spin = (r5 - 0.5) * TAU + s.spin_speed * sec * dir;
+      const lp = dt / s.life_ms;
+      const edge = clamp((1 - lp) / 0.25, 0, 1);
+      const alpha = clamp(edge * s.alpha, 0, 1);
+      if (s.glow > 0) glow(ctx, x, y, size * 0.95, "#ffd166", alpha * s.glow * 0.65);
+      drawIconAt(ctx, "gold", x, y, size, size * 0.96, spin, alpha);
+    }
+  }
+
+  function drawLoot(ctx, s, local_ms, p, W, H, seed, share) {
+    const icons = ["trophy", "gear", "consumable", "resource", "items"];
+    const n = Math.max(1, Math.round(s.count * share));
+    for (let i = 0; i < n; i++) {
+      const r1 = rnd(seed, i * 7 + 1);
+      const r2 = rnd(seed, i * 7 + 2);
+      const r3 = rnd(seed, i * 7 + 3);
+      const r4 = rnd(seed, i * 7 + 4);
+      const r5 = rnd(seed, i * 7 + 5);
+      const r6 = rnd(seed, i * 7 + 6);
+      const r7 = rnd(seed, i * 7 + 7);
+      const size = s.size_min + r3 * (s.size_max - s.size_min);
+      const speed = s.speed_min + r2 * (s.speed_max - s.speed_min);
+      const phase = fract(p * speed + r4);
+      const theta = (p * s.sway_cycles + r5) * TAU;
+      const x = 10 + r1 * (W - size - 26) + Math.sin(theta) * s.sway_px;
+      const y = -size * 2 + phase * (H + size * 4);
+      const dx = x + size / 2 - W / 2, dy = y + size / 2 - H / 2;
+      if (Math.hypot(dx, dy) < s.safe_radius) continue;
+      const alpha = clamp((1 - p * s.fade) * s.alpha, 0, 1);
+      const angle = Math.sin(theta + 0.9 + r6 * 1.4) * s.tilt_deg * Math.PI / 180;
+      const icon = icons[Math.floor(r7 * icons.length) % icons.length];
+      drawIconAt(ctx, icon, x + size / 2, y + size / 2, size, size, angle, alpha);
+    }
+  }
+
+  function drawVortex(ctx, s, local_ms, p, W, H, seed, share) {
+    const n = Math.max(1, Math.round(s.count * share));
+    const dir = s.clockwise ? 1 : -1;
+    for (let i = 0; i < n; i++) {
+      const r1 = rnd(seed, i * 6 + 1);
+      const r2 = rnd(seed, i * 6 + 2);
+      const r3 = rnd(seed, i * 6 + 3);
+      const r4 = rnd(seed, i * 6 + 4);
+      const r5 = rnd(seed, i * 6 + 5);
+      const theta = r1 * TAU + dir * p * s.turns * TAU;
+      const radius = s.radius_start + (s.radius_end - s.radius_start) * easeOutCubic(p)
+        + Math.sin(p * 2 * TAU + r2 * TAU) * s.wobble_px;
+      const x = W / 2 + Math.cos(theta) * radius;
+      const y = H / 2 + Math.sin(theta) * radius;
+      const size = s.size_min + r3 * (s.size_max - s.size_min);
+      const alpha = clamp((1 - p * s.fade) * s.alpha, 0, 1);
+      const selfDir = r5 < 0.5 ? -1 : 1;
+      const angle = theta + Math.PI / 2 + (r4 - 0.5) * 0.9 + p * s.spin_cycles * TAU * selfDir;
+      drawIconAt(ctx, "card", x, y, size, size, angle, alpha);
+    }
+  }
+
   function drawFlash(ctx, s, local_ms, p, W, H, seed) {
     const u = clamp(p / Math.max(0.0001, s.fade_p), 0, 1);
     const alpha = s.alpha * (1 - u) * (1 - u);
@@ -897,6 +1089,9 @@
     lightning: drawLightning,
     confetti: drawConfetti,
     stars: drawStars,
+    fountain: drawFountain,
+    loot: drawLoot,
+    vortex: drawVortex,
     flash: drawFlash,
   };
 
@@ -945,31 +1140,107 @@
     }
   }
 
-  // ---------- баннер «ДОРОГОЙ ДРОП» (как в приложении) ----------
+  // ---------- карточка дропа в стиле Royal Quest (как в приложении) ----------
+  function bannerIcon(effect) {
+    const layers = (effect && effect.layers) || [];
+    for (const l of layers) {
+      if (l.type === "cards" || l.type === "vortex") return "card";
+      if (l.type === "fountain") return "gold";
+      if (l.type === "loot") return "items";
+    }
+    for (const l of layers) {
+      if (l.type === "coins") return "gold";
+    }
+    return "trophy";
+  }
+
   function banner(ctx, elapsedMs, activeMs, W, H, sample) {
     if (!sample || activeMs <= 0) return;
     const p = clamp(elapsedMs / activeMs, 0, 2);
     if (p >= 1) return;
-    const fade = Math.pow(1 - p, 1.6);
-    const a = Math.min(1, fade * 2.2);
-    const size = 46 + easeOutCubic(Math.min(1, p * 3)) * 18;
-    const cy = Math.max(32, H * 0.18);
+    const tIn = clamp(elapsedMs / 220, 0, 1);
+    const e = easeOutCubic(tIn);
+    const yTop = Math.max(44, H * 0.10) - (1 - e) * 30;
+    const scale = 0.92 + 0.08 * e;
+    const alpha = Math.min(1, (1 - p) * 2.4);
+    const icon = sample.icon || "trophy";
+    const accents = { gold: "#ffd166", card: "#a9dcff", gear: "#a6c7f2", consumable: "#f27a6b", resource: "#9edb8c" };
+    const accent = accents[icon] || "#f2c954";
+    const cardW = 700, cardH = 128;
+    const pulse = 0.55 + 0.45 * Math.sin(elapsedMs * 0.008);
+
     ctx.save();
-    ctx.textAlign = "center";
+    ctx.globalAlpha = alpha;
+    ctx.translate(W / 2, yTop + cardH / 2);
+    ctx.scale(scale, scale);
+
+    // тень и панель
+    roundRect(ctx, -cardW / 2 - 6, -cardH / 2 - 6, cardW + 12, cardH + 12, 20);
+    ctx.fillStyle = "rgba(0,0,0,0.32)";
+    ctx.fill();
+    roundRect(ctx, -cardW / 2, -cardH / 2, cardW, cardH, 14);
+    const bg = ctx.createLinearGradient(0, -cardH / 2, 0, cardH / 2);
+    bg.addColorStop(0, "rgba(32,34,43,0.95)");
+    bg.addColorStop(1, "rgba(15,17,23,0.95)");
+    ctx.fillStyle = bg;
+    ctx.fill();
+    const borderG = ctx.createLinearGradient(0, -cardH / 2, 0, cardH / 2);
+    borderG.addColorStop(0, "#f4d684");
+    borderG.addColorStop(0.5, "#c99a3c");
+    borderG.addColorStop(1, "#86601f");
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = borderG;
+    ctx.stroke();
+    roundRect(ctx, -cardW / 2 + 6, -cardH / 2 + 6, cardW - 12, cardH - 12, 10);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(255,235,170,0.18)";
+    ctx.stroke();
+
+    // слот с иконкой
+    const slotX = -cardW / 2 + 18, slotS = 88;
+    const icx = slotX + slotS / 2, icy = 0;
+    glow(ctx, icx, icy, 80, accent, 0.55 * pulse * 0.75);
+    roundRect(ctx, slotX, -slotS / 2, slotS, slotS, 12);
+    const slotBg = ctx.createRadialGradient(icx, icy, 4, icx, icy, slotS * 0.7);
+    slotBg.addColorStop(0, "#2b2e3a");
+    slotBg.addColorStop(1, "#0b0d12");
+    ctx.fillStyle = slotBg;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = borderG;
+    ctx.stroke();
+    const im = img(icon) || img("trophy");
+    if (im) {
+      const box = 62;
+      const k = Math.min(box / im.naturalWidth, box / im.naturalHeight);
+      const iw = im.naturalWidth * k, ih = im.naturalHeight * k;
+      ctx.drawImage(im, icx - iw / 2, icy - ih / 2, iw, ih);
+    }
+
+    // тексты
+    const tx = slotX + slotS + 20;
+    ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    ctx.shadowColor = "rgba(0,0,0,0.55)";
-    ctx.shadowBlur = 8;
-    ctx.font = "700 13px 'Segoe UI', Arial, sans-serif";
-    ctx.fillStyle = rgba(GOLD, a);
-    ctx.fillText("Д О Р О Г О Й   Д Р О П", W / 2, cy - 58);
-    ctx.font = "800 " + size + "px 'Segoe UI', Arial, sans-serif";
-    ctx.fillStyle = rgba("#ffffff", a);
-    ctx.fillText("+" + Number(sample.total || 0).toLocaleString("ru-RU").replace(/,/g, " "), W / 2, cy);
-    ctx.font = "600 20px 'Segoe UI', Arial, sans-serif";
-    ctx.fillText(sample.name || "", W / 2, cy + 46);
-    ctx.shadowBlur = 0;
-    ctx.fillStyle = rgba(GOLD, a * 0.7);
-    ctx.fillRect(W / 2 - 260, cy + 76, 520, 2);
+    const SERIF = '"Palatino Linotype", Georgia, "Times New Roman", serif';
+    ctx.fillStyle = GOLD;
+    ctx.font = "700 15px " + SERIF;
+    try { ctx.letterSpacing = "2.4px"; } catch (_e) { /* старый canvas */ }
+    ctx.fillText("ДОРОГОЙ ДРОП", tx, -38);
+    try { ctx.letterSpacing = "0px"; } catch (_e2) { /* ignore */ }
+    ctx.fillStyle = "rgba(242,201,84,0.32)";
+    ctx.fillRect(tx, -27, cardW / 2 - 20 - tx, 1);
+
+    // Только название предмета (без стоимости), шрифт Royal Quest, вписываем по ширине.
+    const name = sample.name || "";
+    const maxW = cardW / 2 - 20 - tx;
+    let nameSize = 34;
+    ctx.font = "700 " + nameSize + "px " + SERIF;
+    while (nameSize > 16 && ctx.measureText(name).width > maxW) {
+      nameSize -= 1;
+      ctx.font = "700 " + nameSize + "px " + SERIF;
+    }
+    ctx.fillStyle = "#fff6dc";
+    ctx.fillText(name, tx, 8);
     ctx.restore();
   }
 
@@ -989,6 +1260,7 @@
     renderEffect,
     renderKinds,
     banner,
+    bannerIcon,
     clamp,
     isIntKey,
   };

@@ -132,6 +132,8 @@ pub struct DropFx {
     pub name: String,
     pub total: i64,
     pub kind: String,
+    /// Категория предмета из движка (Карта/Трофей/Экипировка/…); пусто — неизвестна.
+    pub category: String,
 }
 
 pub struct State {
@@ -226,7 +228,7 @@ impl State {
     /// Кладёт анимацию дропа в очередь (FIFO). Если анимация сейчас не идёт и
     /// очередь пуста — запускает сразу; при переполнении очереди (20) новый дроп
     /// перебивает текущую. Дропы ниже «Порога эффекта» в очередь не попадают.
-    fn enqueue_drop_fx(&mut self, name: &str, total: i64, kind: &str) {
+    fn enqueue_drop_fx(&mut self, name: &str, total: i64, kind: &str, category: &str) {
         if total < self.fx.threshold {
             return;
         }
@@ -236,21 +238,23 @@ impl State {
         if busy {
             if self.fx_queue.len() >= FX_QUEUE_LIMIT {
                 self.fx_queue.clear();
-                self.start_drop_fx(name, total, kind, true);
+                self.start_drop_fx(name, total, kind, category, true);
             } else {
                 self.fx_queue.push_back(DropFx {
                     name: name.to_string(),
                     total,
                     kind: kind.to_string(),
+                    category: category.to_string(),
                 });
             }
         } else {
-            self.start_drop_fx(name, total, kind, false);
+            self.start_drop_fx(name, total, kind, category, false);
         }
     }
 
-    fn start_drop_fx(&mut self, name: &str, total: i64, kind: &str, replace: bool) {
-        if self.fx.trigger(name, total, kind) {
+    fn start_drop_fx(&mut self, name: &str, total: i64, kind: &str, category: &str, replace: bool) {
+        let cat = if category.trim().is_empty() { None } else { Some(category) };
+        if self.fx.trigger_with_category(name, total, kind, cat) {
             let ms = self.fx.active_ms.max(500);
             self.fx_until = Some(Instant::now() + Duration::from_millis(ms));
             if replace {
@@ -265,7 +269,8 @@ impl State {
     /// окончании текущей). Возвращает её длительность в мс, если запустилась.
     pub fn start_next_queued_fx(&mut self) -> Option<u64> {
         while let Some(next) = self.fx_queue.pop_front() {
-            if self.fx.trigger(&next.name, next.total, &next.kind) {
+            let cat = if next.category.trim().is_empty() { None } else { Some(next.category.as_str()) };
+            if self.fx.trigger_with_category(&next.name, next.total, &next.kind, cat) {
                 let ms = self.fx.active_ms.max(500);
                 self.fx_until = Some(Instant::now() + Duration::from_millis(ms));
                 return Some(ms);
@@ -341,14 +346,14 @@ impl State {
                 };
                 self.notice = text;
             }
-            Message::Drop { name, total, animation, .. } => {
+            Message::Drop { name, total, animation, category, .. } => {
                 self.drops.push((name.clone(), total));
                 if self.drops.len() > 3 {
                     self.drops.remove(0);
                 }
                 let kind = animation.to_ascii_lowercase();
                 if !kind.is_empty() && kind != "none" {
-                    self.enqueue_drop_fx(&name, total, &kind);
+                    self.enqueue_drop_fx(&name, total, &kind, &category);
                 }
             }
             Message::SessionSaved(file) => {
@@ -1671,6 +1676,7 @@ mod tests {
                 total,
                 threshold: 0,
                 animation: anim.to_string(),
+                category: "Карта".to_string(),
             });
         };
         // Первый дроп при простое запускается сразу.
@@ -1721,6 +1727,7 @@ mod tests {
                 total: i,
                 threshold: 0,
                 animation: "cards".to_string(),
+                category: String::new(),
             });
         }
         assert_eq!(state.drops.len(), 3);

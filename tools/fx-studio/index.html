@@ -135,9 +135,18 @@
       <span class="muted">Сид:</span>
       <input id="seed-input" type="number" value="20261229" style="width:108px">
       <button id="btn-seed-random" class="btn" title="Случайный сид">RND</button>
-      <label class="row small"><input id="show-banner" type="checkbox" checked> баннер дропа</label>
-      <input id="sample-name" type="text" value="Карта Борозубки" style="width:150px" title="Имя дропа для баннера">
-      <input id="sample-total" type="number" value="1600000" style="width:110px" title="Сумма для баннера">
+      <label class="row small"><input id="show-banner" type="checkbox" checked> карточка дропа</label>
+      <input id="sample-name" type="text" value="Карта Борозубки" style="width:160px" title="Название предмета в карточке дропа">
+      <select id="banner-icon" title="Иконка типа предмета в карточке">
+        <option value="auto">Иконка: авто</option>
+        <option value="card">Карта</option>
+        <option value="gold">Монета</option>
+        <option value="trophy">Трофей</option>
+        <option value="gear">Экипировка</option>
+        <option value="consumable">Расходник</option>
+        <option value="resource">Ресурс</option>
+        <option value="items">Сумка</option>
+      </select>
     </div>
 
     <div class="card">
@@ -183,6 +192,7 @@
   </div>
 </div>
 
+<script src="assets.js"></script>
 <script src="presets.js"></script>
 <script src="renderer.js"></script>
 <script src="studio.js"></script>

@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use rune::tok::TextStyle;
-use rune::{Color, Cx, El, Pixels, col, el, text};
+use rune::tok::{Family, TextStyle};
+use rune::{Color, Cx, El, Pixels, col, el, row, text};
 use serde_json::{Map, Value as Json};
 
 pub const EXPENSIVE: i64 = 100_000;
@@ -20,7 +20,6 @@ pub const DURATION_MS: u64 = 2_200;
 
 /// Свободный круг в центре для падающих карт/монет (чтобы не закрывать персонажа).
 const SAFE_RADIUS: f32 = 300.0;
-const TAU: f32 = std::f32::consts::TAU;
 
 static SCREEN: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((1920.0, 1080.0));
 
@@ -35,7 +34,6 @@ fn screen() -> (f32, f32) {
 }
 
 const GOLD: Rgb = Rgb { r: 0.949, g: 0.788, b: 0.329 };
-const TEXT: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 
 /// Цвет в долях 0..1 (парсится из `#rrggbb` / `#rgb` в JSON).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -200,6 +198,48 @@ pub enum LayerKind {
         five_point_ratio: f32,
         alpha: f32,
     },
+    Fountain {
+        count: usize,
+        start_radius: f32,
+        angle_min: f32,
+        angle_max: f32,
+        speed_min: f32,
+        speed_max: f32,
+        gravity: f32,
+        size_min: f32,
+        size_max: f32,
+        spin_speed: f32,
+        glow: f32,
+        alpha: f32,
+        spawn_ms: f32,
+        life_ms: f32,
+    },
+    Loot {
+        count: usize,
+        speed_min: f32,
+        speed_max: f32,
+        size_min: f32,
+        size_max: f32,
+        sway_px: f32,
+        sway_cycles: f32,
+        tilt_deg: f32,
+        alpha: f32,
+        fade: f32,
+        safe_radius: f32,
+    },
+    Vortex {
+        count: usize,
+        radius_start: f32,
+        radius_end: f32,
+        turns: f32,
+        wobble_px: f32,
+        size_min: f32,
+        size_max: f32,
+        spin_cycles: f32,
+        clockwise: bool,
+        alpha: f32,
+        fade: f32,
+    },
     Flash {
         color: Rgb,
         alpha: f32,
@@ -217,6 +257,9 @@ const EMBEDDED: &[(&str, &str)] = &[
     ("lightning", include_str!("../../effects/lightning.json")),
     ("confetti", include_str!("../../effects/confetti.json")),
     ("stars", include_str!("../../effects/stars.json")),
+    ("coin_fountain", include_str!("../../effects/coin_fountain.json")),
+    ("loot_rain", include_str!("../../effects/loot_rain.json")),
+    ("card_vortex", include_str!("../../effects/card_vortex.json")),
     ("flash", include_str!("../../effects/flash.json")),
 ];
 
@@ -713,6 +756,48 @@ fn parse_layer(v: &Json) -> Option<Layer> {
             five_point_ratio: fclamp(o, "five_point_ratio", 0.35, 0.0, 1.0),
             alpha: fclamp(o, "alpha", 1.0, 0.05, 1.0),
         },
+        "fountain" => LayerKind::Fountain {
+            count: iclamp(o, "count", 34, 1, 200),
+            start_radius: fclamp(o, "start_radius", 90.0, 0.0, 600.0),
+            angle_min: fclamp(o, "angle_min", 195.0, -360.0, 360.0),
+            angle_max: fclamp(o, "angle_max", 345.0, -360.0, 720.0),
+            speed_min: fclamp(o, "speed_min", 620.0, 0.0, 3000.0),
+            speed_max: fclamp(o, "speed_max", 1150.0, 0.0, 3000.0),
+            gravity: fclamp(o, "gravity", 1400.0, -3000.0, 4000.0),
+            size_min: fclamp(o, "size_min", 30.0, 8.0, 160.0),
+            size_max: fclamp(o, "size_max", 54.0, 8.0, 160.0),
+            spin_speed: fclamp(o, "spin_speed", 5.0, 0.0, 20.0),
+            glow: fclamp(o, "glow", 0.55, 0.0, 1.0),
+            alpha: fclamp(o, "alpha", 1.0, 0.05, 1.0),
+            spawn_ms: fclamp(o, "spawn_ms", 220.0, 0.0, 3000.0),
+            life_ms: fclamp(o, "life_ms", 1200.0, 100.0, 5000.0),
+        },
+        "loot" => LayerKind::Loot {
+            count: iclamp(o, "count", 26, 1, 200),
+            speed_min: fclamp(o, "speed_min", 0.5, 0.1, 4.0),
+            speed_max: fclamp(o, "speed_max", 0.95, 0.1, 4.0),
+            size_min: fclamp(o, "size_min", 42.0, 16.0, 160.0),
+            size_max: fclamp(o, "size_max", 68.0, 16.0, 160.0),
+            sway_px: fclamp(o, "sway_px", 24.0, 0.0, 120.0),
+            sway_cycles: fclamp(o, "sway_cycles", 1.1, 0.0, 5.0),
+            tilt_deg: fclamp(o, "tilt_deg", 14.0, 0.0, 45.0),
+            alpha: fclamp(o, "alpha", 0.95, 0.05, 1.0),
+            fade: fclamp(o, "fade", 0.5, 0.0, 1.0),
+            safe_radius: fclamp(o, "safe_radius", 260.0, 0.0, 800.0),
+        },
+        "vortex" => LayerKind::Vortex {
+            count: iclamp(o, "count", 18, 1, 120),
+            radius_start: fclamp(o, "radius_start", 150.0, 0.0, 900.0),
+            radius_end: fclamp(o, "radius_end", 430.0, 10.0, 1600.0),
+            turns: fclamp(o, "turns", 1.35, 0.0, 6.0),
+            wobble_px: fclamp(o, "wobble_px", 24.0, 0.0, 200.0),
+            size_min: fclamp(o, "size_min", 44.0, 16.0, 200.0),
+            size_max: fclamp(o, "size_max", 64.0, 16.0, 200.0),
+            spin_cycles: fclamp(o, "spin_cycles", 0.9, 0.0, 6.0),
+            clockwise: bool_of(o, "clockwise", true),
+            alpha: fclamp(o, "alpha", 0.92, 0.05, 1.0),
+            fade: fclamp(o, "fade", 0.25, 0.0, 1.0),
+        },
         "flash" => LayerKind::Flash {
             color: color_of(o, "color", Rgb { r: 1.0, g: 0.949, b: 0.8 }),
             alpha: fclamp(o, "alpha", 0.28, 0.02, 1.0),
@@ -877,8 +962,8 @@ fn spr_star5() -> &'static Pixels {
             let mut cov = 0.0f32;
             for sy in 0..3 {
                 for sx in 0..3 {
-                    let x = ((u * 64.0 + (sx as f32 + 0.5) / 3.0) / 64.0) * 2.0 - 1.0;
-                    let y = ((v * 64.0 + (sy as f32 + 0.5) / 3.0) / 64.0) * 2.0 - 1.0;
+                    let x = (((u * 64.0 - 0.5) + (sx as f32 + 0.5) / 3.0) / 64.0) * 2.0 - 1.0;
+                    let y = (((v * 64.0 - 0.5) + (sy as f32 + 0.5) / 3.0) / 64.0) * 2.0 - 1.0;
                     if point_in_star5(x, y, &poly) {
                         cov += 1.0 / 9.0;
                     }
@@ -1031,6 +1116,8 @@ pub struct FxBurst {
     pub seed: u64,
     pub intensity: f32,
     pub effects: Vec<Effect>,
+    /// Категория предмета из движка (Карта/Трофей/Экипировка/…); None — неизвестна.
+    pub category: Option<String>,
 }
 
 impl FxBurst {
@@ -1098,6 +1185,11 @@ impl FxState {
     /// Запускает эффект(ы) по строке `kind` (id через запятую); `false` — сумма ниже порога.
     /// Новый дроп добавляется к текущим, а не сбрасывает их.
     pub fn trigger(&mut self, name: &str, total: i64, kind: &str) -> bool {
+        self.trigger_with_category(name, total, kind, None)
+    }
+
+    /// Как `trigger`, но с категорией предмета из движка (иконка типа в карточке дропа).
+    pub fn trigger_with_category(&mut self, name: &str, total: i64, kind: &str, category: Option<&str>) -> bool {
         if total < self.threshold {
             return false;
         }
@@ -1123,6 +1215,9 @@ impl FxState {
             seed,
             intensity: self.intensity,
             effects,
+            category: category
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         });
         if self.bursts.len() > MAX_BURSTS {
             let drop_n = self.bursts.len() - MAX_BURSTS;
@@ -1458,9 +1553,6 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 if al <= 0.004 {
                     continue;
                 }
-                let bx = x - dx * tail_len;
-                let by = y - dy * tail_len;
-                let _ = (bx, by);
                 if tail_len > 0.5 {
                     let mx = x - dx * tail_len / 2.0;
                     let my = y - dy * tail_len / 2.0;
@@ -1644,6 +1736,144 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 }
             }
         }
+        LayerKind::Fountain { count, start_radius, angle_min, angle_max, speed_min, speed_max, gravity, size_min, size_max, spin_speed, glow, alpha, spawn_ms, life_ms } => {
+            let n = share_count(*count, share, 1);
+            let (ox, oy) = (w / 2.0, h / 2.0);
+            for i in 0..n {
+                let iu = i as u32;
+                let r1 = rnd(seed, iu * 6 + 1);
+                let r2 = rnd(seed, iu * 6 + 2);
+                let r3 = rnd(seed, iu * 6 + 3);
+                let r4 = rnd(seed, iu * 6 + 4);
+                let r5 = rnd(seed, iu * 6 + 5);
+                let r6 = rnd(seed, iu * 6 + 6);
+                let start = r1 * spawn_ms;
+                let dt = local_ms as f32 - start;
+                if dt < 0.0 || dt >= *life_ms {
+                    continue;
+                }
+                let sec = dt / 1000.0;
+                let ang = (angle_min + r2 * (angle_max - angle_min)).to_radians();
+                let v = speed_min + r3 * (speed_max - speed_min);
+                let sx0 = ox + ang.cos() * start_radius;
+                let sy0 = oy + ang.sin() * start_radius;
+                let x = sx0 + ang.cos() * v * sec;
+                let y = sy0 + ang.sin() * v * sec + 0.5 * gravity * sec * sec;
+                let size = size_min + r4 * (size_max - size_min);
+                let dir = if r6 < 0.5 { -1.0 } else { 1.0 };
+                let spin = (r5 - 0.5) * tau + spin_speed * sec * dir;
+                let lp = dt / life_ms;
+                let edge = ((1.0 - lp) / 0.25).clamp(0.0, 1.0);
+                let al = (edge * alpha).clamp(0.0, 1.0);
+                if al <= 0.004 {
+                    continue;
+                }
+                if *glow > 0.0 {
+                    let ga = (al * glow * 0.65).clamp(0.0, 1.0);
+                    if ga > 0.004 {
+                        out.push(glow_el(
+                            format!("fx-{prefix}-fount-{i}-g"),
+                            x,
+                            y,
+                            size * 0.95,
+                            Rgb { r: 1.0, g: 0.82, b: 0.4 },
+                            ga,
+                        ));
+                    }
+                }
+                let cw = size;
+                let ch = size * 0.96;
+                out.push(
+                    el().key(format!("fx-{prefix}-fount-{i}"))
+                        .absolute(x - cw / 2.0, y - ch / 2.0)
+                        .w(cw)
+                        .h(ch)
+                        .pixels(crate::assets::gold())
+                        .opacity(al)
+                        .rotate(spin),
+                );
+            }
+        }
+        LayerKind::Loot { count, speed_min, speed_max, size_min, size_max, sway_px, sway_cycles, tilt_deg, alpha, fade, safe_radius } => {
+            let icons: [&'static Pixels; 5] = [
+                crate::assets::trophy(),
+                crate::assets::gear(),
+                crate::assets::consumable(),
+                crate::assets::resource(),
+                crate::assets::items(),
+            ];
+            let n = share_count(*count, share, 1);
+            for i in 0..n {
+                let iu = i as u32;
+                let r1 = rnd(seed, iu * 7 + 1);
+                let r2 = rnd(seed, iu * 7 + 2);
+                let r3 = rnd(seed, iu * 7 + 3);
+                let r4 = rnd(seed, iu * 7 + 4);
+                let r5 = rnd(seed, iu * 7 + 5);
+                let r6 = rnd(seed, iu * 7 + 6);
+                let r7 = rnd(seed, iu * 7 + 7);
+                let size = size_min + r3 * (size_max - size_min);
+                let speed = speed_min + r2 * (speed_max - speed_min);
+                let phase = fract(p * speed + r4);
+                let theta = (p * sway_cycles + r5) * tau;
+                let x = 10.0 + r1 * (w - size - 26.0) + theta.sin() * sway_px;
+                let y = -size * 2.0 + phase * (h + size * 4.0);
+                let dx = x + size / 2.0 - w / 2.0;
+                let dy = y + size / 2.0 - h / 2.0;
+                if (dx * dx + dy * dy).sqrt() < *safe_radius {
+                    continue;
+                }
+                let al = ((1.0 - p * fade) * alpha).clamp(0.0, 1.0);
+                if al <= 0.004 {
+                    continue;
+                }
+                let angle = (theta + 0.9 + r6 * 1.4).sin() * tilt_deg.to_radians();
+                let idx = (((r7 * 5.0).floor() as isize).rem_euclid(5)) as usize;
+                out.push(
+                    el().key(format!("fx-{prefix}-loot-{i}"))
+                        .absolute(x, y)
+                        .w(size)
+                        .h(size)
+                        .pixels(icons[idx])
+                        .opacity(al)
+                        .rotate(angle),
+                );
+            }
+        }
+        LayerKind::Vortex { count, radius_start, radius_end, turns, wobble_px, size_min, size_max, spin_cycles, clockwise, alpha, fade } => {
+            let n = share_count(*count, share, 1);
+            let dir = if *clockwise { 1.0 } else { -1.0 };
+            for i in 0..n {
+                let iu = i as u32;
+                let r1 = rnd(seed, iu * 6 + 1);
+                let r2 = rnd(seed, iu * 6 + 2);
+                let r3 = rnd(seed, iu * 6 + 3);
+                let r4 = rnd(seed, iu * 6 + 4);
+                let r5 = rnd(seed, iu * 6 + 5);
+                let theta = r1 * tau + dir * p * turns * tau;
+                let radius = radius_start
+                    + (radius_end - radius_start) * ease_out_cubic(p)
+                    + (p * 2.0 * tau + r2 * tau).sin() * wobble_px;
+                let x = w / 2.0 + theta.cos() * radius;
+                let y = h / 2.0 + theta.sin() * radius;
+                let size = size_min + r3 * (size_max - size_min);
+                let al = ((1.0 - p * fade) * alpha).clamp(0.0, 1.0);
+                if al <= 0.004 {
+                    continue;
+                }
+                let self_dir = if r5 < 0.5 { -1.0 } else { 1.0 };
+                let angle = theta + std::f32::consts::FRAC_PI_2 + (r4 - 0.5) * 0.9 + p * spin_cycles * tau * self_dir;
+                out.push(
+                    el().key(format!("fx-{prefix}-vortex-{i}"))
+                        .absolute(x - size / 2.0, y - size / 2.0)
+                        .w(size)
+                        .h(size)
+                        .pixels(crate::assets::card())
+                        .opacity(al)
+                        .rotate(angle),
+                );
+            }
+        }
         LayerKind::Flash { color, alpha, fade_p } => {
             let u = (p / fade_p.max(0.0001)).clamp(0.0, 1.0);
             let a = alpha * (1.0 - u) * (1.0 - u);
@@ -1692,43 +1922,170 @@ pub fn view(s: &crate::hud::State, _: &mut Cx<crate::hud::State>) -> El {
             }
         }
     }
-    let p = latest.progress().unwrap_or(0.0);
-    let fade = (1.0 - p).powf(1.6);
-    let card_alpha = (fade * 2.2).min(1.0);
-    let banner_size = 46.0 + ease_out_cubic((p * 3.0).min(1.0)) * 18.0;
-    let (_, screen_h) = screen();
-    root.push_child(
-        col()
-            .key("fx-banner")
-            .absolute(0.0, (screen_h * 0.18).max(32.0))
+    if let Some(card) = drop_card(latest, w, h) {
+        root.push_child(card);
+    }
+    root
+}
+
+/// Иконка слева в карточке дропа (по эффектам текущего дропа).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BannerIcon {
+    Card,
+    Gold,
+    Trophy,
+    Gear,
+    Consumable,
+    Resource,
+    Bag,
+}
+
+/// Иконка типа предмета: приоритет — категория из движка (реальный тип предмета),
+/// иначе (предпросмотр/старые сообщения) — по выбранным эффектам дропа.
+pub(crate) fn banner_icon(category: Option<&str>, effects: &[Effect]) -> BannerIcon {
+    if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+        return match cat {
+            "Карта" | "Карты" => BannerIcon::Card,
+            "Трофей" | "Трофеи" => BannerIcon::Trophy,
+            "Экипировка" | "Оружие" => BannerIcon::Gear,
+            "Расходник" | "Расходники" => BannerIcon::Consumable,
+            "Ресурс" | "Ресурсы" => BannerIcon::Resource,
+            _ => BannerIcon::Bag,
+        };
+    }
+    for eff in effects {
+        match eff.id.as_str() {
+            "cards" | "card_vortex" => return BannerIcon::Card,
+            "coins" | "coin_fountain" => return BannerIcon::Gold,
+            "loot_rain" => return BannerIcon::Bag,
+            _ => {}
+        }
+    }
+    for eff in effects {
+        for layer in &eff.layers {
+            match layer.kind {
+                LayerKind::Cards { .. } | LayerKind::Vortex { .. } => return BannerIcon::Card,
+                LayerKind::Coins { .. } | LayerKind::Fountain { .. } => return BannerIcon::Gold,
+                LayerKind::Loot { .. } => return BannerIcon::Bag,
+                _ => {}
+            }
+        }
+    }
+    BannerIcon::Trophy
+}
+
+fn banner_pixels(icon: BannerIcon) -> &'static Pixels {
+    match icon {
+        BannerIcon::Card => crate::assets::card(),
+        BannerIcon::Gold => crate::assets::gold(),
+        BannerIcon::Trophy => crate::assets::trophy(),
+        BannerIcon::Gear => crate::assets::gear(),
+        BannerIcon::Consumable => crate::assets::consumable(),
+        BannerIcon::Resource => crate::assets::resource(),
+        BannerIcon::Bag => crate::assets::items(),
+    }
+}
+
+const BANNER_SERIF: &str = "Palatino Linotype, Georgia, Times New Roman, serif";
+
+/// Карточка дропа в стиле Royal Quest (верхняя часть экрана, центр свободен).
+fn drop_card(latest: &FxBurst, w: f32, h: f32) -> Option<El> {
+    let active_ms = latest.active_ms.max(1);
+    let elapsed_ms = latest.started.elapsed().as_millis() as u64;
+    let p = (elapsed_ms as f32 / active_ms as f32).clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return None;
+    }
+    let t_in = (elapsed_ms as f32 / 220.0).clamp(0.0, 1.0);
+    let e = ease_out_cubic(t_in);
+    let y_top = (h * 0.10).max(44.0) - (1.0 - e) * 30.0;
+    let scale = 0.92 + 0.08 * e;
+    let alpha = ((1.0 - p) * 2.4).clamp(0.0, 1.0);
+    let icon = banner_icon(latest.category.as_deref(), &latest.effects);
+    let accent = match icon {
+        BannerIcon::Gold => Rgb { r: 1.0, g: 0.82, b: 0.4 },
+        BannerIcon::Card => Rgb { r: 0.663, g: 0.863, b: 1.0 },
+        BannerIcon::Gear => Rgb { r: 0.65, g: 0.78, b: 0.95 },
+        BannerIcon::Consumable => Rgb { r: 0.95, g: 0.48, b: 0.42 },
+        BannerIcon::Resource => Rgb { r: 0.62, g: 0.86, b: 0.55 },
+        _ => GOLD,
+    };
+    let pulse = 0.55 + 0.45 * ((elapsed_ms as f32) * 0.008).sin();
+    let px = banner_pixels(icon);
+    let (iw, ih) = px.size();
+    let ratio = iw as f32 / ih.max(1) as f32;
+    let (bw, bh) = if ratio >= 1.0 { (62.0, 62.0 / ratio) } else { (62.0 * ratio, 62.0) };
+
+    let gold_top = Color { r: 0.957, g: 0.839, b: 0.518, a: 1.0 };
+    let gold_bottom = Color { r: 0.525, g: 0.376, b: 0.122, a: 1.0 };
+    let panel = Color { r: 0.086, g: 0.094, b: 0.122, a: 0.94 };
+    let glow_r = 80.0f32;
+    let glow_a = (0.55 * pulse * 0.75).clamp(0.0, 1.0);
+
+    let slot = col()
+        .key("drop-slot")
+        .w(88.0)
+        .h(88.0)
+        .items_center()
+        .justify_center()
+        .child(
+            el().absolute(-(glow_r - 44.0), -(glow_r - 44.0))
+                .w(glow_r * 2.0)
+                .h(glow_r * 2.0)
+                .pixels(spr_glow())
+                .pixels_tint(rgba(accent, glow_a)),
+        )
+        .child(
+            col()
+                .key("drop-slot-frame")
+                .w(88.0)
+                .h(88.0)
+                .items_center()
+                .justify_center()
+                .radius(12.0)
+                .fill(Color { r: 0.06, g: 0.07, b: 0.10, a: 0.96 })
+                .border_gradient(2.0, gold_top, gold_bottom)
+                .child(el().key("drop-icon").w(bw).h(bh).pixels(px)),
+        );
+
+    let info = col()
+        .key("drop-info")
+        .grow(1.0)
+        .gap(3.0)
+        .child(
+            text("ДОРОГОЙ ДРОП")
+                .font(TextStyle::new(15.0, 700.0).family(Family::Named(BANNER_SERIF)).tracking(2.4))
+                .color(rgba(GOLD, 1.0)),
+        )
+        .child(el().w(540.0).h(1.0).fill(rgba(GOLD, 0.32)))
+        .child(
+            text(latest.name.clone())
+                .font(TextStyle::new(34.0, 700.0).family(Family::Named(BANNER_SERIF)))
+                .color(Color { r: 1.0, g: 0.965, b: 0.863, a: 1.0 })
+                .wrap(),
+        );
+
+    let card = row()
+        .key("fx-drop-card")
+        .w(700.0)
+        .gap(16.0)
+        .items_center()
+        .padding(16.0)
+        .radius(14.0)
+        .fill(panel)
+        .border_gradient(2.5, gold_top, gold_bottom)
+        .scale(scale)
+        .opacity(alpha)
+        .child(slot)
+        .child(info);
+
+    Some(
+        col().key("fx-banner")
+            .absolute(0.0, y_top)
             .w_full()
             .items_center()
-            .gap(6.0)
-            .child(
-                text("ДОРОГОЙ ДРОП")
-                    .font(TextStyle::new(13.0, 700.0).tracking(1.6))
-                    .color(Color { r: GOLD.r, g: GOLD.g, b: GOLD.b, a: card_alpha }),
-            )
-            .child(
-                text(format!("+{}", money(latest.total)))
-                    .font(TextStyle::new(banner_size, 800.0).features("'tnum' 1"))
-                    .color(Color { r: TEXT.r, g: TEXT.g, b: TEXT.b, a: card_alpha }),
-            )
-            .child(
-                text(latest.name.clone())
-                    .font(TextStyle::new(20.0, 600.0))
-                    .color(Color { r: TEXT.r, g: TEXT.g, b: TEXT.b, a: card_alpha }),
-            )
-            .child(
-                col()
-                    .key("fx-plate")
-                    .w(520.0)
-                    .h(2.0)
-                    .radius(1.0)
-                    .fill(Color { r: GOLD.r, g: GOLD.g, b: GOLD.b, a: card_alpha * 0.7 }),
-            ),
-    );
-    root
+            .child(card),
+    )
 }
 
 fn money(value: i64) -> String {
@@ -1828,7 +2185,10 @@ mod tests {
     #[test]
     fn embedded_catalog_has_all_effect_types() {
         let effects = embedded_effects();
-        for id in ["rings", "cards", "coins", "sparks", "fireworks", "meteors", "lightning", "confetti", "stars", "flash"] {
+        for id in [
+            "rings", "cards", "coins", "sparks", "fireworks", "meteors", "lightning",
+            "confetti", "stars", "coin_fountain", "loot_rain", "card_vortex", "flash",
+        ] {
             assert!(effects.iter().any(|e| e.id == id), "нет встроенного эффекта {id}");
             assert!(catalog_info().iter().any(|(x, _)| x == id), "нет эффекта {id} в каталоге");
         }
@@ -1908,6 +2268,36 @@ mod tests {
         let b = effect_elements(&eff, 300, 1920.0, 1080.0, 777, 1.0, 1.0, "x");
         assert_eq!(a.len(), b.len());
         assert!(!a.is_empty());
+    }
+
+    #[test]
+    fn banner_icon_maps_category_and_effect_themes() {
+        // Категория из движка имеет приоритет: иконка типа предмета.
+        assert_eq!(banner_icon(Some("Карта"), &[]), BannerIcon::Card);
+        assert_eq!(banner_icon(Some("Трофей"), &[]), BannerIcon::Trophy);
+        assert_eq!(banner_icon(Some("Экипировка"), &[]), BannerIcon::Gear);
+        assert_eq!(banner_icon(Some("Оружие"), &[]), BannerIcon::Gear);
+        assert_eq!(banner_icon(Some("Расходник"), &[]), BannerIcon::Consumable);
+        assert_eq!(banner_icon(Some("Ресурс"), &[]), BannerIcon::Resource);
+        assert_eq!(banner_icon(Some("Неизвестно"), &[]), BannerIcon::Bag);
+        assert_eq!(banner_icon(Some("Экипировка"), &resolve_kind("cards")), BannerIcon::Gear);
+        // Без категории (предпросмотр/старые сообщения) — по эффектам дропа.
+        assert_eq!(banner_icon(None, &resolve_kind("cards")), BannerIcon::Card);
+        assert_eq!(banner_icon(None, &resolve_kind("card_vortex")), BannerIcon::Card);
+        assert_eq!(banner_icon(None, &resolve_kind("coins")), BannerIcon::Gold);
+        assert_eq!(banner_icon(None, &resolve_kind("coin_fountain")), BannerIcon::Gold);
+        assert_eq!(banner_icon(None, &resolve_kind("loot_rain")), BannerIcon::Bag);
+        assert_eq!(banner_icon(None, &resolve_kind("rings")), BannerIcon::Trophy);
+        assert_eq!(banner_icon(None, &resolve_kind("cards,coins")), BannerIcon::Card);
+        assert_eq!(banner_icon(None, &resolve_kind("coins,cards")), BannerIcon::Gold);
+        // Карточка хранит категорию burst'а и строится для активного дропа.
+        let mut fx = FxState::default();
+        fx.configure(0, 2.2, 1.0);
+        assert!(fx.trigger_with_category("Клинок", 1000, "cards", Some("Экипировка")));
+        let burst = fx.bursts.last().unwrap().clone();
+        assert_eq!(burst.category.as_deref(), Some("Экипировка"));
+        assert_eq!(banner_icon(burst.category.as_deref(), &burst.effects), BannerIcon::Gear);
+        assert!(drop_card(&burst, 1920.0, 1080.0).is_some());
     }
 
     #[test]

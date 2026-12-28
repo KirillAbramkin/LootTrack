@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "id": "coin_fountain",
+  "name": "Фонтан монет",
+  "duration_ms": 2200,
+  "layers": [
+    {
+      "type": "fountain",
+      "delay_ms": 0,
+      "seed": 0,
+      "count": 34,
+      "start_radius": 90,
+      "angle_min": 195,
+      "angle_max": 345,
+      "speed_min": 620,
+      "speed_max": 1150,
+      "gravity": 1400,
+      "size_min": 30,
+      "size_max": 54,
+      "spin_speed": 5.0,
+      "glow": 0.55,
+      "alpha": 1.0,
+      "spawn_ms": 220,
+      "life_ms": 1200
+    }
+  ]
+}

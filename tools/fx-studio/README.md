@@ -34,8 +34,9 @@
   "name": "Карты",
   "duration_ms": 2200,
   "layers": [
-    { "type": "cards", "delay_ms": 0, "seed": 0, "count": 18, "speed_min": 0.75,
-      "speed_max": 1.4, "size": 64, "alpha": 0.95, "fade": 0.55, "safe_radius": 300 }
+    { "type": "cards", "delay_ms": 0, "seed": 0, "count": 16, "speed_min": 0.75,
+      "speed_max": 1.4, "size": 64, "alpha": 0.95, "fade": 0.55, "safe_radius": 300,
+      "sway_px": 18, "sway_cycles": 1.2, "tilt_deg": 7 }
   ]
 }
 ```
@@ -45,6 +46,15 @@
 
 Стиль — Royal Quest: золото, тёплые искры, холодные молнии, магические звёзды; центр экрана по
 возможности свободен (лучи/искры расходятся от центра наружу, падающее и метеоры обходят центр).
+**Иконки в студии — настоящие из приложения:** `assets.js` собирается `build_assets.py` из
+`ui-rune/assets` (`card.png`, `gold.png`, `trophy.png`, `gear.png`, `consumable.png`,
+`resource.png`, `items.png`, `exp.png`, `unknown.png`, `royal/slot32.png`, `royal/logo.png`);
+карты, монеты, добыча и карточка дропа рисуются ими же (как в `LootTrack.exe`).
+**Карточка дропа** (вверху экрана, как в приложении): тёмная панель с золотой рамкой, слот с
+иконкой типа предмета и пульсирующим свечением, заголовок `ДОРОГОЙ ДРОП` и название предмета
+крупно (Palatino Linotype/Georgia) — **без стоимости**; вход с подъездом/масштабом и плавное
+затухание. В панели студии можно выбрать название и иконку типа (авто/карта/монета/трофей/
+экипировка/расходник/ресурс/сумка); в приложении тип приходит из движка (категория предмета).
 
 | type | что рисует |
 | --- | --- |
@@ -57,6 +67,9 @@
 | `lightning` | ветвящиеся молнии волнами: свечение + ядро + белая сердцевина, двойное мерцание, вспышка в точке удара (`bolts`, `waves`, `interval_ms`, `spawn_ms`, `life_ms`, `x_min/max`, `y_top`, `y_bottom`, `segments`, `jitter`, `branches`, `thickness`, `color`, `alpha`) |
 | `confetti` | бумажные прямоугольники с бликом: кувыркаются (вращение + сжатие), покачиваются, обходят центр (`count`, `colors[]`, `size_min/max`, `speed_min/max`, `sway_px`, `sway_cycles`, `spin_cycles`, `alpha`, `fade`, `ratio`, `safe_radius`) |
 | `stars` | настоящие звёзды: 4-лучевые искорки и 5-конечные звёзды, свечение, мерцание; центр свободен (`count`, `colors[]`, `size_min/max`, `spawn_ms`, `life_ms`, `x_min/max`, `y_min/max`, `center_radius`, `five_point_ratio`, `alpha`) |
+| `fountain` | фонтан монет: настоящие `gold.png` вылетают из кольца вокруг центра вверх/в стороны, гравитация, вращение (`count`, `start_radius`, `angle_min/max`, `speed_min/max`, `gravity`, `size_min/max`, `spin_speed`, `glow`, `alpha`, `spawn_ms`, `life_ms`) |
+| `loot` | дождь добычи: падают иконки `trophy/gear/consumable/resource/items` с покачиванием/наклоном, обходят центр (`count`, `speed_min/max`, `size_min/max`, `sway_px`, `sway_cycles`, `tilt_deg`, `alpha`, `fade`, `safe_radius`) |
+| `vortex` | вихрь карт: настоящие `card.png` кружат по орбите вокруг центра и разлетаются (`count`, `radius_start`, `radius_end`, `turns`, `wobble_px`, `size_min/max`, `spin_cycles`, `clockwise` — чекбокс, `alpha`, `fade`) |
 | `flash` | мягкая вспышка на весь экран (`color`, `alpha`, `fade_p`) |
 
 В одном эффекте можно комбинировать любые слои — например, `rings` + `sparks` + `flash`.
@@ -77,4 +90,5 @@
 
 ```
 .venv\Scripts\python.exe tools\fx-studio\build_presets.py
+.venv\Scripts\python.exe tools\fx-studio\build_assets.py
 ```
