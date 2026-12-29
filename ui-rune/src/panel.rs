@@ -84,15 +84,18 @@ pub enum SettingsTab {
     #[default]
     Basic,
     Advanced,
+    /// «Инфо» — «О программе» (тот же текст, что в окне info), без формы настроек.
+    Info,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 2] = [SettingsTab::Basic, SettingsTab::Advanced];
+    pub const ALL: [SettingsTab; 3] = [SettingsTab::Basic, SettingsTab::Advanced, SettingsTab::Info];
 
     pub fn key(self) -> &'static str {
         match self {
             SettingsTab::Basic => "basic",
             SettingsTab::Advanced => "advanced",
+            SettingsTab::Info => "info",
         }
     }
 
@@ -100,6 +103,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Basic => "Основные",
             SettingsTab::Advanced => "Расширенные",
+            SettingsTab::Info => "Инфо",
         }
     }
 }
@@ -2804,7 +2808,7 @@ fn update_modal(s: &State) -> El {
         .child(card)
 }
 
-/// Карточка «О ПРОГРАММЕ» внизу вкладки «Основные»: тот же текст, что в окне info.
+/// Карточка «О ПРОГРАММЕ» во вкладке «Инфо»: тот же текст, что в окне info.
 fn about_card() -> El {
     panel_card("card-about", "О ПРОГРАММЕ", vec![crate::info::message_content()])
 }
@@ -3725,18 +3729,21 @@ fn hall_of_fame_view() -> El {
     }
     let mut rows: Vec<El> = Vec::new();
     for (i, nick) in list.iter().enumerate() {
-        rows.push(
-            row()
-                .key(format!("fame-row-{i}"))
-                .w_full()
-                .items_center()
-                .gap(10.0)
-                .padding(8.0)
-                .radius(8.0)
-                .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
-                .child(el().w(29.0).h(24.0).pixels(crate::assets::hall_crown()))
-                .child(text(nick.clone()).font(SECTION).color(TEXT)),
-        );
+        let mut row_el = row()
+            .key(format!("fame-row-{i}"))
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .padding(8.0)
+            .radius(8.0)
+            .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+            .child(el().w(29.0).h(24.0).pixels(crate::assets::hall_crown()))
+            .child(text(nick.clone()).font(SECTION).color(TEXT));
+        let note = crate::supporters::note_for(nick);
+        if !note.is_empty() {
+            row_el = row_el.child(text(format!("— {}", note)).font(SECTION).color(DIM));
+        }
+        rows.push(row_el);
     }
     let mut list_col = col()
         .key("fame-list")
@@ -4326,6 +4333,7 @@ fn settings_view(s: &State) -> El {
         let hint = match tab {
             SettingsTab::Basic => "Основные: интерфейс, тема, захват, опыт, карты, звук",
             SettingsTab::Advanced => "Расширенные: OCR, сессии и поиск, эффект дропа, сервис",
+            SettingsTab::Info => "Инфо: О программе, поддержка автора и ссылка на GitHub",
         };
         tabs.push_child(
             btn(&format!("settings-tab-{}", tab.key()), tab.label(), if active { GOLD } else { DIM })
@@ -4341,6 +4349,7 @@ fn settings_view(s: &State) -> El {
         root.push_child(wizard_card(p, s.stats.window_found));
     }
     root.push_child(tabs);
+    if p.settings_tab != SettingsTab::Info {
     root.push_child(
         row()
             .key("settings-actions")
@@ -4393,11 +4402,12 @@ fn settings_view(s: &State) -> El {
                     }),
             )
             .child(
-                text("Изменения применяются целиком — с обеих вкладок")
+                text("Изменения применяются целиком — с любой вкладки")
                     .font(SECTION)
                     .color(DIM),
             ),
     );
+    }
     match p.settings_tab {
         SettingsTab::Basic => {
             root.push_child(profiles_card(s));
@@ -4410,7 +4420,6 @@ fn settings_view(s: &State) -> El {
             root.push_child(sound_card);
             root.push_child(hotkeys_card(p));
             root.push_child(update_card(s));
-            root.push_child(about_card());
         }
         SettingsTab::Advanced => {
             root.push_child(ocr_card);
@@ -4437,6 +4446,9 @@ fn settings_view(s: &State) -> El {
                     ),
                 ],
             ));
+        }
+        SettingsTab::Info => {
+            root.push_child(about_card());
         }
     }
     root
@@ -5714,10 +5726,13 @@ mod tests {
     }
 
     #[test]
-    fn about_card_builds_in_settings_basic() {
+    fn about_card_builds_in_settings_info_tab() {
         assert_eq!(about_card().key_ref(), Some("card-about"));
         let mut s = state();
         s.panel.section = Section::Settings;
+        s.panel.settings_tab = SettingsTab::Info;
+        assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
+        // «О программе» живёт во вкладке «Инфо», а не в «Основных».
         s.panel.settings_tab = SettingsTab::Basic;
         assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
     }
@@ -5823,11 +5838,13 @@ mod tests {
     #[test]
     fn settings_tabs_and_views_build_for_both_tabs_with_and_without_wizard() {
         assert_eq!(SettingsTab::default(), SettingsTab::Basic);
-        assert_eq!(SettingsTab::ALL, [SettingsTab::Basic, SettingsTab::Advanced]);
+        assert_eq!(SettingsTab::ALL, [SettingsTab::Basic, SettingsTab::Advanced, SettingsTab::Info]);
         assert_eq!(SettingsTab::Basic.label(), "Основные");
         assert_eq!(SettingsTab::Advanced.label(), "Расширенные");
+        assert_eq!(SettingsTab::Info.label(), "Инфо");
         assert_eq!(SettingsTab::Basic.key(), "basic");
         assert_eq!(SettingsTab::Advanced.key(), "advanced");
+        assert_eq!(SettingsTab::Info.key(), "info");
 
         let mut s = state();
         s.panel.section = Section::Settings;

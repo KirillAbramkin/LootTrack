@@ -344,10 +344,18 @@ def check() -> int:
     except (OSError, json.JSONDecodeError) as exc:
         print(f"битый supporters.json: {exc}")
         return 1
-    if not isinstance(supporters, list) or not all(
-        isinstance(x, str) and x.strip() for x in supporters
-    ):
-        print("supporters.json: нужен JSON-массив непустых ников")
+    def supporter_name(item):
+        if isinstance(item, str):
+            return item.strip()
+        if isinstance(item, dict):
+            for key in ("name", "nick"):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+        return ""
+
+    if not isinstance(supporters, list) or not all(supporter_name(x) for x in supporters):
+        print("supporters.json: нужен JSON-массив ников (строки или {name, note})")
         return 1
     print(f"supporters: {len(supporters)}")
     icons_path = TARGET / "item_icons.db"

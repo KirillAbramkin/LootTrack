@@ -2,15 +2,21 @@
 //!
 //! Список лежит в `supporters.json` (рядом с exe / в data-dir / в корне проекта),
 //! хронологический, без топа/сумм/дат; пополняется вручную без пересборки exe.
+//! Форматы: массив строк `["Ник"]` или массив объектов `[{"name":"Ник","note":"за тестирование"}]`
+//! (также `nick` и обёртка `{"supporters":[...]}`); `note` — необязательная подпись
+//! в «Зале славы» (в надписях «Спасибо, <ник>!» показывается только ник).
 //! Файла нет или список пуст — вкладка «Зал славы» доступна, но показывает
 //! заглушку «Здесь могли быть ВЫ», а надписи «Спасибо, <ник>!» не показываются.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 
+static ENTRIES: OnceLock<Vec<(String, String)>> = OnceLock::new();
 static LIST: OnceLock<Vec<String>> = OnceLock::new();
+static NOTES: OnceLock<HashMap<String, String>> = OnceLock::new();
 static DATA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn set_data_dir(path: &Path) {
@@ -19,19 +25,24 @@ pub fn set_data_dir(path: &Path) {
     }
 }
 
-fn add_name(out: &mut Vec<String>, name: &str) {
+fn add_entry(out: &mut Vec<(String, String)>, name: &str, note: &str) {
     let name = name.trim();
     if name.is_empty() {
         return;
     }
-    if !out.iter().any(|x| x == name) {
-        out.push(name.to_string());
+    let note = note.trim();
+    if let Some(pos) = out.iter().position(|(n, _)| n == name) {
+        if !note.is_empty() {
+            out[pos].1 = note.to_string();
+        }
+        return;
     }
+    out.push((name.to_string(), note.to_string()));
 }
 
-/// Разбирает JSON: массив строк, `{"supporters": [...]}` или `{"supporters":[{"name": ...}]}`.
-fn parse_supporters(raw: &Value) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// Разбирает JSON: массив строк/объектов или `{"supporters": [...]}` → `(ник, заметка)`.
+fn parse_supporters(raw: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
     let items: &[Value] = match raw {
         Value::Array(a) => a.as_slice(),
         Value::Object(o) => o
@@ -43,15 +54,16 @@ fn parse_supporters(raw: &Value) -> Vec<String> {
     };
     for item in items {
         match item {
-            Value::String(s) => add_name(&mut out, s),
+            Value::String(s) => add_entry(&mut out, s, ""),
             Value::Object(o) => {
                 let name = o
                     .get("name")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| o.get("nick").and_then(Value::as_str));
+                let note = o.get("note").and_then(Value::as_str).unwrap_or("");
                 if let Some(s) = name {
-                    add_name(&mut out, s);
+                    add_entry(&mut out, s, note);
                 }
             }
             _ => {}
@@ -61,7 +73,7 @@ fn parse_supporters(raw: &Value) -> Vec<String> {
 }
 
 /// Читает список из конкретного файла; ошибки/пустой файл → пустой список.
-pub(crate) fn load_from(path: &Path) -> Vec<String> {
+pub(crate) fn load_from(path: &Path) -> Vec<(String, String)> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
@@ -97,7 +109,7 @@ fn candidate_paths() -> Vec<PathBuf> {
     out
 }
 
-fn load() -> Vec<String> {
+fn load() -> Vec<(String, String)> {
     for path in candidate_paths() {
         if path.is_file() {
             return load_from(&path);
@@ -106,9 +118,32 @@ fn load() -> Vec<String> {
     Vec::new()
 }
 
+fn ensure() {
+    let entries = ENTRIES.get_or_init(load);
+    let _ = LIST.get_or_init(|| entries.iter().map(|(name, _)| name.clone()).collect());
+    let _ = NOTES.get_or_init(|| {
+        entries
+            .iter()
+            .filter(|(_, note)| !note.is_empty())
+            .map(|(name, note)| (name.clone(), note.clone()))
+            .collect()
+    });
+}
+
 /// Список ников (хронологический). Кэшируется на время работы приложения.
 pub fn list() -> &'static [String] {
-    LIST.get_or_init(load).as_slice()
+    ensure();
+    LIST.get().map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// Необязательная заметка к нику (например, «за тестирование»); пусто — заметки нет.
+pub fn note_for(name: &str) -> &'static str {
+    ensure();
+    NOTES
+        .get()
+        .and_then(|notes| notes.get(name.trim()))
+        .map(String::as_str)
+        .unwrap_or("")
 }
 
 #[cfg(test)]
@@ -132,9 +167,35 @@ mod tests {
     #[test]
     fn parses_array_object_and_dedup_with_order() {
         let raw: Value = serde_json::from_str(r#"[" Гаубица ", "ActiveBaby", "", "Гаубица", "Murder"]"#).unwrap();
-        assert_eq!(parse_supporters(&raw), vec!["Гаубица", "ActiveBaby", "Murder"]);
+        assert_eq!(
+            parse_supporters(&raw),
+            vec![
+                ("Гаубица".to_string(), String::new()),
+                ("ActiveBaby".to_string(), String::new()),
+                ("Murder".to_string(), String::new())
+            ]
+        );
         let raw: Value = serde_json::from_str(r#"{"supporters":[{"name":"Разлом"},{"nick":"WitherBlade"},"Гаубица"]}"#).unwrap();
-        assert_eq!(parse_supporters(&raw), vec!["Разлом", "WitherBlade", "Гаубица"]);
+        assert_eq!(
+            parse_supporters(&raw),
+            vec![
+                ("Разлом".to_string(), String::new()),
+                ("WitherBlade".to_string(), String::new()),
+                ("Гаубица".to_string(), String::new())
+            ]
+        );
+        // Заметка (`note`): сохраняется/уточняется; в надписях «Спасибо» используется только ник.
+        let raw: Value = serde_json::from_str(
+            r#"[{"name":"ГубкаБот","note":"за тестирование"},{"name":"ГубкаБот"},{"nick":"Альт","note":"  друг  "}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_supporters(&raw),
+            vec![
+                ("ГубкаБот".to_string(), "за тестирование".to_string()),
+                ("Альт".to_string(), "друг".to_string())
+            ]
+        );
         assert!(parse_supporters(&serde_json::json!([])).is_empty());
         assert!(parse_supporters(&serde_json::json!({"supporters": []})).is_empty());
         assert!(parse_supporters(&serde_json::json!({"other": ["x"]})).is_empty());
@@ -148,7 +209,19 @@ mod tests {
         std::fs::write(&path, "\u{feff}[\"Гаубица\", \"ActiveBaby\", \"Murder\", \"Разлом\", \"WitherBlade\"]").unwrap();
         assert_eq!(
             load_from(&path),
-            vec!["Гаубица", "ActiveBaby", "Murder", "Разлом", "WitherBlade"]
+            vec![
+                ("Гаубица".to_string(), String::new()),
+                ("ActiveBaby".to_string(), String::new()),
+                ("Murder".to_string(), String::new()),
+                ("Разлом".to_string(), String::new()),
+                ("WitherBlade".to_string(), String::new())
+            ]
+        );
+        let noted = dir.join("noted.json");
+        std::fs::write(&noted, r#"[{"name":"ГубкаБот","note":"за тестирование"}]"#).unwrap();
+        assert_eq!(
+            load_from(&noted),
+            vec![("ГубкаБот".to_string(), "за тестирование".to_string())]
         );
         let bad = dir.join("bad.json");
         std::fs::write(&bad, b"{not json").unwrap();
@@ -158,12 +231,17 @@ mod tests {
     }
 
     #[test]
-    fn repo_example_is_empty_placeholder() {
-        // Тестовые ники убраны: в репозитории supporters.json — пустой массив,
-        // в «Зале славы» пока заглушка «Здесь могли быть ВЫ».
+    fn repo_example_has_first_supporter_with_note() {
+        // Первый реальный сторонник: ГубкаБот — за тестирование.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("supporters.json");
         let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(raw.as_array().is_some_and(|a| a.is_empty()), "supporters.json должен быть пустым массивом: {raw}");
-        assert!(load_from(&path).is_empty());
+        let arr = raw.as_array().expect("supporters.json — массив");
+        assert_eq!(arr.len(), 1, "{raw}");
+        assert_eq!(arr[0]["name"], "ГубкаБот");
+        assert_eq!(arr[0]["note"], "за тестирование");
+        assert_eq!(
+            load_from(&path),
+            vec![("ГубкаБот".to_string(), "за тестирование".to_string())]
+        );
     }
 }
