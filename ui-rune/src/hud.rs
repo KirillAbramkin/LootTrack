@@ -1437,15 +1437,20 @@ fn meta_row(s: &State, location_in_header: bool) -> El {
         );
         meta = meta.child(el().w(6.0));
     }
+    // Ник показывается всегда (даже когда локация уже в статусе-шапке),
+    // с ограничением ширины и подсказкой — чтобы не выходить за узкий HUD.
+    if !s.stats.character.is_empty() && s.stats.character != "Неизвестно" {
+        meta = meta.child(
+            text(s.stats.character.clone())
+                .font(theme::section(theme))
+                .color(c_dim(theme))
+                .w(90.0)
+                .truncate()
+                .help(s.stats.character.clone()),
+        );
+        meta = meta.child(el().w(6.0));
+    }
     if !location_in_header {
-        if !s.stats.character.is_empty() && s.stats.character != "Неизвестно" {
-            meta = meta.child(
-                text(s.stats.character.clone())
-                    .font(theme::section(theme))
-                    .color(c_dim(theme)),
-            );
-            meta = meta.child(el().w(6.0));
-        }
         meta = meta.child(text(s.stats.location.clone()).font(theme::section(theme)).color(c_dim(theme)));
     }
     meta

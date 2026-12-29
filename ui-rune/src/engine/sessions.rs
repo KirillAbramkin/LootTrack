@@ -29,7 +29,7 @@ pub struct SessionStore {
 impl SessionStore {
     pub fn new(dir: PathBuf, db: Option<Arc<Mutex<Database>>>) -> Self {
         let _ = fs::create_dir_all(&dir);
-        let current = Self::make_file_in(&dir, None);
+        let current = Self::make_file_in(&dir, None, db.as_ref());
         let history = if db.is_some() {
             Vec::new()
         } else {
@@ -64,11 +64,18 @@ impl SessionStore {
         }
     }
 
-    fn make_file_in(dir: &Path, exclude: Option<&str>) -> String {
+    fn make_file_in(dir: &Path, exclude: Option<&str>, db: Option<&Arc<Mutex<Database>>>) -> String {
         let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
         let mut name = format!("session_{}.json", stamp);
         let mut index = 1;
-        while dir.join(&name).exists() || exclude.map(|e| e == name).unwrap_or(false) {
+        let busy = |n: &str| {
+            dir.join(n).exists()
+                || exclude.map(|e| e == n).unwrap_or(false)
+                // В БД-режиме JSON-файлы не создаются: без проверки БД два rotate
+                // в одну секунду дали бы одно имя и перезаписали бы сессию.
+                || db.map(|d| d.lock().unwrap().session_exists(n)).unwrap_or(false)
+        };
+        while busy(&name) {
             name = format!("session_{}_{}.json", stamp, index);
             index += 1;
         }
@@ -85,7 +92,7 @@ impl SessionStore {
 
     pub fn rotate(&mut self) -> String {
         let previous = self.current_file.clone();
-        self.current_file = Self::make_file_in(&self.dir, Some(&previous));
+        self.current_file = Self::make_file_in(&self.dir, Some(&previous), self.db.as_ref());
         super::log_info("data.sessions", &format!("Новая сессия: {}", self.current_file));
         self.current_file.clone()
     }
@@ -507,18 +514,6 @@ impl SessionStore {
                 let s = s.trim();
                 if !s.is_empty() && s != "Неизвестно" {
                     found.insert(s.to_string());
-                }
-            }
-            if let Some(payload) = entry
-                .get("file")
-                .and_then(Value::as_str)
-                .and_then(|name| self.load_session(name))
-            {
-                if let Some(s) = payload.get("character").and_then(Value::as_str) {
-                    let s = s.trim();
-                    if !s.is_empty() && s != "Неизвестно" {
-                        found.insert(s.to_string());
-                    }
                 }
             }
         }

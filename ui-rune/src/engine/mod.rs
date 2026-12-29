@@ -395,6 +395,26 @@ fn open_active_profile_database(paths: &Paths, registry: &mut ProfileRegistry) -
     open_base_database(paths)
 }
 
+/// Обработка одного чтения OCR ника: `(новый pending, ник к применению)`.
+/// Мусор сбрасывает pending; совпадение с текущим ником — ничего; второй
+/// одинаковый кандидат подряд подтверждает установку/смену ника.
+fn character_ocr_step(
+    current: &str,
+    pending: Option<&str>,
+    raw: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(nick) = clean_character(raw) else {
+        return (None, None);
+    };
+    if current != UNKNOWN_CHARACTER && same_character(current, &nick) {
+        return (None, None);
+    }
+    match pending {
+        Some(p) if same_character(p, &nick) => (None, Some(nick)),
+        _ => (Some(nick), None),
+    }
+}
+
 impl Engine {
     fn profile_entry_json(&self, profile: &profiles::Profile) -> Value {
         json!({
@@ -918,7 +938,8 @@ impl Engine {
 
     /// Подтверждённый OCR ник: первый ник устанавливается без разделения,
     /// смена персонажа при активной сессии ≥ 10 с сохраняет текущую сессию
-    /// и начинает новую (как смена локации).
+    /// и начинает новую (как смена локации). Локация того же окна игры в новой
+    /// сессии сохраняется, чтобы дропы не уходили в «Неизвестно».
     fn apply_character(&mut self, nick: &str, allow_split: bool) -> Result<(bool, bool), String> {
         let Some(nick) = clean_character(nick) else {
             return Ok((false, false));
@@ -935,13 +956,19 @@ impl Engine {
         let split = allow_split && self.stats.elapsed() >= Self::CHARACTER_SPLIT_MIN_SECONDS;
         let mut saved = false;
         if split {
+            let prev_location = self.stats.location.clone();
             saved = match self.try_save() {
                 Ok(saved) => saved,
                 Err(err) => return Err(format!("Не удалось сохранить сессию: {err}")),
             };
             self.store.rotate();
             self.stats.reset();
+            if prev_location != UNKNOWN_LOCATION {
+                self.stats.set_location(&prev_location);
+            }
             self.stats.set_character(&nick);
+            self.loc_detector.reset();
+            self.last_loc_scan = None;
             self.last_save = Instant::now();
             let text = if saved {
                 "Персонаж сменён — сессия сохранена"
@@ -954,6 +981,17 @@ impl Engine {
         }
         self.push_stats();
         Ok((saved, split))
+    }
+
+    /// Сбрасывает статистику сессии, сохраняя ник персонажа (свойство текущего
+    /// окна игры, как при `reset` из HUD/router).
+    pub(crate) fn reset_stats_keep_character(&mut self) {
+        let character = self.stats.character.clone();
+        self.stats.reset();
+        if character != UNKNOWN_CHARACTER {
+            self.stats.set_character(&character);
+        }
+        self.pending_character = None;
     }
 
     /// OCR области «Ник персонажа»: невалидный текст игнорируется, новый ник
@@ -986,29 +1024,20 @@ impl Engine {
             Some(t) => t,
             None => return,
         };
-        let Some(nick) = clean_character(&text) else {
-            self.pending_character = None;
-            if self.stats.character == UNKNOWN_CHARACTER {
-                log_debug("engine", &format!("Отброшен OCR ника: {:?}", text));
-            }
-            return;
-        };
-        let current = self.stats.character.clone();
-        if current != UNKNOWN_CHARACTER && same_character(&current, &nick) {
-            self.pending_character = None;
-            return;
+        if clean_character(&text).is_none() && self.stats.character == UNKNOWN_CHARACTER {
+            log_debug("engine", &format!("Отброшен OCR ника: {:?}", text));
         }
-        match self.pending_character.take() {
-            Some(pending) if same_character(&pending, &nick) => {
-                if let Err(err) = self.apply_character(&nick, true) {
-                    log_warn(
-                        "engine",
-                        &format!("Смена персонажа отменена, сессия не сброшена: {err}"),
-                    );
-                    self.notify("Не удалось сохранить сессию — данные не сброшены", "warn");
-                }
+        let (next_pending, confirmed) =
+            character_ocr_step(&self.stats.character, self.pending_character.as_deref(), &text);
+        self.pending_character = next_pending;
+        if let Some(nick) = confirmed {
+            if let Err(err) = self.apply_character(&nick, true) {
+                log_warn(
+                    "engine",
+                    &format!("Смена персонажа отменена, сессия не сброшена: {err}"),
+                );
+                self.notify("Не удалось сохранить сессию — данные не сброшены", "warn");
             }
-            _ => self.pending_character = Some(nick),
         }
     }
 
@@ -1277,14 +1306,8 @@ impl Engine {
                 }
             };
             self.store.rotate();
-            let character = self.stats.character.clone();
-            self.stats.reset();
-            // Ник персонажа — свойство текущего окна игры, при сбросе сессии
-            // он остаётся (как и локация до следующего скана).
-            if character != UNKNOWN_CHARACTER {
-                self.stats.set_character(&character);
-            }
-            self.pending_character = None;
+            // Ник персонажа — свойство текущего окна игры, при сбросе сессии он остаётся.
+            self.reset_stats_keep_character();
             self.last_save = Instant::now();
             if saved {
                 self.notify("Сессия сохранена, начата новая", "ok");
@@ -1781,35 +1804,89 @@ mod tests {
         assert!(engine.store.analytics_sessions().is_empty());
 
         // Активная сессия ≥ 10 с: смена персонажа сохраняет сессию и начинает новую.
+        // Локация того же окна сохраняется в новой сессии (не «Неизвестно»).
         engine.stats.set_location("Пещеры");
         engine.stats.shift_start_for_test(11.0);
         engine.stats.apply(&gold(200));
         assert_eq!(engine.apply_character("Кирилл", true).unwrap(), (true, true));
         assert_eq!(engine.stats.character, "Кирилл");
+        assert_eq!(engine.stats.location, "Пещеры", "локация сохраняется при смене персонажа");
         assert_eq!(engine.stats.gold, 0);
+        let loc_stats = engine.stats.snapshot().location_stats;
+        assert!(
+            loc_stats.iter().any(|l| l.location == "Пещеры" && l.is_current),
+            "локация новой сессии в статистике: {loc_stats:?}"
+        );
         let saved = engine.store.analytics_sessions();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].character, "Альт");
         assert_eq!(saved[0].gold, 300);
+        assert_eq!(saved[0].location, "Пещеры");
         assert!(captured
             .lock()
             .unwrap()
             .iter()
             .any(|m| m["t"] == "notice" && m["text"] == "Персонаж сменён — сессия сохранена"));
-
-        // Смена локации сохраняет ник в новой сессии.
-        engine.stats.apply(&gold(50));
+        // Золото после split относится к сохранённой локации «Пещеры», а не к следующей.
+        engine.stats.apply(&Event::Gold(GoldEvent {
+            amount: 50,
+            time: "12:00:01".to_string(),
+            location: "Пещеры".to_string(),
+        }));
         engine.stats.shift_start_for_test(11.0);
         engine.apply_location("Лес Теней".to_string(), true).unwrap();
         assert_eq!(engine.stats.location, "Лес Теней");
         assert_eq!(engine.stats.character, "Кирилл");
+        let saved = engine.store.analytics_sessions();
+        assert_eq!(saved.len(), 2);
+        let kir_pesh = saved
+            .iter()
+            .find(|s| s.character == "Кирилл" && s.location == "Пещеры")
+            .expect("сессия Кирилла в Пещерах");
+        assert_eq!(kir_pesh.gold, 50, "золото после смены персонажа осталось в Пещерах");
 
-        // «Сброс» сессии ник не теряет.
+        // «Сброс» сессии (engine, router, удаление текущей/истории) ник не теряет.
         engine.stats.apply(&gold(10));
         engine.handle_command(cmd("reset", 7));
         assert_eq!(engine.stats.character, "Кирилл");
         assert_eq!(engine.stats.location, UNKNOWN_LOCATION);
         assert_eq!(engine.stats.gold, 0);
+        engine.router_apply("reset", &json!({})).unwrap();
+        assert_eq!(engine.stats.character, "Кирилл");
+        let current = engine.store.current_file().to_string();
+        engine.router_apply("delete_session", &json!({"file": current})).unwrap();
+        assert_eq!(engine.stats.character, "Кирилл");
+        engine.router_apply("clear_history", &json!({})).unwrap();
+        assert_eq!(engine.stats.character, "Кирилл");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn character_ocr_step_requires_two_matching_reads() {
+        // Мусор сбрасывает кандидата.
+        assert_eq!(character_ocr_step(UNKNOWN_CHARACTER, Some("Кирилл"), "!!! оооо"), (None, None));
+        // Первое чтение — только кандидат.
+        assert_eq!(
+            character_ocr_step(UNKNOWN_CHARACTER, None, "Кирилл"),
+            (Some("Кирилл".to_string()), None)
+        );
+        // Второе такое же (без учёта регистра) — подтверждение.
+        assert_eq!(
+            character_ocr_step(UNKNOWN_CHARACTER, Some("Кирилл"), "КИРИЛЛ"),
+            (None, Some("КИРИЛЛ".to_string()))
+        );
+        // Другой кандидат заменяет прежний.
+        assert_eq!(
+            character_ocr_step(UNKNOWN_CHARACTER, Some("Кирилл"), "Альт"),
+            (Some("Альт".to_string()), None)
+        );
+        // Текущий ник ничего не меняет и сбрасывает pending.
+        assert_eq!(character_ocr_step("Кирилл", Some("Альт"), "Кирилл"), (None, None));
+        // Смена персонажа: кандидат не равен текущему, подтверждается вторым чтением.
+        assert_eq!(
+            character_ocr_step("Кирилл", Some("Альт"), "Альт"),
+            (None, Some("Альт".to_string()))
+        );
+        assert_eq!(character_ocr_step("Кирилл", None, "Кирилл"), (None, None));
     }
 }

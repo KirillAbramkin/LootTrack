@@ -528,12 +528,8 @@ impl Engine {
             "clear_unknown" => self.cmd_clear_unknown(data),
             "get_unknowns" => self.cmd_get_unknowns(data),
             "reset" => {
-                let character = self.stats.character.clone();
-                self.stats.reset();
                 // Ник персонажа — свойство текущего окна игры, при сбросе остаётся.
-                if character != super::parser::UNKNOWN_CHARACTER {
-                    self.stats.set_character(&character);
-                }
+                self.reset_stats_keep_character();
                 Ok(json!({}))
             }
             "get_sessions" => self.cmd_get_sessions(data),
@@ -853,14 +849,15 @@ impl Engine {
         }
         let deleted = self.store.delete_session(&file);
         if is_current {
-            self.stats.reset();
+            // Ник персонажа — свойство текущего окна игры, при сбросе остаётся.
+            self.reset_stats_keep_character();
         }
         Ok(json!({"deleted": deleted, "file": file, "reset": is_current}))
     }
 
     fn cmd_clear_history(&mut self) -> Value {
         let removed = self.store.clear_history(true);
-        self.stats.reset();
+        self.reset_stats_keep_character();
         self.store.rotate();
         json!({"removed": removed})
     }

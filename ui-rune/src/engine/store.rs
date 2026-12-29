@@ -1448,7 +1448,6 @@ fn hydrate_payload(mut payload: Value, entry: &Value) -> Value {
         ("items_count", "items_count"),
         ("unknown_items", "unknown_items"),
         ("location", "location"),
-        ("character", "character"),
     ] {
         let missing = match obj.get(key) {
             None | Some(Value::Null) => true,
@@ -1798,6 +1797,16 @@ impl Database {
 
     pub fn checkpoint(&self) {
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+
+    /// Есть ли уже сессия с таким именем файла (защита от перезаписи при rotate).
+    pub fn session_exists(&self, file: &str) -> bool {
+        self.conn
+            .query_row("SELECT 1 FROM sessions WHERE file = ?1", params![file], |_| Ok(()))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     fn meta_get(&self, key: &str) -> Option<String> {
