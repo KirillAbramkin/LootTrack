@@ -1,6 +1,6 @@
 [package]
 name = "loottrack-ui"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2024"
 description = "LootTrack HUD на Rune: нативное окно поверх игры"
 license = "MIT"

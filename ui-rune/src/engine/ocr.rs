@@ -622,6 +622,82 @@ pub fn preprocess_for_location(image: &RgbImage, scale: i64) -> GrayImage {
     GrayImage::from_raw(w as u32, h as u32, bin).unwrap_or_else(|| GrayImage::new(w as u32, h as u32))
 }
 
+/// Похоже ли распознанное на название локации: без `_` (Tesseract часто
+/// приклеивает подчёркивания/мусор, когда в кадр попала панель кнопок).
+fn location_text_clean(text: &str) -> bool {
+    !text.is_empty() && !text.contains('_')
+}
+
+/// Оценка кандидата локации: уверенность Tesseract + бонус за чистый текст.
+fn location_score(text: &str, confidence: i32) -> i32 {
+    confidence.clamp(0, 100) + if location_text_clean(text) { 50 } else { 0 }
+}
+
+/// Вертикальные полосы тёмного текста на светлом фоне (результат
+/// `preprocess_for_location`): диапазоны `[y0, y1)` подряд идущих строк, где
+/// есть тёмные пиксели; полосы ниже `min_height` отбрасываются.
+fn text_bands(gray: &GrayImage, min_height: u32) -> Vec<(u32, u32)> {
+    let (w, h) = (gray.width(), gray.height());
+    let raw = gray.as_raw();
+    let mut bands = Vec::new();
+    let mut start: Option<u32> = None;
+    for y in 0..h {
+        let row = (0..w).any(|x| raw[(y * w + x) as usize] < 128);
+        match (row, start) {
+            (true, None) => start = Some(y),
+            (false, Some(s)) => {
+                if y - s >= min_height {
+                    bands.push((s, y));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        if h - s >= min_height {
+            bands.push((s, h));
+        }
+    }
+    bands
+}
+
+/// Кандидаты для повторного OCR локации: кропы исходной картинки по отдельным
+/// текстовым полосам (название локации, панель кнопок/иконок под ним),
+/// с запасом 2 px и без захвата соседних полос. Вся область целиком уже
+/// пробовалась первым проходом и сюда не попадает.
+fn location_band_crops(image: &RgbImage, prep: &GrayImage, scale: u32) -> Vec<(u32, u32)> {
+    let scale = scale.max(1);
+    let (w, h) = (image.width(), image.height());
+    if w == 0 || h == 0 || prep.width() == 0 || prep.height() == 0 {
+        return Vec::new();
+    }
+    let bands = text_bands(prep, (2 * scale).max(4));
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (i, &(p0, p1)) in bands.iter().enumerate() {
+        // Полоса, занимающая всю высоту, — это вся область: её уже пробовали.
+        if p0 <= scale / 2 && prep.height().saturating_sub(p1) <= scale / 2 {
+            continue;
+        }
+        let mut top = (p0 / scale).saturating_sub(2);
+        let mut bottom = ((p1 + scale - 1) / scale + 2).min(h);
+        if i > 0 {
+            top = top.max((bands[i - 1].1 + scale - 1) / scale);
+        }
+        if i + 1 < bands.len() {
+            bottom = bottom.min(bands[i + 1].0 / scale);
+        }
+        if bottom <= top || bottom - top < 4 || (top == 0 && bottom == h) {
+            continue;
+        }
+        if !out.contains(&(top, bottom)) {
+            out.push((top, bottom));
+        }
+    }
+    out.truncate(3);
+    out
+}
+
 /// Порог Оцу по гистограмме яркости (0..=255).
 fn otsu_threshold(data: &[u8]) -> u8 {
     if data.is_empty() {
@@ -1288,22 +1364,53 @@ impl OcrEngine {
     pub fn read_line(&mut self, image: &RgbImage) -> Option<String> {
         let started = Instant::now();
         let prep = preprocess_for_location(image, 3);
-        let mut text = String::new();
-        match self.recognize_line_prepared(&prep) {
+        let first = self.recognize_location_line(&prep);
+        if let Some((text, _)) = &first {
+            if location_text_clean(text) {
+                self.last_ms = started.elapsed().as_millis() as i64;
+                return Some(text.clone());
+            }
+        }
+        // Если в область попала нижняя панель (кнопки/иконки под названием),
+        // Tesseract PSM 7 на всей картинке может вернуть пусто или мусор с `_`.
+        // Пробуем отдельные текстовые полосы и берём лучший результат.
+        let mut best: Option<(String, i32)> = None;
+        for (y0, y1) in location_band_crops(image, &prep, 3) {
+            let crop = image::imageops::crop_imm(image, 0, y0, image.width(), y1 - y0).to_image();
+            let band_prep = preprocess_for_location(&crop, 3);
+            if let Some((text, conf)) = self.recognize_location_line(&band_prep) {
+                let score = location_score(&text, conf);
+                if best.as_ref().map_or(true, |(_, bs)| score > *bs) {
+                    best = Some((text, score));
+                }
+            }
+        }
+        self.last_ms = started.elapsed().as_millis() as i64;
+        match (first, best) {
+            (Some((ft, fc)), Some((bt, bs))) => {
+                if location_score(&ft, fc) >= bs { Some(ft) } else { Some(bt) }
+            }
+            (Some((ft, _)), None) => Some(ft),
+            (None, Some((bt, _))) => Some(bt),
+            (None, None) => None,
+        }
+    }
+
+    fn recognize_location_line(&mut self, prep: &GrayImage) -> Option<(String, i32)> {
+        match self.recognize_line_prepared(prep) {
             Ok(t) => {
                 self.runs += 1;
                 self.last_success = Some(Instant::now());
-                text = t.text;
+                let cleaned = re_clean().replace_all(&t.text, "");
+                let cleaned = re_spaces().replace_all(&cleaned, " ").trim().to_string();
+                if cleaned.is_empty() { None } else { Some((cleaned, t.confidence)) }
             }
             Err(err) => {
                 self.failures += 1;
                 super::log_warn("ocr", &format!("Ошибка OCR: {}", err));
+                None
             }
         }
-        self.last_ms = started.elapsed().as_millis() as i64;
-        let cleaned = re_clean().replace_all(&text, "");
-        let cleaned = re_spaces().replace_all(&cleaned, " ").trim().to_string();
-        if cleaned.is_empty() { None } else { Some(cleaned) }
     }
 
     /// OCR ника персонажа: три варианта предобработки (обрезка текста + Otsu,
@@ -1482,6 +1589,76 @@ mod tests {
         assert!(!is_item_line("22:06:30 Пещерный Гнусмас погибает."));
         assert!(!is_item_line("22:06:40 Торговец продал: Зеленая трава"));
         assert!(!is_item_line("22:06:42 Получено опыта: 14."));
+    }
+
+    #[test]
+    fn text_bands_split_location_and_bottom_panel() {
+        // 10×30: строка названия в строках 6..12 и панель кнопок в 20..30.
+        let mut raw = vec![255u8; 10 * 30];
+        for y in 6..12 {
+            for x in 2..8 {
+                raw[y * 10 + x] = 0;
+            }
+        }
+        for y in 20..30 {
+            for x in 0..10 {
+                raw[y * 10 + x] = 0;
+            }
+        }
+        let prep = GrayImage::from_raw(10, 30, raw).unwrap();
+        assert_eq!(text_bands(&prep, 4), vec![(6, 12), (20, 30)]);
+        // Мелкий шум высотой меньше порога отбрасывается.
+        assert!(text_bands(&prep, 13).iter().all(|&(y0, y1)| y1 - y0 >= 13));
+        let image = RgbImage::new(10, 10);
+        // Полоса названия: 2..4 ± запас 2 → 0..6; панель: 4..10.
+        assert_eq!(location_band_crops(&image, &prep, 3), vec![(0, 6), (4, 10)]);
+        // Сплошная полоса на всю высоту — это вся область, кандидатов нет.
+        let full = GrayImage::from_raw(10, 30, vec![0u8; 300]).unwrap();
+        assert!(location_band_crops(&image, &full, 3).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_location_with_bottom_panel() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let dist = manifest.parent().unwrap().join("dist").join("LootTrackPortable");
+        if !dist.join("Tesseract-OCR").join("libtesseract-5.dll").is_file() {
+            eprintln!("пропуск: нет Tesseract в {}", dist.display());
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "loottrack_ocr_location_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let paths = Paths::new(&dist.to_string_lossy(), Some(&tmp.to_string_lossy()));
+        let mut ocr = OcrEngine::new(&paths, "rus+eng", 2, &serde_json::json!("1"))
+            .expect("OCR с Tesseract из dist");
+        let base = image::open(manifest.join("tests/fixtures/engine/ocr_location.png"))
+            .unwrap()
+            .to_rgb8();
+        let (w, h) = (base.width(), base.height());
+        // Под названием — панель кнопок/иконок, как в Royal Quest: из-за неё
+        // PSM 7 на всей области возвращает пусто (проверка OCR показывала
+        // «локация: пусто», хотя область выделена правильно).
+        let extra = 12u32;
+        let mut img = RgbImage::from_pixel(w, h + extra, image::Rgb([26, 26, 26]));
+        image::imageops::overlay(&mut img, &base, 0, 0);
+        for x in (0..w).step_by(28) {
+            for xx in x..(x + 20).min(w) {
+                for yy in h + 3..h + 9 {
+                    img.put_pixel(xx, yy, image::Rgb([200, 200, 200]));
+                }
+            }
+        }
+        assert_eq!(ocr.read_line(&img).as_deref(), Some("Пещеры голбинов"));
+        assert_eq!(ocr.failures, 0);
+        ocr.close();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Сквозная проверка распознавания ника через реальный Tesseract на
