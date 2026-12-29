@@ -31,8 +31,8 @@ use commands::{is_mutation, CommandError};
 use exp::ExpParser;
 pub use ocr::OcrEngine;
 use parser::{
-    clean_character, same_character, ChatParser, Event, ItemEvent, LocationBook, SessionStats,
-    UNKNOWN_CHARACTER, UNKNOWN_LOCATION,
+    clean_character, same_character, ChatParser, Event, ItemEvent, LocationBook, SessionAccumulator,
+    SessionStats, UNKNOWN_CHARACTER, UNKNOWN_LOCATION,
 };
 use profiles::{ProfileRegistry, BASE_PROFILE_ID};
 use sessions::SessionStore;
@@ -327,7 +327,11 @@ pub struct Engine {
     pub profiles: ProfileRegistry,
     pub db: Option<Arc<Mutex<Database>>>,
     pub book: PriceBook,
+    /// Текущий сегмент (локация/персонаж), который сохраняется в историю.
     pub stats: SessionStats,
+    /// Накопленные прошлые сегменты логической сессии для HUD (не сбрасывается
+    /// при смене локации/персонажа — только reset или выход).
+    pub session: SessionAccumulator,
     pub store: SessionStore,
     pub alerts: AlertBook,
     pub audio: Box<dyn AudioSink>,
@@ -544,6 +548,8 @@ impl Engine {
         self.activate_profile_storage(id)?;
         self.profiles.set_active(id)?;
         self.stats.reset();
+        // Другой профиль — другой сервер: логическая сессия HUD начинается заново.
+        self.session.reset();
         // Локация не сбрасывается: дропы нового профиля до следующего скана
         // локации не должны попадать в «Неизвестно».
         if prev_location != UNKNOWN_LOCATION {
@@ -625,6 +631,7 @@ impl Engine {
             db,
             book,
             stats,
+            session: SessionAccumulator::default(),
             store,
             alerts,
             audio,
@@ -670,9 +677,9 @@ impl Engine {
     }
 
     pub fn push_stats(&mut self) {
-        let snapshot = self.stats.snapshot();
+        let snapshot = self.session.combined_snapshot(&mut self.stats);
         let last_event = self.stats.last_event().to_string();
-        let item_values = self.stats.item_values();
+        let item_values = self.session.combined_item_values(&mut self.stats);
         let paused = self.town_paused || self.paused_flag;
         let ocr = self.ocr.as_ref().map(|o| o.metrics());
         let exp_enabled = self.settings.get_bool("engine.exp_enabled", true);
@@ -826,6 +833,8 @@ impl Engine {
                 Ok(saved) => saved,
                 Err(err) => return Err(format!("Не удалось сохранить сессию: {err}")),
             };
+            // Сегмент сохранён в историю; логическая сессия HUD продолжается.
+            self.session.absorb(&mut self.stats);
             self.store.rotate();
             self.stats.reset();
             if character != UNKNOWN_CHARACTER {
@@ -961,6 +970,9 @@ impl Engine {
                 Ok(saved) => saved,
                 Err(err) => return Err(format!("Не удалось сохранить сессию: {err}")),
             };
+            // Сегмент сохранён; логическая сессия HUD продолжается (сессия
+            // закрывается только сбросом или выходом из LootTrack).
+            self.session.absorb(&mut self.stats);
             self.store.rotate();
             self.stats.reset();
             if prev_location != UNKNOWN_LOCATION {
@@ -988,6 +1000,7 @@ impl Engine {
     pub(crate) fn reset_stats_keep_character(&mut self) {
         let character = self.stats.character.clone();
         self.stats.reset();
+        self.session.reset();
         if character != UNKNOWN_CHARACTER {
             self.stats.set_character(&character);
         }
@@ -1896,5 +1909,194 @@ mod tests {
             (None, Some("Альт".to_string()))
         );
         assert_eq!(character_ocr_step("Кирилл", None, "Кирилл"), (None, None));
+    }
+
+    fn session_test_engine(
+        name: &str,
+    ) -> (Engine, PathBuf, Arc<Mutex<Vec<Value>>>) {
+        let dir = temp_dir(name);
+        let dir_text = dir.to_string_lossy().to_string();
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let paths = Paths::new(&dir_text, Some(&dir_text));
+        let engine = Engine::new(
+            paths,
+            Box::new(NullAudio::new(0.8)),
+            None,
+            Box::new(move |value: Value| sink.lock().unwrap().push(value)),
+        )
+        .unwrap();
+        (engine, dir, captured)
+    }
+
+    #[test]
+    fn session_accumulates_across_locations_and_resets_on_reset() {
+        let (mut engine, dir, captured) = session_test_engine("session_locations");
+        engine.locations.set_reference(&[
+            "Лес Теней".to_string(),
+            "Адамант".to_string(),
+            "Столица Варлон".to_string(),
+        ]);
+        engine.apply_location("Лес Теней".to_string(), true).unwrap();
+        engine.stats.apply(&Event::Gold(GoldEvent {
+            amount: 300_000,
+            time: "12:00:00".into(),
+            location: "Лес Теней".into(),
+        }));
+        engine.stats.shift_start_for_test(11.0);
+        engine.apply_location("Адамант".to_string(), true).unwrap();
+        // Сегмент «Лес Теней» сохранён в историю/аналитику как раньше.
+        let saved = engine.store.analytics_sessions();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].location, "Лес Теней");
+        assert_eq!(saved[0].gold, 300_000);
+        // Сегмент начат заново, а логическая сессия HUD продолжает считать.
+        assert_eq!(engine.stats.location, "Адамант");
+        assert_eq!(engine.stats.gold, 0);
+        engine.stats.apply(&Event::Gold(GoldEvent {
+            amount: 200_000,
+            time: "12:00:20".into(),
+            location: "Адамант".into(),
+        }));
+        engine.stats.shift_start_for_test(11.0);
+        let session = engine.session.combined_snapshot(&mut engine.stats);
+        assert_eq!(session.gold_picked, 500_000);
+        assert_eq!(session.total, 500_000);
+        assert_eq!(session.location, "Адамант");
+        assert_eq!(session.location_stats.len(), 2);
+        assert!(session.per_hour > 0);
+        // stats-сообщение (HUD) отдаёт сессионные счётчики в прежнем формате.
+        captured.lock().unwrap().clear();
+        engine.push_stats();
+        {
+            let messages = captured.lock().unwrap();
+            let msg = messages.iter().rev().find(|m| m["t"] == "stats").expect("stats");
+            assert_eq!(msg["total"], 500_000);
+            assert_eq!(msg["gold_picked"], 500_000);
+            assert_eq!(msg["location"], "Адамант");
+            assert_eq!(msg["location_stats"].as_array().unwrap().len(), 2);
+        }
+        // Смена персонажа тоже не закрывает логическую сессию.
+        engine.apply_character("Кирилл", false).unwrap();
+        engine.stats.apply(&Event::Gold(GoldEvent {
+            amount: 50_000,
+            time: "12:00:30".into(),
+            location: "Адамант".into(),
+        }));
+        assert_eq!(
+            engine.session.combined_snapshot(&mut engine.stats).gold_picked,
+            550_000
+        );
+        // Ручной сброс закрывает сессию: сегмент и накопленное — в ноль.
+        engine.handle_command(cmd("reset", 1));
+        assert_eq!(engine.stats.gold, 0);
+        let after = engine.session.combined_snapshot(&mut engine.stats);
+        assert_eq!(after.total, 0);
+        assert!(after.location_stats.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_unknowns_survive_location_change_and_bind_price() {
+        let (mut engine, dir, _captured) = session_test_engine("session_unknowns");
+        engine.locations.set_reference(&["Лес Теней".to_string(), "Адамант".to_string()]);
+        engine.apply_location("Лес Теней".to_string(), true).unwrap();
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Хвост".into(),
+            raw_name: "Хвост".into(),
+            quantity: 2,
+            unit_price: None,
+            total: 0,
+            time: "12:00:00".into(),
+            location: "Лес Теней".into(),
+            ratio: 0.0,
+        }));
+        engine.stats.shift_start_for_test(11.0);
+        engine.apply_location("Адамант".to_string(), true).unwrap();
+        // Неизвестный из прошлой локации виден в текущей сессии.
+        let unknowns = engine.router_apply("get_unknowns", &json!({})).unwrap();
+        assert_eq!(unknowns["current"], json!([["Хвост", 2]]));
+        // Привязка цены превращает его в известный и добавляет стоимость в сессию.
+        let bound = engine
+            .router_apply("bind_price", &json!({"raw": "Хвост", "canonical": "Хвост", "price": 100}))
+            .unwrap();
+        assert_eq!(bound["qty"], 2);
+        let unknowns = engine.router_apply("get_unknowns", &json!({})).unwrap();
+        assert_eq!(unknowns["current"], json!([]));
+        let session = engine.session.combined_snapshot(&mut engine.stats);
+        assert_eq!(session.items_value, 200);
+        assert_eq!(session.items.get("Хвост"), Some(&2));
+        assert_eq!(engine.stats.items_value, 0, "текущий сегмент не затронут");
+        // Новый неизвестный в следующей локации: смена локации сохраняет оба.
+        engine.stats.apply(&Event::Item(ItemEvent {
+            name: "Коготь".into(),
+            raw_name: "Коготь".into(),
+            quantity: 1,
+            unit_price: None,
+            total: 0,
+            time: "12:00:20".into(),
+            location: "Адамант".into(),
+            ratio: 0.0,
+        }));
+        engine.stats.shift_start_for_test(11.0);
+        engine.apply_location("Лес Теней".to_string(), true).unwrap();
+        let unknowns = engine.router_apply("get_unknowns", &json!({})).unwrap();
+        assert_eq!(unknowns["current"], json!([["Коготь", 1]]));
+        let removed = engine
+            .router_apply("remove_unknown", &json!({"name": "Коготь"}))
+            .unwrap();
+        assert_eq!(removed["removed"], 1);
+        let session = engine.session.combined_snapshot(&mut engine.stats);
+        assert_eq!(session.items_value, 200, "привязанный ранее предмет остался");
+        assert!(session.unknown.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_pauses_in_town_and_keeps_manual_pause() {
+        let (mut engine, dir, _captured) = session_test_engine("session_pause");
+        engine.locations.set_reference(&["Лес Теней".to_string(), "Столица Варлон".to_string()]);
+        engine.apply_location("Лес Теней".to_string(), true).unwrap();
+        engine.stats.apply(&Event::Gold(GoldEvent {
+            amount: 100,
+            time: "12:00:00".into(),
+            location: "Лес Теней".into(),
+        }));
+        engine.stats.shift_start_for_test(20.0);
+        // Ручная пауза.
+        engine.handle_command(cmd("pause", 1));
+        assert!(engine.paused_flag);
+        // Вход в мирную: сегмент сохраняется, сессия продолжается на паузе.
+        engine.apply_location("Столица Варлон".to_string(), true).unwrap();
+        assert!(engine.town_paused);
+        assert!(engine.stats.is_paused());
+        assert_eq!(
+            engine.session.combined_snapshot(&mut engine.stats).elapsed_seconds,
+            20,
+            "время сессии до паузы"
+        );
+        // Выход из мирной не снимает ручную паузу.
+        engine.apply_location("Лес Теней".to_string(), true).unwrap();
+        assert!(!engine.town_paused);
+        assert!(engine.stats.is_paused(), "ручная пауза сохраняется");
+        assert_eq!(
+            engine.session.combined_snapshot(&mut engine.stats).elapsed_seconds,
+            20
+        );
+        engine.handle_command(cmd("resume", 2));
+        assert!(!engine.paused_flag);
+        assert!(!engine.stats.is_paused());
+        // Без ручной паузы: мирная ставит на паузу, выход — снимает; сессия та же.
+        engine.stats.shift_start_for_test(15.0);
+        engine.apply_location("Столица Варлон".to_string(), true).unwrap();
+        assert!(engine.town_paused);
+        assert!(engine.stats.is_paused());
+        engine.apply_location("Лес Теней".to_string(), true).unwrap();
+        assert!(!engine.town_paused);
+        assert!(!engine.stats.is_paused());
+        let session = engine.session.combined_snapshot(&mut engine.stats);
+        assert_eq!(session.gold_picked, 100, "счётчик сессии не сбросился");
+        assert_eq!(session.elapsed_seconds, 35);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

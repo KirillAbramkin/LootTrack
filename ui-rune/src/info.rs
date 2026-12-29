@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn about_content_and_window_view_build() {
-        assert_eq!(version_line(), "Версия 1.0.3");
+        assert_eq!(version_line(), "Версия 1.0.4");
         assert_eq!(message_content().key_ref(), Some("about-content"));
         assert_eq!(window_view().key_ref(), Some("info-root"));
     }

@@ -601,6 +601,7 @@ impl Engine {
             if cards.contains_key("sign_price") {
                 self.book.sign_price = self.settings.get_i64("cards.sign_price", 50000);
                 self.stats.reprice(&mut self.book);
+                self.session.reprice(&mut self.book, &self.stats);
             }
         }
         self.alerts.reload(&self.settings);
@@ -620,6 +621,7 @@ impl Engine {
         self.audio.set_volume(volume);
         self.book.sign_price = self.settings.get_i64("cards.sign_price", 50000);
         self.stats.reprice(&mut self.book);
+        self.session.reprice(&mut self.book, &self.stats);
         self.alerts.reload(&self.settings);
         json!({"settings": self.settings.data()})
     }
@@ -662,6 +664,7 @@ impl Engine {
         let display = slot_key(&base, slots);
         let m = self.book.add(&display, price);
         self.stats.reprice(&mut self.book);
+        self.session.reprice(&mut self.book, &self.stats);
         // Ответ без слотов — прежний формат (parity с Python-эталоном);
         // "slots" добавляется только для слотовых цен.
         let mut out = json!({"name": m.canonical, "price": m.price});
@@ -686,6 +689,7 @@ impl Engine {
             return err(format!("«{}» нет в базе цен", display));
         }
         self.stats.reprice(&mut self.book);
+        self.session.reprice(&mut self.book, &self.stats);
         Ok(json!({"deleted": display}))
     }
 
@@ -719,9 +723,16 @@ impl Engine {
             .unwrap_or(0);
         self.book.add_alias(&raw, &target_base);
         let qty = if price != 0 {
-            self.stats.bind_price_explicit(&raw, &target_base, slots, price)
+            let display = slot_key(&target_base, slots);
+            let category = self
+                .stats
+                .item_category(&display)
+                .unwrap_or_else(|| "Трофей".to_string());
+            let seg = self.stats.bind_price_explicit(&raw, &target_base, slots, price);
+            let acc = self.session.bind_price(&raw, &display, price, &category);
+            seg + acc
         } else {
-            self.stats.remove_unknown(&raw)
+            self.stats.remove_unknown(&raw) + self.session.remove_unknown(&raw)
         };
         Ok(json!({"target": target_base, "price": price, "qty": qty}))
     }
@@ -740,8 +751,14 @@ impl Engine {
         let (can_base, can_slots) = parse_slot_key(&canonical);
         let slots_param = cmd_slots(data)?;
         let slots = slots_param.unwrap_or(if can_slots > 0 { can_slots } else { raw_slots });
-        let qty = self.stats.bind_price_explicit(&raw, &can_base, slots, price);
-        Ok(json!({"qty": qty}))
+        let display = slot_key(&can_base, slots);
+        let category = self
+            .stats
+            .item_category(&display)
+            .unwrap_or_else(|| "Трофей".to_string());
+        let seg = self.stats.bind_price_explicit(&raw, &can_base, slots, price);
+        let acc = self.session.bind_price(&raw, &display, price, &category);
+        Ok(json!({"qty": seg + acc}))
     }
 
     fn cmd_create_profile(&mut self, data: &Value) -> Result<Value, CommandError> {
@@ -778,23 +795,23 @@ impl Engine {
         if with_history {
             // Полная очистка: неизвестные текущей сессии + события item_unknown
             // в её журнале + история и упоминания в сохранённых сессиях.
-            let cleared = self.stats.clear_unknown_with_log();
+            let cleared = self.stats.clear_unknown_with_log() + self.session.clear_unknown();
             let history_cleared = self.store.clear_unknown_history().map_err(CommandError)?;
             Ok(json!({"cleared": cleared, "history_cleared": history_cleared}))
         } else {
-            Ok(json!({"cleared": self.stats.clear_unknown()}))
+            Ok(json!({"cleared": self.stats.clear_unknown() + self.session.clear_unknown()}))
         }
     }
 
     fn cmd_remove_unknown(&mut self, data: &Value) -> Result<Value, CommandError> {
         let _ = data_obj(data)?;
         let name = cmd_as_text(data.get("name"), "name")?;
-        Ok(json!({"removed": self.stats.remove_unknown(&name)}))
+        Ok(json!({"removed": self.stats.remove_unknown(&name) + self.session.remove_unknown(&name)}))
     }
 
     fn cmd_get_unknowns(&mut self, data: &Value) -> Result<Value, CommandError> {
         let _ = data_obj(data)?;
-        let snapshot = self.stats.snapshot();
+        let snapshot = self.session.combined_snapshot(&mut self.stats);
         let mut current: Vec<(String, i64)> = snapshot
             .unknown
             .into_iter()

@@ -2187,6 +2187,189 @@ impl SessionStats {
     }
 }
 
+fn merge_sums(
+    dst: &mut std::collections::BTreeMap<String, i64>,
+    src: &std::collections::BTreeMap<String, i64>,
+) {
+    for (name, qty) in src {
+        *dst.entry(name.clone()).or_insert(0) += *qty;
+    }
+}
+
+/// Накопленные итоги прошлых сегментов логической сессии (HUD). Сегмент
+/// (`SessionStats`) — то, что сохраняется в историю при смене локации или
+/// персонажа; перед его сбросом значения переносятся сюда (`absorb`), поэтому
+/// счётчики HUD при переходе между локациями не обнуляются. Сессия
+/// закрывается только сбросом (`reset`) или выходом из LootTrack.
+#[derive(Debug, Clone, Default)]
+pub struct SessionAccumulator {
+    gold: i64,
+    items_value: i64,
+    exp: i64,
+    items: std::collections::BTreeMap<String, i64>,
+    unknown: std::collections::BTreeMap<String, i64>,
+    kills: std::collections::BTreeMap<String, i64>,
+    categories: std::collections::BTreeMap<String, i64>,
+    item_values: std::collections::BTreeMap<String, i64>,
+    location_stats: Vec<LocationStat>,
+    elapsed_seconds: f64,
+}
+
+impl SessionAccumulator {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Переносит текущий сегмент в накопленные итоги сессии. Вызывается после
+    /// сохранения сегмента и перед `SessionStats::reset()`.
+    pub fn absorb(&mut self, stats: &mut SessionStats) {
+        let snap = stats.snapshot();
+        let seg_values = stats.item_values();
+        self.gold += snap.gold_picked;
+        self.items_value += snap.items_value;
+        self.exp += snap.exp;
+        merge_sums(&mut self.items, &snap.items);
+        merge_sums(&mut self.unknown, &snap.unknown);
+        merge_sums(&mut self.kills, &snap.kills);
+        merge_sums(&mut self.categories, &snap.categories);
+        merge_sums(&mut self.item_values, &seg_values);
+        self.elapsed_seconds += stats.active_seconds();
+        for stat in snap.location_stats {
+            self.add_location(stat);
+        }
+    }
+
+    fn add_location(&mut self, stat: LocationStat) {
+        if let Some(dst) = self.location_stats.iter_mut().find(|s| s.location == stat.location) {
+            dst.gold += stat.gold;
+            dst.items_value += stat.items_value;
+            dst.exp += stat.exp;
+            for (name, qty) in &stat.kills {
+                *dst.kills.entry(name.clone()).or_insert(0) += *qty;
+            }
+        } else {
+            let mut merged = stat;
+            merged.is_current = false;
+            merged.per_hour = 0;
+            self.location_stats.push(merged);
+        }
+    }
+
+    /// Снимок сессии для HUD/«Текущей сессии»: накопленные прошлые сегменты +
+    /// текущий сегмент. Формат тот же, что у `SessionStats::snapshot()`.
+    pub fn combined_snapshot(&self, stats: &mut SessionStats) -> StatsSnapshot {
+        let seg = stats.snapshot();
+        let elapsed_f = self.elapsed_seconds + stats.active_seconds();
+        let gold_picked = self.gold + seg.gold_picked;
+        let items_value = self.items_value + seg.items_value;
+        let total = gold_picked + items_value;
+        let exp = self.exp + seg.exp;
+        let mut items = self.items.clone();
+        merge_sums(&mut items, &seg.items);
+        let mut unknown = self.unknown.clone();
+        merge_sums(&mut unknown, &seg.unknown);
+        let mut kills = self.kills.clone();
+        merge_sums(&mut kills, &seg.kills);
+        let mut categories = self.categories.clone();
+        merge_sums(&mut categories, &seg.categories);
+        let items_count = items.values().sum::<i64>() + unknown.values().sum::<i64>();
+        let unique_items = (items.len() + unknown.len()) as i64;
+        let mut locs: Vec<LocationStat> = self.location_stats.clone();
+        for stat in &seg.location_stats {
+            if let Some(dst) = locs.iter_mut().find(|s| s.location == stat.location) {
+                dst.gold += stat.gold;
+                dst.items_value += stat.items_value;
+                dst.exp += stat.exp;
+                for (name, qty) in &stat.kills {
+                    *dst.kills.entry(name.clone()).or_insert(0) += *qty;
+                }
+            } else {
+                locs.push(stat.clone());
+            }
+        }
+        for loc in &mut locs {
+            loc.total = loc.gold + loc.items_value;
+            loc.is_current = loc.location == seg.location;
+            loc.per_hour = if loc.seconds > 0 {
+                (loc.total as f64 / loc.seconds as f64 * 3600.0) as i64
+            } else {
+                0
+            };
+        }
+        locs.sort_by(|a, b| b.per_hour.cmp(&a.per_hour));
+        StatsSnapshot {
+            gold_picked,
+            items_value,
+            total,
+            per_hour: if elapsed_f > 1.0 { (total as f64 / elapsed_f * 3600.0) as i64 } else { 0 },
+            items_count,
+            unique_items,
+            elapsed_seconds: elapsed_f as i64,
+            items,
+            unknown,
+            location: seg.location,
+            character: seg.character,
+            location_stats: locs,
+            categories,
+            exp,
+            exp_per_hour: if elapsed_f > 1.0 { (exp as f64 / elapsed_f * 3600.0) as i64 } else { 0 },
+            kills,
+        }
+    }
+
+    /// `item_values` (имя → стоимость) за всю сессию для `stats`-сообщения.
+    pub fn combined_item_values(
+        &self,
+        stats: &mut SessionStats,
+    ) -> std::collections::BTreeMap<String, i64> {
+        let mut out = self.item_values.clone();
+        merge_sums(&mut out, &stats.item_values());
+        out
+    }
+
+    /// Привязка цены к неизвестному предмету из прошлых сегментов сессии.
+    pub fn bind_price(&mut self, raw: &str, canonical: &str, price: i64, category: &str) -> i64 {
+        let qty = self.unknown.remove(raw).unwrap_or(0);
+        if qty > 0 {
+            *self.items.entry(canonical.to_string()).or_insert(0) += qty;
+            let value = price * qty;
+            self.items_value += value;
+            *self.item_values.entry(canonical.to_string()).or_insert(0) += value;
+            *self.categories.entry(category.to_string()).or_insert(0) += value;
+        }
+        qty
+    }
+
+    pub fn remove_unknown(&mut self, name: &str) -> i64 {
+        self.unknown.remove(name).unwrap_or(0)
+    }
+
+    pub fn clear_unknown(&mut self) -> i64 {
+        let count: i64 = self.unknown.values().sum();
+        self.unknown.clear();
+        count
+    }
+
+    /// Пересчёт стоимости накопленных предметов после смены/удаления цены
+    /// (аналог `SessionStats::reprice`). Категория берётся из справочника типов.
+    pub fn reprice(&mut self, book: &mut PriceBook, stats: &SessionStats) {
+        let mut total = 0i64;
+        let mut categories: std::collections::BTreeMap<String, i64> = Default::default();
+        for (name, qty) in &self.items {
+            let old = self.item_values.get(name).copied().unwrap_or(0);
+            let old_unit = if *qty > 0 { old / *qty } else { 0 };
+            let price = book.price_of(name).unwrap_or(old_unit);
+            let value = price * *qty;
+            self.item_values.insert(name.clone(), value);
+            total += value;
+            let category = stats.item_category(name).unwrap_or_else(|| "Трофей".to_string());
+            *categories.entry(category).or_insert(0) += value;
+        }
+        self.items_value = total;
+        self.categories = categories;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2997,5 +3180,106 @@ mod tests {
         stats.reset();
         assert_eq!(stats.character, UNKNOWN_CHARACTER);
         assert_eq!(stats.snapshot().to_dict()["character"], "Неизвестно");
+    }
+
+    #[test]
+    fn session_accumulator_combines_segments_and_locations() {
+        let mut stats = SessionStats::new(None);
+        stats.set_location("Лес Теней");
+        stats.apply(&Event::Gold(GoldEvent {
+            amount: 300,
+            time: "12:00:00".into(),
+            location: "Лес Теней".into(),
+        }));
+        stats.apply(&Event::Item(ItemEvent {
+            name: "Шкура".into(),
+            raw_name: "Шкура".into(),
+            quantity: 2,
+            unit_price: Some(50),
+            total: 100,
+            time: "12:00:01".into(),
+            location: "Лес Теней".into(),
+            ratio: 1.0,
+        }));
+        stats.apply(&Event::Item(ItemEvent {
+            name: "Хвост".into(),
+            raw_name: "Хвост".into(),
+            quantity: 2,
+            unit_price: None,
+            total: 0,
+            time: "12:00:02".into(),
+            location: "Лес Теней".into(),
+            ratio: 0.0,
+        }));
+        stats.apply_kill("Волк", 40);
+        stats.shift_start_for_test(20.0);
+        let mut acc = SessionAccumulator::default();
+        acc.absorb(&mut stats);
+        stats.reset();
+        stats.set_location("Адамант");
+        stats.apply(&Event::Gold(GoldEvent {
+            amount: 200,
+            time: "12:00:30".into(),
+            location: "Адамант".into(),
+        }));
+        stats.apply(&Event::Item(ItemEvent {
+            name: "Камень".into(),
+            raw_name: "Камень".into(),
+            quantity: 3,
+            unit_price: None,
+            total: 0,
+            time: "12:00:31".into(),
+            location: "Адамант".into(),
+            ratio: 0.0,
+        }));
+        stats.shift_start_for_test(10.0);
+
+        let snap = acc.combined_snapshot(&mut stats);
+        assert_eq!(snap.gold_picked, 500);
+        assert_eq!(snap.items_value, 100);
+        assert_eq!(snap.total, 600);
+        assert_eq!(snap.exp, 40);
+        assert_eq!(snap.items.get("Шкура"), Some(&2));
+        assert_eq!(snap.unknown.get("Хвост"), Some(&2));
+        assert_eq!(snap.unknown.get("Камень"), Some(&3));
+        assert_eq!(snap.kills.get("Волк"), Some(&1));
+        assert_eq!(snap.location, "Адамант");
+        assert_eq!(snap.elapsed_seconds, 30);
+        assert!((71_990..=72_000).contains(&snap.per_hour), "per_hour={}", snap.per_hour);
+        assert!((4_790..=4_800).contains(&snap.exp_per_hour), "exp_per_hour={}", snap.exp_per_hour);
+        assert_eq!(snap.categories.get("Трофей"), Some(&100));
+        assert_eq!(snap.items_count, 2 + 2 + 3);
+        assert_eq!(snap.unique_items, 3);
+        assert_eq!(snap.location_stats.len(), 2);
+        let forest = snap.location_stats.iter().find(|l| l.location == "Лес Теней").unwrap();
+        assert!(!forest.is_current);
+        assert_eq!(forest.gold, 300);
+        assert_eq!(forest.items_value, 100);
+        assert_eq!(forest.seconds, 20);
+        assert_eq!(forest.exp, 40);
+        assert_eq!(forest.kills.get("Волк"), Some(&1));
+        let adamant = snap.location_stats.iter().find(|l| l.location == "Адамант").unwrap();
+        assert!(adamant.is_current);
+        assert_eq!(adamant.gold, 200);
+        assert_eq!(adamant.seconds, 10);
+
+        // Неизвестный из прошлого сегмента привязывается по цене в аккумуляторе.
+        assert_eq!(acc.bind_price("Хвост", "Хвост", 100, "Трофей"), 2);
+        assert_eq!(acc.bind_price("Хвост", "Хвост", 100, "Трофей"), 0);
+        let snap = acc.combined_snapshot(&mut stats);
+        assert_eq!(snap.items_value, 300);
+        assert_eq!(snap.total, 800);
+        assert_eq!(snap.items.get("Хвост"), Some(&2));
+        assert_eq!(snap.unknown.get("Хвост"), None);
+        assert_eq!(snap.unknown.get("Камень"), Some(&3));
+        assert_eq!(snap.categories.get("Трофей"), Some(&300));
+
+        // Сброс аккумулятора возвращает снимок к текущему сегменту.
+        acc.reset();
+        let snap = acc.combined_snapshot(&mut stats);
+        assert_eq!(snap.gold_picked, 200);
+        assert_eq!(snap.items_value, 0);
+        assert_eq!(snap.location_stats.len(), 1);
+        assert_eq!(snap.unknown.get("Хвост"), None);
     }
 }
