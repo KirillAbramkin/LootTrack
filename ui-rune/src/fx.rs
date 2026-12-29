@@ -1589,6 +1589,7 @@ fn draw_layer_ms(
                 let (dx, dy, x0, y0) = if *diagonal {
                     // Метеорный поток из левого верхнего угла в правый нижний:
                     // направление на правый нижний угол с лёгким разбросом.
+                    // r2 общий с разбросом скорости (как в renderer.js) — паритет со студией.
                     let (ddx, ddy) = meteor_diagonal_dir(w, h, r2);
                     let x0 = -length * 0.35 + r3 * w * 0.24;
                     let y0 = -length * 0.35 + r4 * h * 0.16;
@@ -1986,7 +1987,7 @@ pub fn view(s: &crate::hud::State, _: &mut Cx<crate::hud::State>) -> El {
     // Источник фонтана монет — карточка дропа (центр по X, нижний край), с учётом
     // её масштаба и смещения из настроек.
     let layout = banner_layout(w, h, &s.fx);
-    let fountain_origin = Some((layout.x + layout.w / 2.0, layout.y + layout.h));
+    let fountain_origin = Some(fountain_origin(&layout));
     let mut root = col().key("fx-root").w_full().h_full();
     for (bi, burst) in active.iter().enumerate() {
         let elapsed = burst.started.elapsed().as_millis() as u64;
@@ -2156,6 +2157,25 @@ fn meteor_diagonal_dir(w: f32, h: f32, r: f32) -> (f32, f32) {
     (ux * cj - uy * sj, ux * sj + uy * cj)
 }
 
+/// Точка старта фонтана монет — центр X и нижний край видимой карточки дропа
+/// (`banner_layout` уже учитывает масштаб/смещение и зажим в экран).
+fn fountain_origin(layout: &BannerLayout) -> (f32, f32) {
+    (layout.x + layout.w / 2.0, layout.y + layout.h)
+}
+
+/// Центр `(cx, cy)` и итоговый масштаб видимой карточки на момент входа `e` (0..1).
+/// Rune `.scale()` масштабирует вокруг центра layout-бокса (700×120), поэтому центр
+/// ставим в центр `layout` — иначе при масштабе ≠100% карточка съезжает по Y
+/// относительно `banner_layout`, зажима в экран и точки старта фонтана.
+/// `(1-e)*30` — подъезд сверху, как в студии (`FX.banner`).
+fn card_geometry(layout: &BannerLayout, e: f32, user_scale: f32) -> (f32, f32, f32) {
+    let e = e.clamp(0.0, 1.0);
+    let scale = user_scale * (0.92 + 0.08 * e);
+    let cx = layout.x + layout.w / 2.0;
+    let cy = layout.y + layout.h / 2.0 - (1.0 - e) * 30.0;
+    (cx, cy, scale)
+}
+
 /// Карточка дропа в стиле Royal Quest (верхняя часть экрана, центр свободен).
 fn drop_card(latest: &FxBurst, w: f32, h: f32, fx: &FxState) -> Option<El> {
     let active_ms = latest.active_ms.max(1);
@@ -2167,9 +2187,10 @@ fn drop_card(latest: &FxBurst, w: f32, h: f32, fx: &FxState) -> Option<El> {
     let t_in = (elapsed_ms as f32 / 220.0).clamp(0.0, 1.0);
     let e = ease_out_cubic(t_in);
     let layout = banner_layout(w, h, fx);
-    let cx = layout.x + layout.w / 2.0;
-    let y_top = layout.y - (1.0 - e) * 30.0;
-    let scale = fx.card_scale * (0.92 + 0.08 * e);
+    let (cx, cy, scale) = card_geometry(&layout, e, fx.card_scale);
+    // Центр layout-бокса 700×120 ставим в `cy`; `.scale(scale)` сохраняет центр,
+    // поэтому видимый бокс совпадает с [layout.y, layout.y + layout.h].
+    let y_top = cy - BANNER_H / 2.0;
     let alpha = ((1.0 - p) * 2.4).clamp(0.0, 1.0);
     let icon = banner_icon(latest.category.as_deref(), &latest.effects);
     let accent = match icon {
@@ -2530,8 +2551,6 @@ mod tests {
             let (dx, dy) = meteor_diagonal_dir(1920.0, 1080.0, r);
             assert!(dx > 0.2 && dy > 0.1, "вправо-вниз: dx={dx}, dy={dy}");
             assert!((dx * dx + dy * dy - 1.0).abs() < 1e-4, "единичный вектор");
-            // даже с разбросом угол остаётся в правом нижнем квадранте
-            assert!(dx > 0.0 && dy > 0.0);
         }
         // Без разброса — точно на правый нижний угол (вектор коллинеарен (w, h)).
         let (dx, dy) = meteor_diagonal_dir(1600.0, 900.0, 0.5);
@@ -2565,28 +2584,68 @@ mod tests {
         assert_eq!(fx.card_scale, 1.5);
         assert_eq!(fx.card_offset_x, 0.0);
         assert_eq!(fx.card_offset_y, -2000.0);
+
+        // Видимый бокс карточки (`.scale()` в Rune масштабирует вокруг центра layout-бокса):
+        // центр из card_geometry даёт [layout.y, layout.y + layout.h] при 50/100/150%,
+        // нижний край совпадает с точкой старта фонтана.
+        for us in [0.5, 1.0, 1.5] {
+            let mut fx = FxState::default();
+            fx.set_card_transform(us, 0.0, 0.0);
+            let layout = banner_layout(1920.0, 1080.0, &fx);
+            let (cx, cy, scale) = card_geometry(&layout, 1.0, us);
+            let half_h = 60.0 * scale;
+            assert!((cx - (layout.x + layout.w / 2.0)).abs() < 1e-3);
+            assert!((cy - half_h - layout.y).abs() < 1e-3, "верх видимой = layout.y при {us}");
+            assert!((cy + half_h - (layout.y + layout.h)).abs() < 1e-3, "низ видимой = layout.y+h при {us}");
+            let fo = fountain_origin(&layout);
+            assert!((fo.0 - cx).abs() < 1e-3);
+            assert!((fo.1 - (cy + half_h)).abs() < 1e-3, "фонтан из нижнего края видимой карточки");
+        }
+        // Вход: при e=0 центр выше на 30 px и масштаб 92% от пользовательского.
+        let layout = banner_layout(1920.0, 1080.0, &FxState::default());
+        let (_, cy0, sc0) = card_geometry(&layout, 0.0, 1.0);
+        let (_, cy1, sc1) = card_geometry(&layout, 1.0, 1.0);
+        assert!((cy1 - cy0 - 30.0).abs() < 1e-3);
+        assert!((sc0 - 0.92).abs() < 1e-4 && (sc1 - 1.0).abs() < 1e-4);
+        // При экстремальном смещении и масштабе 50% видимый бокс остаётся в пределах экрана.
+        let mut fx = FxState::default();
+        fx.set_card_transform(0.5, 0.0, 5000.0);
+        let layout = banner_layout(1920.0, 1080.0, &fx);
+        let (_, cy, scale) = card_geometry(&layout, 1.0, 0.5);
+        let half_h = 60.0 * scale;
+        assert!(cy - half_h >= 8.0 - 1e-3, "верх в экране");
+        assert!(cy + half_h <= 1080.0 - 8.0 + 1e-3, "низ в экране");
     }
 
     #[test]
-    fn rings_are_overlay_not_vertical_stack() {
+    fn rings_render_elements() {
+        // Smoke-тест: рендер колец не пуст (структуру наложения проверяет push_ring).
         let eff = embedded_effects()
             .into_iter()
             .find(|e| e.id == "rings")
             .expect("встроенный rings");
         let els = effect_elements(&eff, 300, 1920.0, 1080.0, 7, 1.0, 1.0, "b0", None);
         assert!(!els.is_empty(), "кольца должны рисоваться");
-        // У каждого кольца один родительский элемент (key ...-ring-N), внутри — слои-окружности.
         let keys: Vec<String> = els.iter().filter_map(|e| e.key_ref().map(str::to_string)).collect();
         assert!(keys.iter().any(|k| k.contains("ring-0")), "{keys:?}");
     }
 
     #[test]
-    fn fountain_accepts_banner_origin_and_renders() {
+    fn fountain_origin_is_banner_bottom_center_and_renders() {
+        let mut fx = FxState::default();
+        fx.set_card_transform(0.5, 100.0, 20.0);
+        let layout = banner_layout(1920.0, 1080.0, &fx);
+        // Точка старта фонтана = центр X и нижний край карточки (с учётом масштаба/смещения).
+        let fo = fountain_origin(&layout);
+        assert_eq!(fo, (layout.x + layout.w / 2.0, layout.y + layout.h));
+        assert_eq!(layout.w, 350.0);
+        assert!((fo.1 - (layout.y + 60.0)).abs() < 1e-3);
+        // Рендер с origin и без него не падает и не пуст (smoke).
         let eff = embedded_effects()
             .into_iter()
             .find(|e| e.id == "coin_fountain")
             .expect("встроенный coin_fountain");
-        let with_origin = effect_elements(&eff, 400, 1920.0, 1080.0, 3, 1.0, 1.0, "b0", Some((960.0, 228.0)));
+        let with_origin = effect_elements(&eff, 400, 1920.0, 1080.0, 3, 1.0, 1.0, "b0", Some(fo));
         let centered = effect_elements(&eff, 400, 1920.0, 1080.0, 3, 1.0, 1.0, "b0", None);
         assert!(!with_origin.is_empty() && !centered.is_empty());
     }

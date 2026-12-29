@@ -353,12 +353,19 @@ def check() -> int:
     icons_path = TARGET / "item_icons.db"
     try:
         with sqlite3.connect(f"file:{icons_path}?mode=ro", uri=True) as icon_con:
-            icons_n = icon_con.execute("SELECT count(*) FROM icons").fetchone()[0]
+            cols = [row[1] for row in icon_con.execute("PRAGMA table_info(icons)")]
+            if not all(col in cols for col in ("key", "name", "data")):
+                print(f"item_icons.db: нужны колонки key/name/data, есть {cols}")
+                return 1
+            icons_n, png_n = icon_con.execute(
+                "SELECT count(*), sum(CASE WHEN typeof(data)='blob' AND length(data)>8 "
+                "AND substr(data,1,8)=X'89504E470D0A1A0A' THEN 1 ELSE 0 END) FROM icons"
+            ).fetchone()
     except sqlite3.Error as exc:
         print(f"битый item_icons.db: {exc}")
         return 1
-    if icons_n <= 0:
-        print("item_icons.db: нет иконок")
+    if icons_n < 2000 or png_n != icons_n:
+        print(f"item_icons.db: битые или неполные иконки ({png_n}/{icons_n})")
         return 1
     print(f"item_icons: {icons_n}")
     size_mb = sum(path.stat().st_size for path in TARGET.rglob("*") if path.is_file()) / 1024 / 1024

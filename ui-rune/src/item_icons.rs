@@ -13,8 +13,15 @@ use rune::Pixels;
 
 use crate::engine::store::parse_slot_key;
 
+/// Ограничение числа закэшированных ключей (положительных и отрицательных),
+/// чтобы HashMap не рос бесконечно на уникальных названиях дропов.
+const MAX_CACHE: usize = 4096;
+
 struct Store {
+    /// Соединение открывается один раз на процесс: заменённую `item_icons.db`
+    /// приложение подхватит только после перезапуска (менять при закрытом exe).
     conn: Option<Connection>,
+    /// `Box::leak` для положительных иконок — не больше числа строк БД (≤ 2121).
     cache: HashMap<String, Option<&'static Pixels>>,
 }
 
@@ -114,7 +121,9 @@ pub fn icon_for(name: &str) -> Option<&'static Pixels> {
             }
         }
     }
-    store.cache.insert(key, pixels);
+    if store.cache.len() < MAX_CACHE {
+        store.cache.insert(key, pixels);
+    }
     pixels
 }
 
@@ -179,6 +188,18 @@ mod tests {
         }
     }
 
+    fn encode_png(color: png::ColorType, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, 2, 1);
+            enc.set_color(color);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(data).unwrap();
+        }
+        out
+    }
+
     #[test]
     fn normalize_key_strips_case_punctuation_and_slot_suffix() {
         assert_eq!(normalize_key("Морион"), "морион");
@@ -197,6 +218,16 @@ mod tests {
         assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
         assert_eq!(&rgba[4..8], &[0, 255, 0, 128]);
         assert!(decode_png(b"not a png").is_none());
+        // RGB → RGBA (альфа 255).
+        let (w, h, rgb) = decode_png(&encode_png(png::ColorType::Rgb, &[10, 20, 30, 40, 50, 60])).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgb, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+        // Grayscale → RGBA.
+        let (_, _, gray) = decode_png(&encode_png(png::ColorType::Grayscale, &[7, 200])).unwrap();
+        assert_eq!(gray, vec![7, 7, 7, 255, 200, 200, 200, 255]);
+        // Grayscale+Alpha → RGBA.
+        let (_, _, ga) = decode_png(&encode_png(png::ColorType::GrayscaleAlpha, &[50, 128, 90, 200])).unwrap();
+        assert_eq!(ga, vec![50, 50, 50, 128, 90, 90, 90, 200]);
     }
 
     #[test]
@@ -215,6 +246,12 @@ mod tests {
                 params!["морион", "Морион", tiny_png()],
             )
             .unwrap();
+            // Битый blob в БД не должен ронять поиск — для него fallback (None).
+            conn.execute(
+                "INSERT INTO icons(key, name, data) VALUES (?1, ?2, ?3)",
+                params!["битый", "Битый", b"not a png".to_vec()],
+            )
+            .unwrap();
         }
         reset_test_store();
         if let Ok(mut guard) = OVERRIDE_DB.lock() {
@@ -225,6 +262,7 @@ mod tests {
         // Слот-суффикс и регистр не мешают поиску.
         assert!(icon_for("морион (2 слота)").is_some());
         assert!(icon_for("Неизвестный предмет").is_none());
+        assert!(icon_for("Битый").is_none(), "битый PNG → fallback без паники");
         assert!(icon_for("").is_none());
         reset_test_store();
         let _ = std::fs::remove_dir_all(&dir);
