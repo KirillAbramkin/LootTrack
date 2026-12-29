@@ -253,7 +253,7 @@ dev-fallback `--engine=python` вкладка покажет ошибку «не
 
 ## Обновления
 
-Версия приложения — `1.0.4` (`Cargo.toml`/`update::APP_VERSION`); она показывается в
+Версия приложения — `1.0.5` (`Cargo.toml`/`update::APP_VERSION`); она показывается в
 карточке «ОБНОВЛЕНИЯ» (раздел «Инфо») и в окне «О программе». Автообновление
 использует **GitHub Releases** (`update.rs`, WinHTTP): `GET
 https://api.github.com/repos/KirillAbramkin/LootTrack/releases/latest`, тег `vX.Y.Z`

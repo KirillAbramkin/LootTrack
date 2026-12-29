@@ -2243,6 +2243,7 @@ impl SessionAccumulator {
         if let Some(dst) = self.location_stats.iter_mut().find(|s| s.location == stat.location) {
             dst.gold += stat.gold;
             dst.items_value += stat.items_value;
+            dst.seconds += stat.seconds;
             dst.exp += stat.exp;
             for (name, qty) in &stat.kills {
                 *dst.kills.entry(name.clone()).or_insert(0) += *qty;
@@ -2279,6 +2280,7 @@ impl SessionAccumulator {
             if let Some(dst) = locs.iter_mut().find(|s| s.location == stat.location) {
                 dst.gold += stat.gold;
                 dst.items_value += stat.items_value;
+                dst.seconds += stat.seconds;
                 dst.exp += stat.exp;
                 for (name, qty) in &stat.kills {
                     *dst.kills.entry(name.clone()).or_insert(0) += *qty;
@@ -3274,12 +3276,41 @@ mod tests {
         assert_eq!(snap.unknown.get("Камень"), Some(&3));
         assert_eq!(snap.categories.get("Трофей"), Some(&300));
 
+        // Возврат в ранее посещённую локацию (A→B→A): секунды, добыча и
+        // стоимость суммируются, «в час» по локации считается от общего времени.
+        acc.absorb(&mut stats);
+        stats.reset();
+        stats.set_location("Лес Теней");
+        stats.apply(&Event::Gold(GoldEvent {
+            amount: 50,
+            time: "12:01:00".into(),
+            location: "Лес Теней".into(),
+        }));
+        stats.shift_start_for_test(5.0);
+        let snap = acc.combined_snapshot(&mut stats);
+        let forest = snap.location_stats.iter().find(|l| l.location == "Лес Теней").unwrap();
+        assert!(forest.is_current);
+        assert_eq!(forest.seconds, 25, "20 с прошлого захода + 5 с текущего");
+        assert_eq!(forest.gold, 350);
+        assert_eq!(forest.items_value, 100, "стоимость дропа на момент захода (Хвост привязан позже)");
+        assert_eq!(snap.items_value, 300);
+        assert!(forest.per_hour < 100_000, "per_hour от 25 с, а не от 5: {}", forest.per_hour);
+        let adamant = snap.location_stats.iter().find(|l| l.location == "Адамант").unwrap();
+        assert_eq!(adamant.seconds, 10);
+        assert_eq!(snap.gold_picked, 550);
+        // absorb сегмента «Лес Теней» тоже суммирует секунды (add_location).
+        acc.absorb(&mut stats);
+        stats.reset();
+        let snap = acc.combined_snapshot(&mut stats);
+        let forest = snap.location_stats.iter().find(|l| l.location == "Лес Теней").unwrap();
+        assert_eq!(forest.seconds, 25, "add_location суммирует секунды повторного захода");
+        assert_eq!(forest.gold, 350);
+
         // Сброс аккумулятора возвращает снимок к текущему сегменту.
         acc.reset();
         let snap = acc.combined_snapshot(&mut stats);
-        assert_eq!(snap.gold_picked, 200);
-        assert_eq!(snap.items_value, 0);
-        assert_eq!(snap.location_stats.len(), 1);
+        assert_eq!(snap.gold_picked, 0);
+        assert!(snap.location_stats.is_empty());
         assert_eq!(snap.unknown.get("Хвост"), None);
     }
 }

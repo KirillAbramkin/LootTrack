@@ -2097,6 +2097,14 @@ mod tests {
         let session = engine.session.combined_snapshot(&mut engine.stats);
         assert_eq!(session.gold_picked, 100, "счётчик сессии не сбросился");
         assert_eq!(session.elapsed_seconds, 35);
+        let forest = session
+            .location_stats
+            .iter()
+            .find(|l| l.location == "Лес Теней")
+            .expect("локация сессии");
+        assert!(forest.is_current);
+        assert_eq!(forest.seconds, 35, "20 с до города + 15 с после возврата");
+        assert_eq!(forest.gold, 100);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
