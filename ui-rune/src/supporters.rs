@@ -2,7 +2,8 @@
 //!
 //! Список лежит в `supporters.json` (рядом с exe / в data-dir / в корне проекта),
 //! хронологический, без топа/сумм/дат; пополняется вручную без пересборки exe.
-//! Файла нет или список пуст — вкладка «Зал славы» не показывается.
+//! Файла нет или список пуст — вкладка «Зал славы» доступна, но показывает
+//! заглушку «Здесь могли быть ВЫ», а надписи «Спасибо, <ник>!» не показываются.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -134,6 +135,7 @@ mod tests {
         assert_eq!(parse_supporters(&raw), vec!["Гаубица", "ActiveBaby", "Murder"]);
         let raw: Value = serde_json::from_str(r#"{"supporters":[{"name":"Разлом"},{"nick":"WitherBlade"},"Гаубица"]}"#).unwrap();
         assert_eq!(parse_supporters(&raw), vec!["Разлом", "WitherBlade", "Гаубица"]);
+        assert!(parse_supporters(&serde_json::json!([])).is_empty());
         assert!(parse_supporters(&serde_json::json!({"supporters": []})).is_empty());
         assert!(parse_supporters(&serde_json::json!({"other": ["x"]})).is_empty());
         assert!(parse_supporters(&serde_json::json!(42)).is_empty());
@@ -156,12 +158,12 @@ mod tests {
     }
 
     #[test]
-    fn repo_example_has_five_nicks() {
+    fn repo_example_is_empty_placeholder() {
+        // Тестовые ники убраны: в репозитории supporters.json — пустой массив,
+        // в «Зале славы» пока заглушка «Здесь могли быть ВЫ».
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("supporters.json");
-        let list = load_from(&path);
-        assert_eq!(list.len(), 5, "{list:?}");
-        assert!(list.contains(&"Murder".to_string()));
-        assert!(list.contains(&"Разлом".to_string()));
-        assert!(list.contains(&"WitherBlade".to_string()));
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(raw.as_array().is_some_and(|a| a.is_empty()), "supporters.json должен быть пустым массивом: {raw}");
+        assert!(load_from(&path).is_empty());
     }
 }

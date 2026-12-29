@@ -44,7 +44,7 @@ pub enum Section {
     /// Текущая сессия (или сохранённая, открытая кнопкой «Просмотр»).
     Session,
     Analytics,
-    /// «Зал славы» — ники поддержавших (показывается, только если список не пуст).
+    /// «Зал славы» — ники поддержавших (при пустом списке — заглушка «Здесь могли быть ВЫ»).
     HallOfFame,
     Settings,
 }
@@ -3680,10 +3680,25 @@ fn profiles_modal(s: &State) -> El {
 }
 
 /// «Зал славы»: ники поддержавших (хронологически, без топа/сумм/дат) с иконкой короны.
+/// Пока список пуст — заглушка «Здесь могли быть ВЫ» (ники добавляются в `supporters.json`).
 fn hall_of_fame_view() -> El {
     let list = crate::supporters::list();
     let mut root = col().key("fame-section").w_full().gap(12.0);
     if list.is_empty() {
+        root.push_child(panel_card(
+            "fame-card",
+            "ЗАЛ СЛАВЫ",
+            vec![row()
+                .key("fame-placeholder")
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .padding(8.0)
+                .radius(8.0)
+                .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+                .child(el().w(29.0).h(24.0).pixels(crate::assets::hall_crown()))
+                .child(text("Здесь могли быть ВЫ").font(BODY).color(TEXT))],
+        ));
         return root;
     }
     let mut rows: Vec<El> = Vec::new();
@@ -4423,17 +4438,15 @@ fn update_banner(s: &State) -> Option<El> {
     Some(banner)
 }
 
-/// Разделы навигации: «Зал славы» добавляется перед «Настройками», только если
-/// список поддержавших не пуст.
+/// Разделы навигации: «Зал славы» всегда перед «Настройками» (при пустом
+/// списке поддержавших там заглушка «Здесь могли быть ВЫ»).
 fn nav_sections() -> Vec<Section> {
     let mut sections: Vec<Section> = Section::ALL.to_vec();
-    if !crate::supporters::list().is_empty() {
-        let pos = sections
-            .iter()
-            .position(|x| *x == Section::Settings)
-            .unwrap_or(sections.len());
-        sections.insert(pos, Section::HallOfFame);
-    }
+    let pos = sections
+        .iter()
+        .position(|x| *x == Section::Settings)
+        .unwrap_or(sections.len());
+    sections.insert(pos, Section::HallOfFame);
     sections
 }
 
@@ -6092,18 +6105,14 @@ mod tests {
     }
 
     #[test]
-    fn nav_sections_show_hall_of_fame_only_with_supporters() {
+    fn nav_sections_always_include_hall_of_fame() {
         let sections = nav_sections();
-        if crate::supporters::list().is_empty() {
-            assert!(!sections.contains(&Section::HallOfFame));
-        } else {
-            let pos = sections
-                .iter()
-                .position(|s| *s == Section::HallOfFame)
-                .expect("Зал славы в навигации");
-            assert_eq!(sections.get(pos + 1), Some(&Section::Settings));
-            assert_eq!(sections.get(pos.wrapping_sub(1)), Some(&Section::Analytics));
-        }
+        let pos = sections
+            .iter()
+            .position(|s| *s == Section::HallOfFame)
+            .expect("Зал славы в навигации всегда");
+        assert_eq!(sections.get(pos + 1), Some(&Section::Settings));
+        assert_eq!(sections.get(pos.wrapping_sub(1)), Some(&Section::Analytics));
     }
 }
 

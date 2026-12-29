@@ -331,12 +331,12 @@ fn summary_rows(s: &State) -> Vec<RRow> {
 fn category_rows(s: &State) -> [RRow; 6] {
     let (gold, trophies, resources, gear, consumables, cards, _rate) = hud::stat_values(s);
     [
-        RRow { key: "gold", name: "ЗОЛОТО", value: hud::money_short(gold), icon: Some(assets::gold()), cat: Some(0) },
-        RRow { key: "trophy", name: "ТРОФЕИ", value: hud::money_short(trophies), icon: Some(assets::trophy()), cat: Some(1) },
-        RRow { key: "resource", name: "РЕСУРСЫ", value: hud::money_short(resources), icon: Some(assets::resource()), cat: Some(2) },
-        RRow { key: "gear", name: "ЭКИПИРОВКА", value: hud::money_short(gear), icon: Some(assets::gear()), cat: Some(3) },
-        RRow { key: "consumable", name: "РАСХОДНИКИ", value: hud::money_short(consumables), icon: Some(assets::consumable()), cat: Some(4) },
-        RRow { key: "card", name: "КАРТЫ", value: hud::money_short(cards), icon: Some(assets::card()), cat: Some(5) },
+        RRow { key: "gold", name: "ЗОЛОТОМ", value: hud::money_short(gold), icon: Some(assets::gold()), cat: Some(0) },
+        RRow { key: "trophy", name: "ТРОФЕЯМИ", value: hud::money_short(trophies), icon: Some(assets::trophy()), cat: Some(1) },
+        RRow { key: "resource", name: "РЕСУРСАМИ", value: hud::money_short(resources), icon: Some(assets::resource()), cat: Some(2) },
+        RRow { key: "gear", name: "ЭКИПИРОВКОЙ", value: hud::money_short(gear), icon: Some(assets::gear()), cat: Some(3) },
+        RRow { key: "consumable", name: "РАСХОДНИКАМИ", value: hud::money_short(consumables), icon: Some(assets::consumable()), cat: Some(4) },
+        RRow { key: "card", name: "КАРТАМИ", value: hud::money_short(cards), icon: Some(assets::card()), cat: Some(5) },
     ]
 }
 
@@ -719,5 +719,15 @@ mod tests {
     fn info_buttons_build_with_expected_keys() {
         assert_eq!(info_btn(22.0, 14.0).key_ref(), Some("hud-info"));
         assert_eq!(info_mini_btn().key_ref(), Some("hud-info"));
+    }
+
+    #[test]
+    fn category_rows_use_instrumental_case() {
+        let s = State::default();
+        let names: Vec<&str> = category_rows(&s).iter().map(|r| r.name).collect();
+        assert_eq!(
+            names,
+            vec!["ЗОЛОТОМ", "ТРОФЕЯМИ", "РЕСУРСАМИ", "ЭКИПИРОВКОЙ", "РАСХОДНИКАМИ", "КАРТАМИ"]
+        );
     }
 }
