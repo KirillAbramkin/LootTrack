@@ -1987,6 +1987,45 @@ fn info_section_scene(s: &mut State) {
     s.panel.section = panel::Section::Info;
 }
 
+/// Сцена «Первый запуск», шаг 1: окно игры найдено.
+fn first_run_scene(s: &mut State) {
+    demo(s);
+    s.panel_preview = true;
+    s.panel.section = panel::Section::Settings;
+    s.panel.settings_tab = panel::SettingsTab::Basic;
+    s.panel.wizard_done = false;
+    s.panel.wizard_step = 1;
+    s.stats.window_found = true;
+    s.panel.window_label = "Royal Quest · 1920×1080".to_string();
+}
+
+/// Сцена «Первый запуск», шаг 2: чат и локация заданы, опыт пропущен.
+fn first_run_regions_scene(s: &mut State) {
+    first_run_scene(s);
+    s.panel.wizard_step = 2;
+    s.panel.has_chat = true;
+    s.panel.has_location = true;
+    s.panel.has_exp = false;
+    s.panel.has_character = true;
+}
+
+/// Сцена «Первый запуск», шаг 3: результаты проверки OCR.
+fn first_run_ocr_scene(s: &mut State) {
+    first_run_regions_scene(s);
+    s.panel.wizard_step = 3;
+    s.panel.check_done = true;
+    s.panel.check_chat = "Получено: 1 250 золота | Камень душ".to_string();
+    s.panel.check_location = "Пещера Голбинов".to_string();
+    s.panel.check_exp.clear();
+    s.panel.check_character = "Гаубица".to_string();
+}
+
+/// Сцена «Первый запуск», шаг 4: готово.
+fn first_run_done_scene(s: &mut State) {
+    first_run_regions_scene(s);
+    s.panel.wizard_step = 4;
+}
+
 fn spec(size: (f32, f32)) -> AppSpec<State> {
     AppSpec {
         min_size: Some((0.0, 0.0)),
@@ -1996,6 +2035,10 @@ fn spec(size: (f32, f32)) -> AppSpec<State> {
             ("status-long", long_status_scene),
             ("info", info_scene),
             ("info-section", info_section_scene),
+            ("first-run", first_run_scene),
+            ("first-run-regions", first_run_regions_scene),
+            ("first-run-ocr", first_run_ocr_scene),
+            ("first-run-done", first_run_done_scene),
             ("unknown", unknown_scene),
             ("prices", prices_scene),
             ("history", history_scene),
@@ -3137,6 +3180,10 @@ mod tests {
             "settings",
             "settings-advanced",
             "info-section",
+            "first-run",
+            "first-run-regions",
+            "first-run-ocr",
+            "first-run-done",
             "analytics-location-picker",
             "profiles",
             "prices-slots",
@@ -3147,6 +3194,16 @@ mod tests {
         info_section_scene(&mut s);
         assert!(s.panel_preview);
         assert_eq!(s.panel.section, panel::Section::Info);
+        first_run_scene(&mut s);
+        assert_eq!(s.panel.wizard_step, 1);
+        first_run_regions_scene(&mut s);
+        assert_eq!(s.panel.wizard_step, 2);
+        assert!(s.panel.has_chat && s.panel.has_location);
+        first_run_ocr_scene(&mut s);
+        assert_eq!(s.panel.wizard_step, 3);
+        assert!(s.panel.check_done);
+        first_run_done_scene(&mut s);
+        assert_eq!(s.panel.wizard_step, 4);
     }
 
     #[test]

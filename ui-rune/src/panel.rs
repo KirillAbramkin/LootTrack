@@ -515,6 +515,19 @@ pub struct PanelState {
     pub tier_edit: Option<usize>,
     pub regions_text: String,
     pub regions_check: String,
+    /// Заданы ли области захвата (для мастера первого запуска и плашки в настройках).
+    pub has_chat: bool,
+    pub has_location: bool,
+    pub has_exp: bool,
+    pub has_character: bool,
+    /// «Окно · размер» из `get_regions` (подпись в мастере первого запуска).
+    pub window_label: String,
+    /// Результат последней проверки OCR по областям (мастер, шаг 3).
+    pub check_done: bool,
+    pub check_chat: String,
+    pub check_location: String,
+    pub check_exp: String,
+    pub check_character: String,
     pub sound_preview: TextEdit,
     /// Учёт опыта/убийств (`engine.exp_enabled`); по умолчанию включён.
     pub cfg_exp_enabled: bool,
@@ -1205,6 +1218,11 @@ fn apply_settings_fields(p: &mut PanelState, settings: &Value) {
         .unwrap_or_default();
 }
 
+/// Пора ли автоматически открыть мастер первого запуска (нет чата/локации, мастер ещё не пройден).
+fn should_auto_start_wizard(has_chat: bool, has_location: bool, wizard_done: bool, wizard_step: u8) -> bool {
+    (!has_chat || !has_location) && !wizard_done && wizard_step == 0
+}
+
 fn apply_regions(p: &mut PanelState, data: &Value) {
     let title = data.get("window_title").and_then(Value::as_str).unwrap_or_default();
     let size = data
@@ -1235,12 +1253,26 @@ fn apply_regions(p: &mut PanelState, data: &Value) {
         rect("exp"),
         rect("character")
     );
-    let has_chat = data.get("chat").map(|value| !value.is_null()).unwrap_or(false);
-    let has_location = data
-        .get("location")
-        .map(|value| !value.is_null())
-        .unwrap_or(false);
-    if (!has_chat || !has_location) && !p.wizard_done && p.wizard_step == 0 {
+    let has = |key: &str| data.get(key).map(|value| !value.is_null()).unwrap_or(false);
+    p.has_chat = has("chat");
+    p.has_location = has("location");
+    p.has_exp = has("exp");
+    p.has_character = has("character");
+    p.window_label = if title.trim().is_empty() {
+        String::new()
+    } else if size.is_empty() || size == "0×0" {
+        title.trim().to_string()
+    } else {
+        format!("{} · {size}", title.trim())
+    };
+    // Области обновились — прошлая проверка OCR устарела.
+    p.check_done = false;
+    p.regions_check.clear();
+    p.check_chat.clear();
+    p.check_location.clear();
+    p.check_exp.clear();
+    p.check_character.clear();
+    if should_auto_start_wizard(p.has_chat, p.has_location, p.wizard_done, p.wizard_step) {
         // Областей нет — ведём пользователя по шагам, но не блокируем игру.
         p.wizard_step = 1;
         p.settings_tab = SettingsTab::Basic;
@@ -1517,6 +1549,11 @@ impl PanelState {
                     if exp.is_empty() { "пусто" } else { &exp },
                     if character.is_empty() { "пусто" } else { &character }
                 );
+                self.check_done = true;
+                self.check_chat = chat;
+                self.check_location = location;
+                self.check_exp = exp;
+                self.check_character = character;
             }
             "set_settings" | "reset_settings" => {
                 if let Some(settings) = data.get("settings") {
@@ -3360,95 +3397,364 @@ fn change_scale(s: &mut State, delta: f32) {
     apply_scale(s, s.scale + delta);
 }
 
-fn wizard_card(p: &PanelState, window_found: bool) -> El {
-    let mut rows: Vec<El> = vec![
-        text(format!("Шаг {} из 3", p.wizard_step))
-            .font(SECTION)
-            .color(GOLD),
-    ];
-    match p.wizard_step {
+/// Строка области на шаге 2 мастера: название, пояснение, обязательность и статус.
+fn wizard_area_row(
+    key: &str,
+    title: &str,
+    hint: &str,
+    badge: &str,
+    has: bool,
+    required: bool,
+) -> El {
+    let status_color = if has { OK } else if required { WARN } else { DIM };
+    row()
+        .key(key)
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .padding(10.0)
+        .radius(8.0)
+        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+        .child(text(title.to_string()).font(SECTION).color(TEXT).w(150.0))
+        .child(text(hint.to_string()).font(SECTION).color(DIM))
+        .child(el().grow(1.0))
+        .child(text(badge.to_string()).font(SECTION).color(DIM))
+        .child(
+            text(if has { "задана" } else if required { "не задана" } else { "не задана" })
+                .font(SECTION)
+                .color(status_color),
+        )
+}
+
+/// Строка результата OCR на шаге 3 мастера.
+fn wizard_check_row(key: &str, title: &str, has_region: bool, check_done: bool, value: &str) -> El {
+    let (status, color) = if !has_region {
+        ("область не задана".to_string(), DIM)
+    } else if !check_done {
+        ("не проверено".to_string(), DIM)
+    } else if value.trim().is_empty() {
+        ("пусто — проверь область".to_string(), WARN)
+    } else {
+        (format!("распознано: {}", value.trim()), OK)
+    };
+    row()
+        .key(key)
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .padding(10.0)
+        .radius(8.0)
+        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+        .child(text(title.to_string()).font(SECTION).color(TEXT).w(120.0))
+        .child(text(status).font(SECTION).color(color).grow(1.0).wrap())
+}
+
+fn wizard_skip_button(key: &str) -> El {
+    btn(key, "Пропустить пока", DIM).on_press(|s: &mut State| {
+        finish_wizard(s);
+        s.panel.status = "настройка пропущена".to_string();
+    })
+}
+
+/// Экран мастера первого запуска (вместо навигации и карточек настроек):
+/// шаг 1 — проверка окна, шаг 2 — области, шаг 3 — проверка OCR, шаг 4 — готово.
+fn wizard_screen(s: &State) -> El {
+    let p = &s.panel;
+    let step = p.wizard_step.clamp(1, 4);
+    let title = match step {
+        1 => "ПЕРВЫЙ ЗАПУСК · ШАГ 1 ИЗ 3",
+        2 => "ПЕРВЫЙ ЗАПУСК · ШАГ 2 ИЗ 3",
+        3 => "ПЕРВЫЙ ЗАПУСК · ШАГ 3 ИЗ 3",
+        _ => "ПЕРВЫЙ ЗАПУСК · ГОТОВО",
+    };
+    let mut rows: Vec<El> = Vec::new();
+    match step {
         1 => {
+            let found = s.stats.window_found;
+            rows.push(text("Настроим LootTrack за минуту").font(TITLE).color(TEXT));
             rows.push(
-                text(if window_found {
-                    "Окно игры найдено."
-                } else {
-                    "Окно игры не найдено — запустите игру в оконном режиме."
-                })
-                .font(BODY)
-                .color(if window_found { OK } else { DANGER }),
+                text("Понадобится только выделить области на экране Royal Quest. Игра должна быть в оконном или безрамочном режиме.")
+                    .font(BODY)
+                    .color(DIM)
+                    .wrap(),
             );
-            rows.push(text(p.regions_text.clone()).font(SECTION).color(DIM));
+            let status = if found {
+                "Окно Royal Quest найдено"
+            } else {
+                "Окно игры не найдено — запусти игру в оконном режиме"
+            };
             rows.push(
                 row()
-                    .gap(8.0)
-                    .child(
-                        btn("wizard-check-window", "Проверить окно", DIM)
-                            .on_press(|s: &mut State| request(s, "get_regions", None)),
-                    )
-                    .child(btn("wizard-next-1", "Дальше", OK).on_press(|s: &mut State| {
-                        s.panel.wizard_step = 2;
-                    }))
-                    .child(btn("wizard-skip-1", "Пропустить", DIM).on_press(finish_wizard)),
+                    .key("wizard-window-status")
+                    .w_full()
+                    .items_center()
+                    .gap(10.0)
+                    .padding(10.0)
+                    .radius(8.0)
+                    .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+                    .child(text(status).font(BODY).color(if found { OK } else { DANGER })),
             );
+            if found && !p.window_label.is_empty() {
+                rows.push(text(format!("Окно: {}", p.window_label)).font(SECTION).color(DIM));
+            } else if !found {
+                rows.push(
+                    text("Запусти Royal Quest в оконном или безрамочном режиме (не эксклюзивный fullscreen) и нажми «Проверить ещё раз».")
+                        .font(SECTION)
+                        .color(DIM)
+                        .wrap(),
+                );
+            }
+            let mut actions = row().w_full().gap(10.0).items_center();
+            actions = actions.child(
+                btn("wizard-check-window", "Проверить ещё раз", DIM).on_press(|s: &mut State| {
+                    s.panel.status = "проверяю окно…".to_string();
+                    request(s, "get_regions", None);
+                }),
+            );
+            if found {
+                actions = actions.child(
+                    btn("wizard-start", "Начать настройку", GOLD).on_press(|s: &mut State| {
+                        s.panel.error.clear();
+                        s.panel.status.clear();
+                        s.panel.wizard_step = 2;
+                    }),
+                );
+            }
+            rows.push(actions);
+            rows.push(
+                text("Без областей LootTrack не сможет считать добычу — их можно задать позже в «Настройки → Основные → Области захвата».")
+                    .font(SECTION)
+                    .color(DIM)
+                    .wrap(),
+            );
+            rows.push(row().child(wizard_skip_button("wizard-skip-1")));
         }
         2 => {
+            rows.push(text("Выдели области на экране игры").font(TITLE).color(TEXT));
             rows.push(
-                text("Выделите на экране область чата, локации, опыта и ника персонажа.")
+                text("Нажми «Выделить области» — экран игры замрёт, и нужно обвести 4 области по порядку.")
                     .font(BODY)
-                    .color(TEXT),
+                    .color(DIM)
+                    .wrap(),
             );
+            rows.push(wizard_area_row(
+                "wizard-area-chat",
+                "1. Чат",
+                "строки добычи в игровом чате",
+                "обязательно",
+                p.has_chat,
+                true,
+            ));
+            rows.push(wizard_area_row(
+                "wizard-area-location",
+                "2. Локация",
+                "название локации на экране",
+                "обязательно",
+                p.has_location,
+                true,
+            ));
+            rows.push(wizard_area_row(
+                "wizard-area-exp",
+                "3. Опыт",
+                "строки получения опыта",
+                "можно пропустить (Enter)",
+                p.has_exp,
+                false,
+            ));
+            rows.push(wizard_area_row(
+                "wizard-area-character",
+                "4. Ник персонажа",
+                "ник в интерфейсе",
+                "можно пропустить (Enter)",
+                p.has_character,
+                false,
+            ));
             rows.push(
-                text("Экран игры застынет — это окно выбора; подождите несколько секунд.")
+                text("Обводи только сами строки с текстом. HUD и панель не должны попадать в область.")
                     .font(SECTION)
-                    .color(DIM),
+                    .color(DIM)
+                    .wrap(),
             );
-            rows.push(
-                text("Порядок: чат → локация → опыт → ник персонажа; опыт и ник можно пропустить клавишей Enter.")
-                    .font(SECTION)
-                    .color(DIM),
+            let ready = p.has_chat && p.has_location;
+            let mut actions = row().w_full().gap(10.0).items_center();
+            actions = actions.child(
+                btn("wizard-pick", "Выделить области", GOLD).on_press(|s: &mut State| {
+                    s.panel.status = "открываю окно выбора…".to_string();
+                    request(s, "pick_regions", None);
+                }),
             );
-            rows.push(text(p.regions_text.clone()).font(SECTION).color(DIM));
-            rows.push(
-                row()
-                    .gap(8.0)
-                    .child(
-                        btn("wizard-pick", "Выделить области", GOLD).on_press(|s: &mut State| {
-                            s.panel.status = "открываю окно выбора…".to_string();
-                            request(s, "pick_regions", None);
-                        }),
-                    )
-                    .child(btn("wizard-back-2", "Назад", DIM).on_press(|s: &mut State| {
-                        s.panel.wizard_step = 1;
-                    }))
-                    .child(btn("wizard-next-2", "Дальше", OK).on_press(|s: &mut State| {
+            if ready {
+                actions = actions.child(
+                    btn("wizard-next-2", "Дальше", OK).on_press(|s: &mut State| {
                         s.panel.wizard_step = 3;
-                    }))
-                    .child(btn("wizard-skip-2", "Пропустить", DIM).on_press(finish_wizard)),
+                        request(s, "check_regions", None);
+                    }),
+                );
+            }
+            actions = actions.child(
+                btn("wizard-back-2", "Назад", DIM).on_press(|s: &mut State| {
+                    s.panel.wizard_step = 1;
+                }),
             );
+            rows.push(actions);
+            if ready {
+                rows.push(
+                    text("Чат и локация заданы — можно переходить к проверке OCR.")
+                        .font(SECTION)
+                        .color(OK)
+                        .wrap(),
+                );
+            } else {
+                rows.push(
+                    text("Чат и локация обязательны — выдели их, чтобы продолжить (опыт и ник можно пропустить).")
+                        .font(SECTION)
+                        .color(WARN)
+                        .wrap(),
+                );
+            }
+            rows.push(row().child(wizard_skip_button("wizard-skip-2")));
+        }
+        3 => {
+            rows.push(text("Проверяем, что LootTrack видит игру").font(TITLE).color(TEXT));
+            rows.push(
+                text("Нажми «Проверить OCR» — покажем, что распознаётся в каждой области.")
+                    .font(BODY)
+                    .color(DIM)
+                    .wrap(),
+            );
+            rows.push(wizard_check_row(
+                "wizard-check-chat",
+                "Чат",
+                p.has_chat,
+                p.check_done,
+                &p.check_chat,
+            ));
+            rows.push(wizard_check_row(
+                "wizard-check-location",
+                "Локация",
+                p.has_location,
+                p.check_done,
+                &p.check_location,
+            ));
+            rows.push(wizard_check_row(
+                "wizard-check-exp",
+                "Опыт",
+                p.has_exp,
+                p.check_done,
+                &p.check_exp,
+            ));
+            rows.push(wizard_check_row(
+                "wizard-check-character",
+                "Ник",
+                p.has_character,
+                p.check_done,
+                &p.check_character,
+            ));
+            if p.check_done {
+                rows.push(
+                    text("Если обязательные области пустые — выдели их заново и обведи только строки игры.")
+                        .font(SECTION)
+                        .color(DIM)
+                        .wrap(),
+                );
+            } else {
+                rows.push(
+                    text("Окно Royal Quest должно быть видно на экране — проверка читает его области.")
+                        .font(SECTION)
+                        .color(DIM)
+                        .wrap(),
+                );
+            }
+            let ready = p.has_chat && p.has_location;
+            let mut actions = row().w_full().gap(10.0).items_center();
+            actions = actions.child(
+                btn("wizard-check-ocr", "Проверить OCR", GOLD).on_press(|s: &mut State| {
+                    s.panel.status = "проверяю OCR…".to_string();
+                    request(s, "check_regions", None);
+                }),
+            );
+            if ready {
+                actions = actions.child(
+                    btn("wizard-repick-3", "Выделить заново", DIM).on_press(|s: &mut State| {
+                        s.panel.wizard_step = 2;
+                        s.panel.check_done = false;
+                        s.panel.status = "открываю окно выбора…".to_string();
+                        request(s, "pick_regions", None);
+                    }),
+                );
+                actions = actions.child(
+                    btn("wizard-done", "Готово", OK).on_press(|s: &mut State| {
+                        s.panel.status.clear();
+                        s.panel.wizard_step = 4;
+                    }),
+                );
+            } else {
+                actions = actions.child(
+                    btn("wizard-back-3", "К областям", DIM).on_press(|s: &mut State| {
+                        s.panel.wizard_step = 2;
+                    }),
+                );
+            }
+            rows.push(actions);
+            if !ready {
+                rows.push(
+                    text("Чат и локация обязательны — выдели их заново, чтобы завершить настройку.")
+                        .font(SECTION)
+                        .color(WARN)
+                        .wrap(),
+                );
+            }
+            rows.push(row().child(wizard_skip_button("wizard-skip-3")));
         }
         _ => {
+            rows.push(text("Готово! LootTrack уже считает добычу").font(TITLE).color(TEXT));
             rows.push(
-                text("Проверим, что OCR видит чат, локацию и ник персонажа. Если пусто — выделите области заново.")
+                text("HUD можно перетащить; тему, масштаб и горячие клавиши можно поменять в Настройках. Чтобы изменить области — «Настройки → Основные → Области захвата».")
                     .font(BODY)
-                    .color(TEXT),
+                    .color(DIM)
+                    .wrap(),
             );
-            rows.push(text(p.regions_check.clone()).font(SECTION).color(TEXT));
+            rows.push(
+                text(format!(
+                    "Чат: {} · Локация: {} · Опыт: {} · Ник: {}",
+                    if p.has_chat { "есть" } else { "нет" },
+                    if p.has_location { "есть" } else { "нет" },
+                    if p.has_exp { "есть" } else { "нет" },
+                    if p.has_character { "есть" } else { "нет" }
+                ))
+                .font(SECTION)
+                .color(DIM)
+                .wrap(),
+            );
             rows.push(
                 row()
-                    .gap(8.0)
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
                     .child(
-                        btn("wizard-check-ocr", "Проверить OCR", GOLD)
-                            .on_press(|s: &mut State| request(s, "check_regions", None)),
+                        btn("wizard-open-settings", "Открыть настройки", DIM).on_press(
+                            |s: &mut State| {
+                                finish_wizard(s);
+                                s.panel.section = Section::Settings;
+                                s.panel.settings_tab = SettingsTab::Basic;
+                                s.panel.status = "настройка завершена".to_string();
+                            },
+                        ),
                     )
-                    .child(btn("wizard-back-3", "Назад", DIM).on_press(|s: &mut State| {
-                        s.panel.wizard_step = 2;
-                    }))
-                    .child(btn("wizard-done", "Готово", OK).on_press(finish_wizard))
-                    .child(btn("wizard-skip-3", "Пропустить", DIM).on_press(finish_wizard)),
+                    .child(
+                        btn("wizard-close", "Закрыть", OK).on_press(|s: &mut State, tx: &mut Tx| {
+                            finish_wizard(s);
+                            tx.close_window();
+                        }),
+                    ),
             );
         }
     }
-    settings_card("wizard-card", "ПЕРВЫЙ ЗАПУСК", rows)
+    col()
+        .key("wizard-screen")
+        .w_full()
+        .gap(12.0)
+        .child(panel_card(&format!("wizard-step-{step}"), title, rows))
 }
 
 /// Значения `set_settings` из формы настроек: уходят все поля независимо от
@@ -4354,8 +4660,32 @@ fn settings_view(s: &State) -> El {
     }
 
     let mut root = col().key("settings-section").gap(8.0);
-    if p.wizard_step > 0 {
-        root.push_child(wizard_card(p, s.stats.window_found));
+    if p.wizard_step == 0 && !p.regions_text.is_empty() && (!p.has_chat || !p.has_location) {
+        root.push_child(
+            row()
+                .key("regions-missing-banner")
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .padding(12.0)
+                .radius(8.0)
+                .fill(Color { r: 0.16, g: 0.13, b: 0.08, a: 1.0 })
+                .border_gradient(1.0, WARN, WARN)
+                .child(
+                    text("Области не заданы — без чата и локации подсчёт не работает.")
+                        .font(SECTION)
+                        .color(WARN),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    btn("regions-start-wizard", "Настроить", GOLD).on_press(|s: &mut State| {
+                        s.panel.wizard_step = 1;
+                        s.panel.check_done = false;
+                        s.panel.error.clear();
+                        s.panel.status.clear();
+                    }),
+                ),
+        );
     }
     root.push_child(tabs);
     root.push_child(
@@ -4543,6 +4873,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let status_color = if p.error.is_empty() { DIM } else { DANGER };
     let status_text = if p.error.is_empty() { p.status.clone() } else { p.error.clone() };
+    let wizard_active = p.wizard_step > 0 && !p.wizard_done;
 
     let mut root = col()
         .key("panel-root")
@@ -4562,7 +4893,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .gap(8.0)
                 .child(text("LOOTTRACK").font(TITLE).color(GOLD))
                 .child(el().grow(1.0))
-                .child(text(if status_text.is_empty() { "панель" } else { &status_text }).font(SECTION).color(status_color))
+                .child(
+                    text(if status_text.is_empty() {
+                        if wizard_active { "первый запуск" } else { "панель" }
+                    } else {
+                        &status_text
+                    })
+                    .font(SECTION)
+                    .color(status_color),
+                )
                 .child(
                     btn("panel-close", "×", DIM)
                         .help("Закрыть панель")
@@ -4571,25 +4910,31 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         }),
                 ),
         );
-    let mut nav_row = row().key("panel-nav").gap(10.0).w_full();
-    for button in nav {
-        nav_row.push_child(button);
-    }
-    root.push_child(nav_row);
+    if !wizard_active {
+        let mut nav_row = row().key("panel-nav").gap(10.0).w_full();
+        for button in nav {
+            nav_row.push_child(button);
+        }
+        root.push_child(nav_row);
 
-    if let Some(banner) = update_banner(s) {
-        root.push_child(banner);
+        if let Some(banner) = update_banner(s) {
+            root.push_child(banner);
+        }
     }
 
-    let content = match p.section {
-        Section::Unknown => unknown_view(s),
-        Section::Prices => prices_view(s),
-        Section::History => history_view(s),
-        Section::Session => session_tab_view(s),
-        Section::Analytics => crate::analytics_window::embedded_view(s),
-        Section::HallOfFame => hall_of_fame_view(),
-        Section::Settings => settings_view(s),
-        Section::Info => info_section_view(),
+    let content = if wizard_active {
+        wizard_screen(s)
+    } else {
+        match p.section {
+            Section::Unknown => unknown_view(s),
+            Section::Prices => prices_view(s),
+            Section::History => history_view(s),
+            Section::Session => session_tab_view(s),
+            Section::Analytics => crate::analytics_window::embedded_view(s),
+            Section::HallOfFame => hall_of_fame_view(),
+            Section::Settings => settings_view(s),
+            Section::Info => info_section_view(),
+        }
     };
     // Содержимое разделов бывает длинным (500+ цен, история): прокручиваем,
     // чтобы окно не растягивалось под список.
@@ -5858,7 +6203,7 @@ mod tests {
         let mut s = state();
         s.panel.section = Section::Settings;
         s.panel.fx_monitors = vec!["Монитор 1".to_string()];
-        for wizard_step in [0u8, 1, 2, 3] {
+        for wizard_step in [0u8, 1, 2, 3, 4] {
             s.panel.wizard_step = wizard_step;
             for tab in SettingsTab::ALL {
                 s.panel.settings_tab = tab;
@@ -6196,6 +6541,83 @@ mod tests {
         assert_eq!(sections.get(pos.wrapping_sub(1)), Some(&Section::Analytics));
         // «Инфо» — последний пункт навигации, сразу после «Настроек».
         assert_eq!(sections.last(), Some(&Section::Info));
+    }
+
+    #[test]
+    fn wizard_screen_builds_all_steps_and_regions_banner() {
+        let mut s = state();
+        for step in 1..=4u8 {
+            s.panel.wizard_step = step;
+            assert_eq!(wizard_screen(&s).key_ref(), Some("wizard-screen"), "step={step}");
+        }
+        // Без областей настройки показывают плашку «Настроить» (мастер можно открыть заново).
+        s.panel.wizard_step = 0;
+        s.panel.wizard_done = true;
+        s.panel.regions_text = "окно: Royal Quest\nчат: не задана".to_string();
+        s.panel.has_chat = false;
+        s.panel.has_location = false;
+        assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
+        s.panel.has_chat = true;
+        s.panel.has_location = true;
+        assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
+    }
+
+    #[test]
+    fn wizard_tracks_regions_and_ocr_check() {
+        assert!(should_auto_start_wizard(false, true, false, 0));
+        assert!(should_auto_start_wizard(true, false, false, 0));
+        assert!(!should_auto_start_wizard(true, true, false, 0));
+        assert!(!should_auto_start_wizard(false, false, true, 0));
+        assert!(!should_auto_start_wizard(false, false, false, 2));
+
+        let mut s = state();
+        s.panel.wizard_done = true;
+        s.panel.pending.push((1, "get_regions".to_string()));
+        s.panel.apply_result(
+            1,
+            true,
+            &json!({
+                "window_title": "Royal Quest",
+                "client_size": [1920, 1080],
+                "chat": [10, 20, 300, 200],
+                "location": [40, 20, 160, 40],
+                "exp": null,
+                "character": [80, 20, 200, 40]
+            }),
+            "",
+        );
+        assert!(s.panel.has_chat && s.panel.has_location && !s.panel.has_exp && s.panel.has_character);
+        assert_eq!(s.panel.window_label, "Royal Quest · 1920×1080");
+        assert!(!s.panel.check_done);
+        s.panel.pending.push((2, "check_regions".to_string()));
+        s.panel.apply_result(
+            2,
+            true,
+            &json!({
+                "chat": ["Получено: 100 золота", "Камень"],
+                "location": "Пещера",
+                "exp": [],
+                "character": "Гаубица"
+            }),
+            "",
+        );
+        assert!(s.panel.check_done);
+        assert_eq!(s.panel.check_chat, "Получено: 100 золота | Камень");
+        assert_eq!(s.panel.check_location, "Пещера");
+        assert!(s.panel.check_exp.is_empty());
+        assert_eq!(s.panel.check_character, "Гаубица");
+        assert!(s.panel.regions_check.contains("локация: Пещера"));
+        // Области обновились — прошлая проверка OCR сбрасывается.
+        s.panel.pending.push((3, "get_regions".to_string()));
+        s.panel.apply_result(
+            3,
+            true,
+            &json!({"window_title":"Royal Quest","client_size":[1920,1080],"chat":null,"location":null,"exp":null}),
+            "",
+        );
+        assert!(!s.panel.has_chat && !s.panel.has_location && !s.panel.has_character);
+        assert!(!s.panel.check_done);
+        assert!(s.panel.check_chat.is_empty());
     }
 }
 
