@@ -47,6 +47,8 @@ pub enum Section {
     /// «Зал славы» — ники поддержавших (при пустом списке — заглушка «Здесь могли быть ВЫ»).
     HallOfFame,
     Settings,
+    /// «Инфо» — «О программе» (тот же текст, что в окне info), отдельный раздел навигации.
+    Info,
 }
 
 impl Default for Section {
@@ -56,13 +58,14 @@ impl Default for Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
         Section::Unknown,
         Section::Prices,
         Section::History,
         Section::Session,
         Section::Analytics,
         Section::Settings,
+        Section::Info,
     ];
 
     pub fn label(self) -> &'static str {
@@ -74,6 +77,7 @@ impl Section {
             Section::Analytics => "Аналитика",
             Section::HallOfFame => "Зал славы",
             Section::Settings => "Настройки",
+            Section::Info => "Инфо",
         }
     }
 }
@@ -84,18 +88,15 @@ pub enum SettingsTab {
     #[default]
     Basic,
     Advanced,
-    /// «Инфо» — «О программе» (тот же текст, что в окне info), без формы настроек.
-    Info,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 3] = [SettingsTab::Basic, SettingsTab::Advanced, SettingsTab::Info];
+    pub const ALL: [SettingsTab; 2] = [SettingsTab::Basic, SettingsTab::Advanced];
 
     pub fn key(self) -> &'static str {
         match self {
             SettingsTab::Basic => "basic",
             SettingsTab::Advanced => "advanced",
-            SettingsTab::Info => "info",
         }
     }
 
@@ -103,7 +104,6 @@ impl SettingsTab {
         match self {
             SettingsTab::Basic => "Основные",
             SettingsTab::Advanced => "Расширенные",
-            SettingsTab::Info => "Инфо",
         }
     }
 }
@@ -928,6 +928,7 @@ pub fn select(s: &mut crate::hud::State, section: Section) {
             crate::analytics_window::request_refresh(s);
         }
         Section::HallOfFame => {}
+        Section::Info => {}
         Section::Settings => {
             request(s, "get_settings", None);
             request(s, "get_regions", None);
@@ -2808,9 +2809,18 @@ fn update_modal(s: &State) -> El {
         .child(card)
 }
 
-/// Карточка «О ПРОГРАММЕ» во вкладке «Инфо»: тот же текст, что в окне info.
+/// Карточка «О ПРОГРАММЕ» в разделе «Инфо»: тот же текст, что в окне info.
 fn about_card() -> El {
     panel_card("card-about", "О ПРОГРАММЕ", vec![crate::info::message_content()])
+}
+
+/// Раздел «Инфо» (пункт навигации рядом с «Настройками»): только карточка «О ПРОГРАММЕ».
+fn info_section_view() -> El {
+    col()
+        .key("info-section")
+        .w_full()
+        .gap(12.0)
+        .child(about_card())
 }
 
 /// Карточка «ГОРЯЧИЕ КЛАВИШИ» в «Основных»: три поля и сброс на F9/F10/F11.
@@ -4333,7 +4343,6 @@ fn settings_view(s: &State) -> El {
         let hint = match tab {
             SettingsTab::Basic => "Основные: интерфейс, тема, захват, опыт, карты, звук",
             SettingsTab::Advanced => "Расширенные: OCR, сессии и поиск, эффект дропа, сервис",
-            SettingsTab::Info => "Инфо: О программе, поддержка автора и ссылка на GitHub",
         };
         tabs.push_child(
             btn(&format!("settings-tab-{}", tab.key()), tab.label(), if active { GOLD } else { DIM })
@@ -4349,7 +4358,6 @@ fn settings_view(s: &State) -> El {
         root.push_child(wizard_card(p, s.stats.window_found));
     }
     root.push_child(tabs);
-    if p.settings_tab != SettingsTab::Info {
     root.push_child(
         row()
             .key("settings-actions")
@@ -4402,12 +4410,11 @@ fn settings_view(s: &State) -> El {
                     }),
             )
             .child(
-                text("Изменения применяются целиком — с любой вкладки")
+                text("Изменения применяются целиком — с обеих вкладок")
                     .font(SECTION)
                     .color(DIM),
             ),
     );
-    }
     match p.settings_tab {
         SettingsTab::Basic => {
             root.push_child(profiles_card(s));
@@ -4446,9 +4453,6 @@ fn settings_view(s: &State) -> El {
                     ),
                 ],
             ));
-        }
-        SettingsTab::Info => {
-            root.push_child(about_card());
         }
     }
     root
@@ -4585,6 +4589,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Section::Analytics => crate::analytics_window::embedded_view(s),
         Section::HallOfFame => hall_of_fame_view(),
         Section::Settings => settings_view(s),
+        Section::Info => info_section_view(),
     };
     // Содержимое разделов бывает длинным (500+ цен, история): прокручиваем,
     // чтобы окно не растягивалось под список.
@@ -5303,7 +5308,7 @@ mod tests {
         let labels: Vec<&str> = Section::ALL.iter().map(|s| s.label()).collect();
         assert_eq!(
             labels,
-            vec!["Неизвестные", "Цены", "Сессии", "Текущая сессия", "Аналитика", "Настройки"]
+            vec!["Неизвестные", "Цены", "Сессии", "Текущая сессия", "Аналитика", "Настройки", "Инфо"]
         );
         let mut s = state();
         s.panel.section = Section::Unknown;
@@ -5726,15 +5731,21 @@ mod tests {
     }
 
     #[test]
-    fn about_card_builds_in_settings_info_tab() {
+    fn about_card_builds_in_info_section() {
         assert_eq!(about_card().key_ref(), Some("card-about"));
+        assert_eq!(info_section_view().key_ref(), Some("info-section"));
+        // «Инфо» — отдельный раздел навигации рядом с «Настройками», а не вкладка настроек.
+        assert_eq!(Section::Info.label(), "Инфо");
+        let nav = nav_sections();
+        let settings_pos = nav.iter().position(|s| *s == Section::Settings).unwrap();
+        assert_eq!(nav.get(settings_pos + 1), Some(&Section::Info));
         let mut s = state();
         s.panel.section = Section::Settings;
-        s.panel.settings_tab = SettingsTab::Info;
-        assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
-        // «О программе» живёт во вкладке «Инфо», а не в «Основных».
         s.panel.settings_tab = SettingsTab::Basic;
         assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
+        select(&mut s, Section::Info);
+        assert_eq!(s.panel.section, Section::Info);
+        assert_eq!(s.panel.settings_tab, SettingsTab::Basic);
     }
 
     #[test]
@@ -5838,13 +5849,11 @@ mod tests {
     #[test]
     fn settings_tabs_and_views_build_for_both_tabs_with_and_without_wizard() {
         assert_eq!(SettingsTab::default(), SettingsTab::Basic);
-        assert_eq!(SettingsTab::ALL, [SettingsTab::Basic, SettingsTab::Advanced, SettingsTab::Info]);
+        assert_eq!(SettingsTab::ALL, [SettingsTab::Basic, SettingsTab::Advanced]);
         assert_eq!(SettingsTab::Basic.label(), "Основные");
         assert_eq!(SettingsTab::Advanced.label(), "Расширенные");
-        assert_eq!(SettingsTab::Info.label(), "Инфо");
         assert_eq!(SettingsTab::Basic.key(), "basic");
         assert_eq!(SettingsTab::Advanced.key(), "advanced");
-        assert_eq!(SettingsTab::Info.key(), "info");
 
         let mut s = state();
         s.panel.section = Section::Settings;
@@ -6185,6 +6194,8 @@ mod tests {
             .expect("Зал славы в навигации всегда");
         assert_eq!(sections.get(pos + 1), Some(&Section::Settings));
         assert_eq!(sections.get(pos.wrapping_sub(1)), Some(&Section::Analytics));
+        // «Инфо» — последний пункт навигации, сразу после «Настроек».
+        assert_eq!(sections.last(), Some(&Section::Info));
     }
 }
 

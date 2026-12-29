@@ -1980,6 +1980,13 @@ fn info_scene(s: &mut State) {
     s.info_preview = true;
 }
 
+/// Сцена раздела «Инфо» в панели (пункт навигации рядом с «Настройками»).
+fn info_section_scene(s: &mut State) {
+    demo(s);
+    s.panel_preview = true;
+    s.panel.section = panel::Section::Info;
+}
+
 fn spec(size: (f32, f32)) -> AppSpec<State> {
     AppSpec {
         min_size: Some((0.0, 0.0)),
@@ -1988,6 +1995,7 @@ fn spec(size: (f32, f32)) -> AppSpec<State> {
             ("reset", reset_scene),
             ("status-long", long_status_scene),
             ("info", info_scene),
+            ("info-section", info_section_scene),
             ("unknown", unknown_scene),
             ("prices", prices_scene),
             ("history", history_scene),
@@ -3128,6 +3136,7 @@ mod tests {
         for name in [
             "settings",
             "settings-advanced",
+            "info-section",
             "analytics-location-picker",
             "profiles",
             "prices-slots",
@@ -3135,6 +3144,9 @@ mod tests {
         ] {
             assert!(scenes.iter().any(|(scene, _)| *scene == name), "нет сцены {name}");
         }
+        info_section_scene(&mut s);
+        assert!(s.panel_preview);
+        assert_eq!(s.panel.section, panel::Section::Info);
     }
 
     #[test]
