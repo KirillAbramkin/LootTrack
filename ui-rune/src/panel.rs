@@ -480,8 +480,12 @@ pub struct PanelState {
     pub cfg_fuzzy_distance: TextEdit,
     pub cfg_ocr_lang: TextEdit,
     pub cfg_ocr_workers: TextEdit,
-    /// Справочник ников персонажей для OCR (`engine.character_nicknames`), через запятую.
+    /// Справочник ников персонажей для OCR (`engine.character_nicknames`) — каждая строка списка.
+    pub character_nicknames: Vec<String>,
+    /// Поле ввода нового ника в справочнике (Enter или «Добавить»).
     pub cfg_character_nicknames: TextEdit,
+    /// Редактируемый ник в справочнике: (индекс, поле ввода).
+    pub character_nick_edit: Option<(usize, TextEdit)>,
     /// Отмеченные мирные локации (имена в нижнем регистре).
     pub excluded_set: BTreeSet<String>,
     /// Поиск по названию в списке мирных локаций.
@@ -1126,9 +1130,14 @@ fn apply_settings_fields(p: &mut PanelState, settings: &Value) {
             }) {
                 nicks.push(nick);
             }
+            if nicks.len() >= CHARACTER_NICKNAMES_LIMIT {
+                break;
+            }
         }
     }
-    p.cfg_character_nicknames.text = nicks.join(", ");
+    p.character_nicknames = nicks;
+    p.cfg_character_nicknames.text.clear();
+    p.character_nick_edit = None;
     let raw_excluded: BTreeSet<String> = engine
         .and_then(|e| e.get("excluded_locations"))
         .and_then(Value::as_array)
@@ -3779,22 +3788,95 @@ fn wizard_screen(s: &State) -> El {
 
 /// Значения `set_settings` из формы настроек: уходят все поля независимо от
 /// выбранной вкладки («Основные»/«Расширенные»).
-/// Справочник ников из поля настроек: через запятую/точку с запятой/пробел,
-/// очистка `clean_character`, без дублей (регистр не важен), не больше 100 ников.
-fn character_nicknames_value(raw: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for part in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
-        let Some(nick) = loottrack_ui::engine::parser::clean_character(part) else {
-            continue;
-        };
-        if !out.iter().any(|existing| loottrack_ui::engine::parser::same_character(existing, &nick)) {
-            out.push(nick);
-            if out.len() >= 100 {
-                break;
-            }
-        }
+const CHARACTER_NICKNAMES_LIMIT: usize = 100;
+
+/// Один ник из поля ввода: без пробелов, запятых и точек с запятой; остальное
+/// проверяет `clean_character` (2–24 символа, буквы/цифры/спецсимволы, без мусора).
+fn nickname_from_input(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|c| c.is_whitespace() || c == ',' || c == ';')
+    {
+        return None;
     }
-    out
+    loottrack_ui::engine::parser::clean_character(text)
+}
+
+#[cfg(test)]
+fn test_nick_edit(text: &str) -> TextEdit {
+    let mut edit = TextEdit::default();
+    edit.text = text.to_string();
+    edit
+}
+
+/// Добавляет ник из поля ввода в справочник (Enter или «Добавить»).
+fn add_character_nick(s: &mut crate::hud::State) {
+    let raw = s.panel.cfg_character_nicknames.text.clone();
+    let Some(nick) = nickname_from_input(&raw) else {
+        s.panel.error = "ник: 2–24 символа, буквы/цифры/спецсимволы, без пробелов и запятых".to_string();
+        s.panel.status.clear();
+        return;
+    };
+    if s.panel
+        .character_nicknames
+        .iter()
+        .any(|x| loottrack_ui::engine::parser::same_character(x, &nick))
+    {
+        s.panel.error = "такой ник уже есть в справочнике".to_string();
+        s.panel.status.clear();
+        return;
+    }
+    if s.panel.character_nicknames.len() >= CHARACTER_NICKNAMES_LIMIT {
+        s.panel.error = "в справочнике уже 100 ников".to_string();
+        s.panel.status.clear();
+        return;
+    }
+    s.panel.character_nicknames.push(nick);
+    s.panel.cfg_character_nicknames.text.clear();
+    s.panel.error.clear();
+    s.panel.status = "ник добавлен — нажми «Сохранить настройки»".to_string();
+}
+
+/// Сохраняет изменение выбранного ника в справочнике (Enter или «Сохранить»).
+fn save_character_nick_edit(s: &mut crate::hud::State) {
+    let Some((idx, edit)) = s.panel.character_nick_edit.as_ref() else {
+        return;
+    };
+    let idx = *idx;
+    let raw = edit.text.clone();
+    let Some(nick) = nickname_from_input(&raw) else {
+        s.panel.error = "ник: 2–24 символа, буквы/цифры/спецсимволы, без пробелов и запятых".to_string();
+        s.panel.status.clear();
+        return;
+    };
+    if s.panel
+        .character_nicknames
+        .iter()
+        .enumerate()
+        .any(|(j, x)| j != idx && loottrack_ui::engine::parser::same_character(x, &nick))
+    {
+        s.panel.error = "такой ник уже есть в справочнике".to_string();
+        s.panel.status.clear();
+        return;
+    }
+    if let Some(slot) = s.panel.character_nicknames.get_mut(idx) {
+        *slot = nick;
+        s.panel.character_nick_edit = None;
+        s.panel.error.clear();
+        s.panel.status = "ник изменён — нажми «Сохранить настройки»".to_string();
+    }
+}
+
+/// Удаляет ник из справочника по индексу.
+fn remove_character_nick(s: &mut crate::hud::State, idx: usize) {
+    if idx < s.panel.character_nicknames.len() {
+        s.panel.character_nicknames.remove(idx);
+        s.panel.character_nick_edit = None;
+        s.panel.error.clear();
+        s.panel.status = "ник удалён — нажми «Сохранить настройки»".to_string();
+    }
 }
 
 fn settings_save_values(p: &PanelState) -> Value {
@@ -3828,7 +3910,7 @@ fn settings_save_values(p: &PanelState) -> Value {
                 "fuzzy_max_distance": fuzzy_distance_value(&p.cfg_fuzzy_distance.text),
                 "ocr_lang": p.cfg_ocr_lang.text.trim().to_string(),
                 "ocr_workers": ocr_workers_value(&p.cfg_ocr_workers.text),
-                "character_nicknames": character_nicknames_value(&p.cfg_character_nicknames.text),
+                "character_nicknames": p.character_nicknames.clone(),
                 "excluded_locations": excluded_locations_value(p),
                 "exp_enabled": p.cfg_exp_enabled,
                 "exp_hud": p.cfg_exp_hud,
@@ -4122,18 +4204,109 @@ fn hall_of_fame_view() -> El {
     root
 }
 
-/// Карточка «Справочник ников (OCR)» в «Настройках → Основные».
+/// Карточка «Справочник ников (OCR)» в «Настройках → Основные»: список ников
+/// (добавление по одному через Enter/«Добавить», изменение и удаление строк).
 fn character_nicknames_card(p: &PanelState) -> El {
+    let mut list = col()
+        .key("character-nicks-list")
+        .w_full()
+        .gap(6.0)
+        .max_h(240.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    if p.character_nicknames.is_empty() {
+        list.push_child(empty_state("Список пуст — добавь ник персонажа."));
+    }
+    for (i, nick) in p.character_nicknames.iter().enumerate() {
+        let editing = p
+            .character_nick_edit
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx == i);
+        let mut row_el = row()
+            .key(format!("character-nick-row-{i}"))
+            .w_full()
+            .gap(8.0)
+            .padding(8.0)
+            .items_center()
+            .radius(8.0)
+            .fill(CARD);
+        if editing {
+            let edit = &p.character_nick_edit.as_ref().unwrap().1;
+            row_el = row_el
+                .child(
+                    field(&format!("character-nick-edit-input-{i}"), edit, 320.0)
+                        .on_edit(|s: &mut State| &mut s.panel.character_nick_edit.as_mut().unwrap().1)
+                        .on_submit(|s: &mut State, _| save_character_nick_edit(s)),
+                )
+                .child(
+                    btn(&format!("character-nick-save-{i}"), "Сохранить", OK)
+                        .help("Сохранить изменённый ник")
+                        .on_press(|s: &mut State| save_character_nick_edit(s)),
+                )
+                .child(
+                    btn(&format!("character-nick-cancel-{i}"), "Отмена", DIM).on_press(|s: &mut State| {
+                        s.panel.character_nick_edit = None;
+                        s.panel.error.clear();
+                    }),
+                );
+        } else {
+            let nick_for_edit = nick.clone();
+            row_el = row_el
+                .child(
+                    text(nick.clone())
+                        .key(format!("character-nick-name-{i}"))
+                        .font(BODY)
+                        .color(TEXT)
+                        .grow(1.0)
+                        .truncate()
+                        .help(nick.clone()),
+                )
+                .child(
+                    btn(&format!("character-nick-edit-{i}"), "Изменить", DIM)
+                        .help("Изменить ник в справочнике")
+                        .on_press(move |s: &mut State| {
+                            let mut edit = TextEdit::default();
+                            edit.text = nick_for_edit.clone();
+                            s.panel.character_nick_edit = Some((i, edit));
+                            s.panel.error.clear();
+                        }),
+                )
+                .child(
+                    btn(&format!("character-nick-delete-{i}"), "Удалить", DANGER)
+                        .help("Удалить ник из справочника")
+                        .on_press(move |s: &mut State| remove_character_nick(s, i)),
+                );
+        }
+        list.push_child(row_el);
+    }
+    let add_row = row()
+        .key("character-nick-add-row")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            field("cfg-character-nicknames-input", &p.cfg_character_nicknames, 420.0)
+                .on_edit(|s: &mut State| &mut s.panel.cfg_character_nicknames)
+                .on_submit(|s: &mut State, _| add_character_nick(s)),
+        )
+        .child(
+            btn("character-nickname-add", "Добавить", GOLD)
+                .help("Добавить ник в справочник (или нажми Enter в поле)")
+                .on_press(|s: &mut State| add_character_nick(s)),
+        );
     settings_card(
         "card-character-nicknames",
         "СПРАВОЧНИК НИКОВ (OCR)",
         vec![
-            text("Ники твоих персонажей через запятую или пробел — OCR подбирает ближайший ник из списка и исправляет опечатки (кириллица/латиница, цифры, спецсимволы). Например: Гаубица, ActiveBaby, Кирилл_777.")
+            text("Ники твоих персонажей — по одному: введи ник и нажми Enter или «Добавить». OCR подбирает ближайший ник из списка и исправляет опечатки (кириллица/латиница, цифры, спецсимволы).")
                 .font(SECTION)
                 .color(DIM)
                 .wrap(),
-            field("cfg-character-nicknames-input", &p.cfg_character_nicknames, 620.0)
-                .on_edit(|s: &mut State| &mut s.panel.cfg_character_nicknames),
+            list,
+            add_row,
+            text("Ник — 2–24 символа, без пробелов, запятых и точек с запятой. После изменений нажми «Сохранить настройки».")
+                .font(SECTION)
+                .color(DIM)
+                .wrap(),
         ],
     )
 }
@@ -6287,7 +6460,11 @@ mod tests {
         s.panel.cfg_fuzzy_distance.text = "1".into();
         s.panel.cfg_ocr_lang.text = "rus+eng".into();
         s.panel.cfg_ocr_workers.text = "auto".into();
-        s.panel.cfg_character_nicknames.text = "Гаубица, ActiveBaby; гаубица  Кирилл_777".into();
+        s.panel.character_nicknames = vec![
+            "Гаубица".to_string(),
+            "ActiveBaby".to_string(),
+            "Кирилл_777".to_string(),
+        ];
         s.panel.excluded_set = ["столица варлон", "таверна"]
             .into_iter()
             .map(String::from)
@@ -6345,21 +6522,56 @@ mod tests {
     }
 
     #[test]
-    fn character_nicknames_setting_loads_and_parses() {
+    fn character_nicknames_list_loads_adds_edits_and_deletes() {
         let mut p = PanelState::default();
         apply_settings_fields(
             &mut p,
-            &json!({"engine": {"character_nicknames": ["Гаубица", " ActiveBaby ", "Гаубица", "Кирилл_777"]}}),
+            &json!({"engine": {"character_nicknames": ["Гаубица", " ActiveBaby ", "Гаубица", "!!!", "Кирилл_777"]}}),
         );
-        assert_eq!(p.cfg_character_nicknames.text, "Гаубица, ActiveBaby, Кирилл_777");
-        p.cfg_character_nicknames.text = "Гаубица, ActiveBaby; activebaby\nКирилл_777, !!!".into();
-        assert_eq!(
-            character_nicknames_value(&p.cfg_character_nicknames.text),
-            vec!["Гаубица", "ActiveBaby", "Кирилл_777"]
-        );
-        assert!(character_nicknames_value("").is_empty());
-        apply_settings_fields(&mut p, &json!({"engine": {}}));
+        assert_eq!(p.character_nicknames, vec!["Гаубица", "ActiveBaby", "Кирилл_777"]);
         assert!(p.cfg_character_nicknames.text.is_empty());
+        apply_settings_fields(&mut p, &json!({"engine": {}}));
+        assert!(p.character_nicknames.is_empty());
+
+        // Один ник за раз: один и тот же текст больше не разбивается по запятым/пробелам.
+        assert_eq!(nickname_from_input(" Гаубица "), Some("Гаубица".to_string()));
+        assert_eq!(nickname_from_input("Кирилл_777"), Some("Кирилл_777".to_string()));
+        assert_eq!(nickname_from_input("Гаубица, ActiveBaby"), None);
+        assert_eq!(nickname_from_input("Гаубица ActiveBaby"), None);
+        assert_eq!(nickname_from_input("!!!"), None);
+
+        let mut s = state();
+        s.panel.cfg_character_nicknames.text = "Гаубица".into();
+        add_character_nick(&mut s);
+        assert_eq!(s.panel.character_nicknames, vec!["Гаубица"]);
+        assert!(s.panel.cfg_character_nicknames.text.is_empty());
+        // Дубль без учёта регистра не добавляется.
+        s.panel.cfg_character_nicknames.text = "гаубица".into();
+        add_character_nick(&mut s);
+        assert_eq!(s.panel.character_nicknames.len(), 1);
+        assert!(s.panel.error.contains("уже есть"));
+        // Второй ник — отдельная строка списка.
+        s.panel.cfg_character_nicknames.text = "ActiveBaby".into();
+        add_character_nick(&mut s);
+        assert_eq!(s.panel.character_nicknames, vec!["Гаубица", "ActiveBaby"]);
+        // Изменение выбранной строки (Enter/«Сохранить»).
+        s.panel.character_nick_edit = Some((0, test_nick_edit("Гаубика")));
+        save_character_nick_edit(&mut s);
+        assert_eq!(s.panel.character_nicknames, vec!["Гаубика", "ActiveBaby"]);
+        assert!(s.panel.character_nick_edit.is_none());
+        // Дубль при изменении отклоняется, строка остаётся прежней.
+        s.panel.character_nick_edit = Some((0, test_nick_edit("activebaby")));
+        save_character_nick_edit(&mut s);
+        assert_eq!(s.panel.character_nicknames, vec!["Гаубика", "ActiveBaby"]);
+        assert!(s.panel.character_nick_edit.is_some());
+        // Удаление строки.
+        remove_character_nick(&mut s, 0);
+        assert_eq!(s.panel.character_nicknames, vec!["ActiveBaby"]);
+        assert!(s.panel.character_nick_edit.is_none());
+        // Карточка строится и с пустым списком, и с записями.
+        let empty = PanelState::default();
+        assert_eq!(character_nicknames_card(&empty).key_ref(), Some("card-character-nicknames"));
+        assert_eq!(character_nicknames_card(&s.panel).key_ref(), Some("card-character-nicknames"));
     }
 
     #[test]
