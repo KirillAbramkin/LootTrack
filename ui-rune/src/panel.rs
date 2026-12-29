@@ -480,6 +480,8 @@ pub struct PanelState {
     pub cfg_fuzzy_distance: TextEdit,
     pub cfg_ocr_lang: TextEdit,
     pub cfg_ocr_workers: TextEdit,
+    /// Справочник ников персонажей для OCR (`engine.character_nicknames`), через запятую.
+    pub cfg_character_nicknames: TextEdit,
     /// Отмеченные мирные локации (имена в нижнем регистре).
     pub excluded_set: BTreeSet<String>,
     /// Поиск по названию в списке мирных локаций.
@@ -1110,6 +1112,23 @@ fn apply_settings_fields(p: &mut PanelState, settings: &Value) {
         Some(Value::Number(value)) => value.to_string(),
         _ => "auto".to_string(),
     };
+    let mut nicks: Vec<String> = Vec::new();
+    if let Some(items) = engine
+        .and_then(|e| e.get("character_nicknames"))
+        .and_then(Value::as_array)
+    {
+        for item in items.iter().filter_map(Value::as_str) {
+            let Some(nick) = loottrack_ui::engine::parser::clean_character(item) else {
+                continue;
+            };
+            if !nicks.iter().any(|existing| {
+                loottrack_ui::engine::parser::same_character(existing, &nick)
+            }) {
+                nicks.push(nick);
+            }
+        }
+    }
+    p.cfg_character_nicknames.text = nicks.join(", ");
     let raw_excluded: BTreeSet<String> = engine
         .and_then(|e| e.get("excluded_locations"))
         .and_then(Value::as_array)
@@ -2546,7 +2565,7 @@ fn update_progress_text(downloaded: u64, total: u64) -> String {
     )
 }
 
-/// Карточка «ОБНОВЛЕНИЯ» в «Основных»: версия, проверка, заметки и установка.
+/// Карточка «ОБНОВЛЕНИЯ» в разделе «Инфо»: версия, проверка, заметки и установка.
 fn update_card(s: &State) -> El {
     let u = &s.update;
     let mut children: Vec<El> = Vec::new();
@@ -2851,12 +2870,13 @@ fn about_card() -> El {
     panel_card("card-about", "О ПРОГРАММЕ", vec![crate::info::message_content()])
 }
 
-/// Раздел «Инфо» (пункт навигации рядом с «Настройками»): только карточка «О ПРОГРАММЕ».
-fn info_section_view() -> El {
+/// Раздел «Инфо» (пункт навигации рядом с «Настройками»): версия/обновления и «О ПРОГРАММЕ».
+fn info_section_view(s: &State) -> El {
     col()
         .key("info-section")
         .w_full()
         .gap(12.0)
+        .child(update_card(s))
         .child(about_card())
 }
 
@@ -3759,6 +3779,24 @@ fn wizard_screen(s: &State) -> El {
 
 /// Значения `set_settings` из формы настроек: уходят все поля независимо от
 /// выбранной вкладки («Основные»/«Расширенные»).
+/// Справочник ников из поля настроек: через запятую/точку с запятой/пробел,
+/// очистка `clean_character`, без дублей (регистр не важен), не больше 100 ников.
+fn character_nicknames_value(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let Some(nick) = loottrack_ui::engine::parser::clean_character(part) else {
+            continue;
+        };
+        if !out.iter().any(|existing| loottrack_ui::engine::parser::same_character(existing, &nick)) {
+            out.push(nick);
+            if out.len() >= 100 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn settings_save_values(p: &PanelState) -> Value {
     let threshold = num(&p.cfg_fx_threshold.text);
     let duration = float_num(&p.cfg_fx_duration.text).clamp(0.5, 10.0);
@@ -3790,6 +3828,7 @@ fn settings_save_values(p: &PanelState) -> Value {
                 "fuzzy_max_distance": fuzzy_distance_value(&p.cfg_fuzzy_distance.text),
                 "ocr_lang": p.cfg_ocr_lang.text.trim().to_string(),
                 "ocr_workers": ocr_workers_value(&p.cfg_ocr_workers.text),
+                "character_nicknames": character_nicknames_value(&p.cfg_character_nicknames.text),
                 "excluded_locations": excluded_locations_value(p),
                 "exp_enabled": p.cfg_exp_enabled,
                 "exp_hud": p.cfg_exp_hud,
@@ -4081,6 +4120,22 @@ fn hall_of_fame_view() -> El {
         ],
     ));
     root
+}
+
+/// Карточка «Справочник ников (OCR)» в «Настройках → Основные».
+fn character_nicknames_card(p: &PanelState) -> El {
+    settings_card(
+        "card-character-nicknames",
+        "СПРАВОЧНИК НИКОВ (OCR)",
+        vec![
+            text("Ники твоих персонажей через запятую или пробел — OCR подбирает ближайший ник из списка и исправляет опечатки (кириллица/латиница, цифры, спецсимволы). Например: Гаубица, ActiveBaby, Кирилл_777.")
+                .font(SECTION)
+                .color(DIM)
+                .wrap(),
+            field("cfg-character-nicknames-input", &p.cfg_character_nicknames, 620.0)
+                .on_edit(|s: &mut State| &mut s.panel.cfg_character_nicknames),
+        ],
+    )
 }
 
 fn settings_view(s: &State) -> El {
@@ -4752,11 +4807,11 @@ fn settings_view(s: &State) -> El {
             root.push_child(theme_card);
             root.push_child(exp_card);
             root.push_child(regions_card);
+            root.push_child(character_nicknames_card(p));
             root.push_child(cards_card);
             root.push_child(settings_card("card-tiers", "СРАБАТЫВАНИЯ (ПОРОГ · ЗВУК)", tier_card_rows));
             root.push_child(sound_card);
             root.push_child(hotkeys_card(p));
-            root.push_child(update_card(s));
         }
         SettingsTab::Advanced => {
             root.push_child(ocr_card);
@@ -4933,7 +4988,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             Section::Analytics => crate::analytics_window::embedded_view(s),
             Section::HallOfFame => hall_of_fame_view(),
             Section::Settings => settings_view(s),
-            Section::Info => info_section_view(),
+            Section::Info => info_section_view(s),
         }
     };
     // Содержимое разделов бывает длинным (500+ цен, история): прокручиваем,
@@ -6078,13 +6133,14 @@ mod tests {
     #[test]
     fn about_card_builds_in_info_section() {
         assert_eq!(about_card().key_ref(), Some("card-about"));
-        assert_eq!(info_section_view().key_ref(), Some("info-section"));
+        let mut s = state();
+        assert_eq!(info_section_view(&s).key_ref(), Some("info-section"));
+        assert_eq!(update_card(&s).key_ref(), Some("card-update"));
         // «Инфо» — отдельный раздел навигации рядом с «Настройками», а не вкладка настроек.
         assert_eq!(Section::Info.label(), "Инфо");
         let nav = nav_sections();
         let settings_pos = nav.iter().position(|s| *s == Section::Settings).unwrap();
         assert_eq!(nav.get(settings_pos + 1), Some(&Section::Info));
-        let mut s = state();
         s.panel.section = Section::Settings;
         s.panel.settings_tab = SettingsTab::Basic;
         assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
@@ -6231,6 +6287,7 @@ mod tests {
         s.panel.cfg_fuzzy_distance.text = "1".into();
         s.panel.cfg_ocr_lang.text = "rus+eng".into();
         s.panel.cfg_ocr_workers.text = "auto".into();
+        s.panel.cfg_character_nicknames.text = "Гаубица, ActiveBaby; гаубица  Кирилл_777".into();
         s.panel.excluded_set = ["столица варлон", "таверна"]
             .into_iter()
             .map(String::from)
@@ -6255,6 +6312,10 @@ mod tests {
         assert_eq!(v["engine"]["fuzzy_max_distance"], json!(1));
         assert_eq!(v["engine"]["ocr_lang"], json!("rus+eng"));
         assert_eq!(v["engine"]["ocr_workers"], json!("auto"));
+        assert_eq!(
+            v["engine"]["character_nicknames"],
+            json!(["Гаубица", "ActiveBaby", "Кирилл_777"])
+        );
         assert_eq!(v["engine"]["excluded_locations"], json!(["Столица Варлон", "Таверна"]));
         assert_eq!(v["engine"]["exp_enabled"], json!(true));
         assert_eq!(v["engine"]["exp_hud"], json!(false));
@@ -6281,6 +6342,24 @@ mod tests {
         assert_eq!(hud::clamp_scale(0.5), 0.5);
         assert_eq!(hud::clamp_scale(1.8), 1.5);
         assert_eq!(hud::clamp_scale(0.1), 0.5);
+    }
+
+    #[test]
+    fn character_nicknames_setting_loads_and_parses() {
+        let mut p = PanelState::default();
+        apply_settings_fields(
+            &mut p,
+            &json!({"engine": {"character_nicknames": ["Гаубица", " ActiveBaby ", "Гаубица", "Кирилл_777"]}}),
+        );
+        assert_eq!(p.cfg_character_nicknames.text, "Гаубица, ActiveBaby, Кирилл_777");
+        p.cfg_character_nicknames.text = "Гаубица, ActiveBaby; activebaby\nКирилл_777, !!!".into();
+        assert_eq!(
+            character_nicknames_value(&p.cfg_character_nicknames.text),
+            vec!["Гаубица", "ActiveBaby", "Кирилл_777"]
+        );
+        assert!(character_nicknames_value("").is_empty());
+        apply_settings_fields(&mut p, &json!({"engine": {}}));
+        assert!(p.cfg_character_nicknames.text.is_empty());
     }
 
     #[test]

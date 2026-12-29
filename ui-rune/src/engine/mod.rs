@@ -1020,13 +1020,21 @@ impl Engine {
         if !changed && self.pending_character.is_none() {
             return;
         }
-        let text = match self.ocr.as_mut().and_then(|o| o.read_line(&image)) {
+        let list = self.settings.get("engine.character_nicknames");
+        let nicknames = parser::character_nicknames_from_value(list.as_ref());
+        let text = match self
+            .ocr
+            .as_mut()
+            .and_then(|o| o.read_character(&image, &nicknames))
+        {
             Some(t) => t,
-            None => return,
+            None => {
+                if self.stats.character == UNKNOWN_CHARACTER {
+                    log_debug("engine", "Отброшен OCR ника: пусто/не распознан");
+                }
+                return;
+            }
         };
-        if clean_character(&text).is_none() && self.stats.character == UNKNOWN_CHARACTER {
-            log_debug("engine", &format!("Отброшен OCR ника: {:?}", text));
-        }
         let (next_pending, confirmed) =
             character_ocr_step(&self.stats.character, self.pending_character.as_deref(), &text);
         self.pending_character = next_pending;

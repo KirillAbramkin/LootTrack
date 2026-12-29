@@ -945,8 +945,11 @@ impl Engine {
         }
         if let Some(char_region) = character {
             if let Some(image) = self.grabber.grab_region(hwnd, &char_region, origin) {
+                let nicknames = super::parser::character_nicknames_from_value(
+                    self.settings.get("engine.character_nicknames").as_ref(),
+                );
                 if let Some(ocr) = self.ocr.as_mut() {
-                    character_text = ocr.read_line(&image).unwrap_or_default();
+                    character_text = ocr.read_character(&image, &nicknames).unwrap_or_default();
                 }
             }
         }

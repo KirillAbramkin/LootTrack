@@ -1408,37 +1408,180 @@ pub const UNKNOWN_LOCATION: &str = "Неизвестно";
 /// Метка сессии/снимка, пока ник персонажа не распознан.
 pub const UNKNOWN_CHARACTER: &str = "Неизвестно";
 
-/// Нормализует прочитанный OCR ник персонажа: убирает пробелы, оставляет буквы/цифры/`_`/`-`,
-/// отбрасывает мусор (короче 2 или длиннее 24 символов, без букв, посторонние символы,
-/// однообразные повторы). `None` — текст не похож на ник, его надо игнорировать.
+/// Допустимые «спецсимволы» ника (внутри ника; по краям OCR-шум срезается).
+fn is_nick_punct(c: char) -> bool {
+    "_- .|!@#$%^&*+=~?/\\[]{}()<>'\":,;".contains(c)
+}
+
+/// Шумовые символы, которые OCR добавляет по краям от рамки/фона (`_Гаубиа___`).
+fn is_edge_noise(c: char) -> bool {
+    matches!(c, '_' | '-' | '.' | ',' | ';' | ':' | '|' | '~' | '\'' | '"' | '`' | '=' | '*')
+}
+
+/// Нормализует прочитанный OCR ник персонажа: убирает пробелы и шум по краям
+/// (подчёркивания/дефисы/точки от рамки или фона), оставляет буквы, цифры и
+/// спецсимволы ника (включая скобки, `%`, `!` и т.п.). `None` — текст не похож
+/// на ник, его надо игнорировать.
 pub fn clean_character(raw: &str) -> Option<String> {
     let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    let count = compact.chars().count();
+    // OCR часто добавляет `_`/`-`/точки по краям (рамка ника, блики) — срезаем их.
+    let cleaned = compact.trim_matches(is_edge_noise);
+    let count = cleaned.chars().count();
     if !(2..=24).contains(&count) {
         return None;
     }
+    // Ник не начинается и не заканчивается спецсимволом (иначе это мусор OCR).
+    if !cleaned.chars().next().map(|c| c.is_alphanumeric()).unwrap_or(false)
+        || !cleaned.chars().last().map(|c| c.is_alphanumeric()).unwrap_or(false)
+    {
+        return None;
+    }
     let mut has_letter = false;
-    for c in compact.chars() {
-        if !(c.is_alphanumeric() || c == '_' || c == '-') {
-            return None;
-        }
+    let mut punct = 0usize;
+    for c in cleaned.chars() {
         if c.is_alphabetic() {
             has_letter = true;
+        } else if c.is_numeric() || is_nick_punct(c) {
+            if !c.is_numeric() {
+                punct += 1;
+            }
+        } else {
+            return None;
         }
     }
     if !has_letter {
         return None;
     }
-    let first = compact.chars().next()?;
-    if compact.chars().all(|c| c == first) {
+    // Слишком много мусорных символов (обычно рамка/подчёркивания) — не ник.
+    if punct > 8 || punct * 2 > count {
         return None;
     }
-    Some(compact)
+    let first = cleaned.chars().next()?;
+    if cleaned.chars().all(|c| c == first) {
+        return None;
+    }
+    Some(cleaned.to_string())
 }
 
 /// Сравнение ников без учёта регистра (OCR может изменить регистр букв).
 pub fn same_character(a: &str, b: &str) -> bool {
     !a.trim().is_empty() && a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// Приводит ник к каноническому виду для нечёткого сравнения с справочником:
+/// нижний регистр, одинаковые по начертанию кириллица/латиница и похожие цифры
+/// сводятся к одному символу, спецсимволы отбрасываются (`_Гаубица_` ≈ `гаубица`).
+pub fn fold_character(nick: &str) -> String {
+    let mut out = String::new();
+    for c in nick.trim().chars() {
+        let ch = c.to_lowercase().next().unwrap_or(c);
+        let folded = match ch {
+            'а' => 'a',
+            'в' => 'b',
+            'е' | 'ё' => 'e',
+            'к' => 'k',
+            'м' => 'm',
+            'н' => 'h',
+            'о' => 'o',
+            'р' => 'p',
+            'с' | 'ц' => 'c',
+            'т' => 't',
+            'у' => 'y',
+            'х' => 'x',
+            'і' => 'i',
+            '0' => 'o',
+            '1' | 'l' | '|' => 'i',
+            _ if ch.is_alphanumeric() => ch,
+            _ => continue,
+        };
+        out.push(folded);
+    }
+    out
+}
+
+fn edit_distance_chars(a: &[char], b: &[char]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Нечётко сопоставляет распознанный ник со справочником ников.
+/// Возвращает канонический ник из справочника (с его регистром/символами) и
+/// похожесть 0.0..=1.0, если ник достаточно близок.
+pub fn match_character_dictionary(candidate: &str, dictionary: &[String]) -> Option<(String, f64)> {
+    let candidate = clean_character(candidate)?;
+    let mut best: Option<(usize, f64, &String)> = None;
+    for entry in dictionary {
+        let entry_clean = clean_character(entry).unwrap_or_else(|| entry.trim().to_string());
+        if entry_clean.is_empty() {
+            continue;
+        }
+        let dist = if same_character(&candidate, &entry_clean) {
+            0
+        } else {
+            let a: Vec<char> = fold_character(&candidate).chars().collect();
+            let b: Vec<char> = fold_character(&entry_clean).chars().collect();
+            if a.is_empty() || b.is_empty() {
+                continue;
+            }
+            edit_distance_chars(&a, &b)
+        };
+        let max_len = candidate
+            .chars()
+            .count()
+            .max(entry_clean.chars().count())
+            .max(1);
+        let similarity = 1.0 - dist as f64 / max_len as f64;
+        if best.map(|(d, _, _)| dist < d).unwrap_or(true) {
+            best = Some((dist, similarity, entry));
+        }
+    }
+    let (dist, similarity, entry) = best?;
+    let max_len = candidate
+        .chars()
+        .count()
+        .max(clean_character(entry).unwrap_or_else(|| entry.trim().to_string()).chars().count())
+        .max(1);
+    let allowed = if max_len <= 4 { 1 } else { (max_len / 4).max(1) };
+    if dist <= allowed && similarity >= 0.72 {
+        Some((entry.trim().to_string(), similarity))
+    } else {
+        None
+    }
+}
+
+/// Итоговый ник: если есть справочник и распознанный текст близок к одному из
+/// ников — возвращаем канонический ник из справочника, иначе очищенный OCR-текст.
+pub fn resolve_character_nick(raw: &str, dictionary: &[String]) -> Option<String> {
+    let cleaned = clean_character(raw)?;
+    if let Some((entry, _)) = match_character_dictionary(&cleaned, dictionary) {
+        return Some(entry);
+    }
+    Some(cleaned)
+}
+
+/// Список ников из JSON (`engine.character_nicknames`): строки, очистка и дедуп.
+pub fn character_nicknames_from_value(value: Option<&Value>) -> Vec<String> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let Some(raw) = item.as_str() else { continue };
+        let Some(nick) = clean_character(raw) else { continue };
+        if !out.iter().any(|existing| same_character(existing, &nick)) {
+            out.push(nick);
+        }
+    }
+    out
 }
 
 fn fmt_thousands(value: i64) -> String {
@@ -2795,12 +2938,50 @@ mod tests {
         assert_eq!(clean_character("Dark_Knight-1"), Some("Dark_Knight-1".to_string()));
         assert_eq!(clean_character("К и р и л л"), Some("Кирилл".to_string()));
         assert_eq!(clean_character("А1"), Some("А1".to_string()));
-        for bad in ["", " ", "А", "12345", "_-_", "оооооо", "Ник!", "очень длинный ник персонажа больше двадцати четырёх"] {
+        assert_eq!(clean_character("Pro.100_Test"), Some("Pro.100_Test".to_string()));
+        assert_eq!(clean_character("xX_Pro@Xx"), Some("xX_Pro@Xx".to_string()));
+        // OCR-шум по краям (подчёркивания/рамка) срезается, как `_Гаубиа___`.
+        assert_eq!(clean_character("_Гаубиа___"), Some("Гаубиа".to_string()));
+        for bad in [
+            "",
+            " ",
+            "А",
+            "12345",
+            "_-_",
+            "оооооо",
+            "___",
+            "!!!!",
+            "Ник!",
+            "Pro.100%",
+            "[BOSS]",
+            "!!! оооо",
+            "очень длинный ник персонажа больше двадцати четырёх",
+        ] {
             assert_eq!(clean_character(bad), None, "{bad:?} не ник");
         }
         assert!(same_character("Кирилл", "кирилл"));
         assert!(!same_character("Кирилл", "Кирил"));
         assert!(!same_character("", ""));
+    }
+
+    #[test]
+    fn character_dictionary_fixes_ocr_errors_and_homoglyphs() {
+        let dict = vec![
+            "Гаубица".to_string(),
+            "ActiveBaby".to_string(),
+            "Кирилл_777".to_string(),
+            "Pro.100_Test".to_string(),
+        ];
+        let matched = |raw: &str| match_character_dictionary(raw, &dict).map(|(nick, _)| nick);
+        assert_eq!(matched("Гаубица"), Some("Гаубица".to_string()));
+        assert_eq!(matched("_Гаубиа___"), Some("Гаубица".to_string()));
+        assert_eq!(matched("Гayбица"), Some("Гаубица".to_string())); // латинские a/y
+        assert_eq!(matched("Active8aby"), Some("ActiveBaby".to_string()));
+        assert_eq!(matched("Кирил_777"), Some("Кирилл_777".to_string()));
+        assert_eq!(matched("Pro.100_Test"), Some("Pro.100_Test".to_string()));
+        assert_eq!(matched("Совсем другой ник"), None);
+        assert_eq!(resolve_character_nick("Гаубиа", &dict), Some("Гаубица".to_string()));
+        assert_eq!(resolve_character_nick("Гаубиа", &[]), Some("Гаубиа".to_string()));
     }
 
     #[test]

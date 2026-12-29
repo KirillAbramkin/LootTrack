@@ -13,6 +13,7 @@ use image::{GrayImage, RgbImage};
 use regex::Regex;
 use serde_json::Value;
 
+use super::parser::{clean_character, match_character_dictionary, same_character};
 use super::store::Paths;
 
 pub const MAX_OCR_WORKERS: usize = 5;
@@ -138,6 +139,8 @@ pub struct OcrChunk {
     pub text: String,
     /// bbox строк hOCR в порядке вывода (координаты переданного изображения).
     pub boxes: Vec<OcrLineBox>,
+    /// Средняя уверенность распознавания Tesseract (0..=100, -1 если недоступна).
+    pub confidence: i32,
 }
 
 /// Результат распознавания кадра чата: строки и их bbox в исходном кадре.
@@ -208,6 +211,7 @@ mod ffi {
     pub type FnSetImage = unsafe extern "system" fn(*mut c_void, *const u8, c_int, c_int, c_int, c_int);
     pub type FnGetUtf8Text = unsafe extern "system" fn(*mut c_void) -> *const c_char;
     pub type FnGetHocrText = unsafe extern "system" fn(*mut c_void, c_int) -> *const c_char;
+    pub type FnMeanTextConf = unsafe extern "system" fn(*mut c_void) -> c_int;
     pub type FnDeleteText = unsafe extern "system" fn(*const c_char);
     pub type FnEnd = unsafe extern "system" fn(*mut c_void);
     pub type FnDelete = unsafe extern "system" fn(*mut c_void);
@@ -220,6 +224,7 @@ mod ffi {
         pub set_image: FnSetImage,
         pub get_utf8_text: FnGetUtf8Text,
         pub get_hocr_text: FnGetHocrText,
+        pub mean_text_conf: FnMeanTextConf,
         pub delete_text: FnDeleteText,
         pub end: FnEnd,
         pub delete: FnDelete,
@@ -285,6 +290,7 @@ mod ffi {
                     set_image: unsafe { std::mem::transmute(resolve("TessBaseAPISetImage")?) },
                     get_utf8_text: unsafe { std::mem::transmute(resolve("TessBaseAPIGetUTF8Text")?) },
                     get_hocr_text: unsafe { std::mem::transmute(resolve("TessBaseAPIGetHOCRText")?) },
+                    mean_text_conf: unsafe { std::mem::transmute(resolve("TessBaseAPIMeanTextConf")?) },
                     delete_text: unsafe { std::mem::transmute(resolve("TessDeleteText")?) },
                     end: unsafe { std::mem::transmute(resolve("TessBaseAPIEnd")?) },
                     delete: unsafe { std::mem::transmute(resolve("TessBaseAPIDelete")?) },
@@ -358,6 +364,7 @@ impl TessApi {
             }
             let text = CStr::from_ptr(ptr).to_string_lossy().into_owned();
             (self.lib.delete_text)(ptr);
+            let confidence = (self.lib.mean_text_conf)(self.api);
             // hOCR — только ради bbox строк (для поиска иконок слотов).
             let hptr = (self.lib.get_hocr_text)(self.api, 0);
             let mut boxes = Vec::new();
@@ -366,7 +373,7 @@ impl TessApi {
                 boxes = parse_hocr_lines(&hocr);
                 (self.lib.delete_text)(hptr);
             }
-            Ok(OcrChunk { text, boxes })
+            Ok(OcrChunk { text, boxes, confidence })
         }
     }
 }
@@ -613,6 +620,208 @@ pub fn preprocess_for_location(image: &RgbImage, scale: i64) -> GrayImage {
     let (w, h) = (image.width() as usize * scale as usize, image.height() as usize * scale as usize);
     let bin = binarize(&enhanced, mean);
     GrayImage::from_raw(w as u32, h as u32, bin).unwrap_or_else(|| GrayImage::new(w as u32, h as u32))
+}
+
+/// Порог Оцу по гистограмме яркости (0..=255).
+fn otsu_threshold(data: &[u8]) -> u8 {
+    if data.is_empty() {
+        return 128;
+    }
+    let mut hist = [0u32; 256];
+    for &v in data {
+        hist[v as usize] += 1;
+    }
+    let total = data.len() as f64;
+    let sum_all: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(i, &count)| i as f64 * count as f64)
+        .sum();
+    let mut sum_b = 0.0;
+    let mut w_b = 0.0;
+    let mut best_t = 128usize;
+    let mut best_var = -1.0;
+    for (t, &count) in hist.iter().enumerate() {
+        w_b += count as f64;
+        if w_b <= 0.0 {
+            continue;
+        }
+        let w_f = total - w_b;
+        if w_f <= 0.0 {
+            break;
+        }
+        sum_b += t as f64 * count as f64;
+        let m_b = sum_b / w_b;
+        let m_f = (sum_all - sum_b) / w_f;
+        let var = w_b * w_f * (m_b - m_f) * (m_b - m_f);
+        if var > best_var {
+            best_var = var;
+            best_t = t;
+        }
+    }
+    best_t as u8
+}
+
+/// Связные компоненты «светлых» пикселей (яркость > threshold): bbox и площадь.
+fn bright_components(gray: &[u8], w: usize, h: usize, threshold: u8) -> Vec<(usize, usize, usize, usize, usize)> {
+    let mut seen = vec![false; w * h];
+    let mut comps = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for start in 0..w * h {
+        if seen[start] || gray[start] <= threshold {
+            continue;
+        }
+        seen[start] = true;
+        stack.push(start);
+        let (mut x0, mut y0, mut x1, mut y1, mut area) = (w, h, 0usize, 0usize, 0usize);
+        while let Some(idx) = stack.pop() {
+            let x = idx % w;
+            let y = idx / w;
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+            area += 1;
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let ni = ny as usize * w + nx as usize;
+                    if !seen[ni] && gray[ni] > threshold {
+                        seen[ni] = true;
+                        stack.push(ni);
+                    }
+                }
+            }
+        }
+        comps.push((x0, y0, x1, y1, area));
+    }
+    comps
+}
+
+/// Обрезает область ника до текста: убирает рамку/линию снизу и шум по краям,
+/// чтобы Tesseract не читал `_Гаубиа___` из рамки и фона.
+fn crop_character_text(image: &RgbImage) -> RgbImage {
+    let w = image.width() as usize;
+    let h = image.height() as usize;
+    if w == 0 || h == 0 {
+        return image.clone();
+    }
+    let gray = rgb_to_gray(image);
+    let thr = otsu_threshold(&gray);
+    let comps = bright_components(&gray, w, h, thr);
+    let mut bbox: Option<(usize, usize, usize, usize)> = None;
+    for (x0, y0, x1, y1, area) in comps {
+        let cw = x1 - x0 + 1;
+        let chh = y1 - y0 + 1;
+        if area < 3 || chh < 3 {
+            continue;
+        }
+        if cw * chh > w * h * 3 / 4 {
+            continue;
+        }
+        // Горизонтальная линия рамки/подчёркивание.
+        if chh <= 3 && cw >= (w / 2).max(8) {
+            continue;
+        }
+        if cw >= w * 3 / 4 && chh <= 5 {
+            continue;
+        }
+        if cw > chh * 6 {
+            continue;
+        }
+        let touches_lr = x0 == 0 || x1 + 1 == w;
+        if touches_lr && chh <= (h / 4).max(3) {
+            continue;
+        }
+        if y1 + 1 == h && chh <= (h / 4).max(3) {
+            continue;
+        }
+        match &mut bbox {
+            Some(b) => {
+                b.0 = b.0.min(x0);
+                b.1 = b.1.min(y0);
+                b.2 = b.2.max(x1);
+                b.3 = b.3.max(y1);
+            }
+            None => bbox = Some((x0, y0, x1, y1)),
+        }
+    }
+    let Some((x0, y0, x1, y1)) = bbox else {
+        return image.clone();
+    };
+    let margin = 2usize.max(h / 16);
+    let left = x0.saturating_sub(margin);
+    let top = y0.saturating_sub(margin);
+    let right = (x1 + 1 + margin).min(w);
+    let bottom = (y1 + 1 + margin).min(h);
+    if right <= left || bottom <= top {
+        return image.clone();
+    }
+    image::imageops::crop_imm(image, left as u32, top as u32, (right - left) as u32, (bottom - top) as u32).to_image()
+}
+
+/// Увеличивает вырезку ника до высоты ~72 px (масштаб 3–6x, LANCZOS).
+fn upscale_character(cropped: &RgbImage) -> RgbImage {
+    let h = cropped.height().max(1) as i64;
+    let scale = ((72 + h - 1) / h).clamp(3, 6);
+    resize_rgb(cropped, scale)
+}
+
+fn pad_gray(data: Vec<u8>, w: u32, h: u32, pad: u32, fill: u8) -> GrayImage {
+    let mut out = GrayImage::from_pixel(w + pad * 2, h + pad * 2, image::Luma([fill]));
+    for y in 0..h {
+        for x in 0..w {
+            out.put_pixel(x + pad, y + pad, image::Luma([data[(y * w + x) as usize]]));
+        }
+    }
+    out
+}
+
+/// Вариант 1: обрезка текста + Otsu-бинаризация (тёмный текст на белом).
+pub fn preprocess_for_character_binary(image: &RgbImage) -> GrayImage {
+    let up = upscale_character(&crop_character_text(image));
+    let (w, h) = (up.width(), up.height());
+    let gray = rgb_to_gray(&up);
+    let mean = mean_u8(&gray);
+    let inverted: Vec<u8> = gray.iter().map(|v| 255 - *v).collect();
+    let factor = if mean < 100.0 { 2.8 } else { 3.2 };
+    let enhanced = contrast_enhance(&inverted, factor);
+    let t = otsu_threshold(&enhanced).clamp(30, 225);
+    let bin: Vec<u8> = enhanced.iter().map(|&v| if v > t { 255 } else { 0 }).collect();
+    pad_gray(bin, w, h, 12, 255)
+}
+
+/// Вариант 2: обрезка текста + серый контраст без жёсткой бинаризации
+/// (Tesseract LSTM лучше читает антиалиасинг букв вроде «ц»).
+pub fn preprocess_for_character_gray(image: &RgbImage) -> GrayImage {
+    let up = upscale_character(&crop_character_text(image));
+    let (w, h) = (up.width(), up.height());
+    let gray = rgb_to_gray(&up);
+    let mean = mean_u8(&gray);
+    let inverted: Vec<u8> = gray.iter().map(|v| 255 - *v).collect();
+    let factor = if mean < 100.0 { 2.2 } else { 2.6 };
+    let enhanced = contrast_enhance(&inverted, factor);
+    pad_gray(enhanced, w, h, 12, 255)
+}
+
+/// Вариант 3 (запасной): исходная область без обрезки, масштаб ≥3x, Otsu.
+pub fn preprocess_for_character_fallback(image: &RgbImage, scale: i64) -> GrayImage {
+    let scale = scale.max(3);
+    let (gray, mean) = pipeline_rgb_gray(image, scale);
+    let (w, h) = (image.width() as u32 * scale as u32, image.height() as u32 * scale as u32);
+    let inverted: Vec<u8> = gray.iter().map(|v| 255 - *v).collect();
+    let factor = if mean < 100.0 { 3.0 } else { 3.5 };
+    let enhanced = contrast_enhance(&inverted, factor);
+    let t = otsu_threshold(&enhanced).clamp(30, 225);
+    let bin: Vec<u8> = enhanced.iter().map(|&v| if v > t { 255 } else { 0 }).collect();
+    pad_gray(bin, w, h, 12, 255)
 }
 
 pub fn split_bands(image: &GrayImage, parts: usize) -> Vec<(usize, usize)> {
@@ -1097,6 +1306,59 @@ impl OcrEngine {
         if cleaned.is_empty() { None } else { Some(cleaned) }
     }
 
+    /// OCR ника персонажа: три варианта предобработки (обрезка текста + Otsu,
+    /// обрезка + серый контраст, запасной без обрезки), оценка уверенности
+    /// Tesseract и сопоставление со справочником ников `engine.character_nicknames`.
+    pub fn read_character(&mut self, image: &RgbImage, nicknames: &[String]) -> Option<String> {
+        let started = Instant::now();
+        let variants = [
+            preprocess_for_character_binary(image),
+            preprocess_for_character_gray(image),
+            preprocess_for_character_fallback(image, self.scale),
+        ];
+        let mut candidates: Vec<(String, i32)> = Vec::new();
+        for (idx, prep) in variants.iter().enumerate() {
+            if idx == 2 && !candidates.is_empty() {
+                break;
+            }
+            let chunk = match self.recognize_line_prepared(prep) {
+                Ok(chunk) => {
+                    self.runs += 1;
+                    self.last_success = Some(Instant::now());
+                    chunk
+                }
+                Err(err) => {
+                    self.failures += 1;
+                    super::log_warn("ocr", &format!("Ошибка OCR: {}", err));
+                    continue;
+                }
+            };
+            let raw = chunk.text.trim();
+            let Some(cleaned) = clean_character(raw) else {
+                continue;
+            };
+            let conf = chunk.confidence.clamp(0, 100);
+            if let Some((dict_nick, similarity)) = match_character_dictionary(&cleaned, nicknames) {
+                let score = 1000 + (similarity * 100.0) as i32 + conf / 2;
+                if similarity >= 0.999 {
+                    self.last_ms = started.elapsed().as_millis() as i64;
+                    return Some(dict_nick);
+                }
+                candidates.push((dict_nick, score));
+            } else {
+                let alnum = cleaned.chars().filter(|c| c.is_alphanumeric()).count() as i32;
+                candidates.push((cleaned.clone(), conf + alnum * 2));
+                // Два варианта подряд дали один и тот же ник — он стабилен.
+                if idx >= 1 && candidates.iter().filter(|(n, _)| same_character(n, &cleaned)).count() >= 2 {
+                    self.last_ms = started.elapsed().as_millis() as i64;
+                    return Some(cleaned);
+                }
+            }
+        }
+        self.last_ms = started.elapsed().as_millis() as i64;
+        candidates.into_iter().max_by_key(|(_, score)| *score).map(|(nick, _)| nick)
+    }
+
     pub fn lag_seconds(&self) -> i64 {
         match self.last_success {
             None => 0,
@@ -1146,6 +1408,7 @@ impl OcrEngine {
     pub fn read_chat_lines(&mut self, _image: &RgbImage) -> Vec<String> { Vec::new() }
     pub fn read_chat_lines_with_slots(&mut self, _image: &RgbImage) -> Vec<(String, i64, bool)> { Vec::new() }
     pub fn read_line(&mut self, _image: &RgbImage) -> Option<String> { None }
+    pub fn read_character(&mut self, _image: &RgbImage, _nicknames: &[String]) -> Option<String> { None }
     pub fn lag_seconds(&self) -> i64 { 0 }
     pub fn metrics(&self) -> Value { serde_json::json!({"runs":0,"failures":0,"last_ms":0,"lag":0}) }
 }
@@ -1219,6 +1482,54 @@ mod tests {
         assert!(!is_item_line("22:06:30 Пещерный Гнусмас погибает."));
         assert!(!is_item_line("22:06:40 Торговец продал: Зеленая трава"));
         assert!(!is_item_line("22:06:42 Получено опыта: 14."));
+    }
+
+    /// Сквозная проверка распознавания ника через реальный Tesseract на
+    /// синтетических фикстурах (шрифт/фон/линия рамки как у плашки ника).
+    #[cfg(windows)]
+    #[test]
+    fn reads_character_with_real_tesseract() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let dist = manifest.parent().unwrap().join("dist").join("LootTrackPortable");
+        if !dist.join("Tesseract-OCR").join("libtesseract-5.dll").is_file() {
+            eprintln!("пропуск: нет Tesseract в {}", dist.display());
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "loottrack_ocr_nick_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let paths = Paths::new(&dist.to_string_lossy(), Some(&tmp.to_string_lossy()));
+        let mut ocr = OcrEngine::new(&paths, "rus+eng", 2, &serde_json::json!("1"))
+            .expect("OCR с Tesseract из dist");
+        let fixture = |name: &str| {
+            let path = manifest.join("tests/fixtures/character").join(name);
+            image::open(&path).unwrap_or_else(|e| panic!("не открыть {}: {e}", path.display())).to_rgb8()
+        };
+        let gaubica = fixture("nick_gaubica.png");
+        let old = ocr.read_line(&gaubica);
+        let new = ocr.read_character(&gaubica, &[]);
+        eprintln!("гаубица: read_line={old:?}, read_character(без справочника)={new:?}");
+        let dict = vec![
+            "Гаубица".to_string(),
+            "ActiveBaby".to_string(),
+            "xX_Dark-777_Xx".to_string(),
+        ];
+        assert_eq!(ocr.read_character(&gaubica, &dict).as_deref(), Some("Гаубица"));
+        let specials = fixture("nick_specials.png");
+        eprintln!("specials: read_character={:?}", ocr.read_character(&specials, &dict));
+        assert_eq!(ocr.read_character(&specials, &dict).as_deref(), Some("xX_Dark-777_Xx"));
+        let latin = fixture("nick_latin.png");
+        eprintln!("latin: read_character={:?}", ocr.read_character(&latin, &dict));
+        assert_eq!(ocr.read_character(&latin, &dict).as_deref(), Some("ActiveBaby"));
+        assert!(new.is_some(), "без справочника ник тоже должен читаться");
+        ocr.close();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Сквозная проверка на реальных скриншотах пользователя через Tesseract:
