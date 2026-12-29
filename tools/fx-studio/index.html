@@ -137,6 +137,13 @@
       <button id="btn-seed-random" class="btn" title="Случайный сид">RND</button>
       <label class="row small"><input id="show-banner" type="checkbox" checked> карточка дропа</label>
       <input id="sample-name" type="text" value="Карта Борозубки" style="width:160px" title="Название предмета в карточке дропа">
+      <span class="muted small">Масштаб:</span>
+      <input id="banner-scale" type="range" min="0.5" max="1.5" step="0.05" value="1" style="width:80px; accent-color: var(--gold)" title="Масштаб карточки дропа (50–150%)">
+      <span id="banner-scale-label" class="muted small" style="min-width:34px">100%</span>
+      <span class="muted small">X:</span>
+      <input id="banner-offset-x" type="number" value="0" step="10" style="width:62px" title="Сдвиг карточки по X, px">
+      <span class="muted small">Y:</span>
+      <input id="banner-offset-y" type="number" value="0" step="10" style="width:62px" title="Сдвиг карточки по Y, px">
       <select id="banner-icon" title="Иконка типа предмета в карточке">
         <option value="auto">Иконка: авто</option>
         <option value="card">Карта</option>
@@ -147,7 +154,7 @@
         <option value="resource">Ресурс</option>
         <option value="items">Сумка</option>
       </select>
-      <input id="sample-thanks" type="text" value="Murder, Разлом, WitherBlade" style="width:210px" title="Ники для надписей «Спасибо, <ник>!» через запятую (до 3; пусто — скрыть)">
+      <input id="sample-thanks" type="text" value="Ник1, Ник2" style="width:210px" title="Ники для надписей «Спасибо, <ник>!» через запятую (до 3; пусто — скрыть)">
     </div>
 
     <div class="card">

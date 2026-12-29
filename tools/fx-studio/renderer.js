@@ -112,6 +112,7 @@
       label: "Метеоры",
       params: [
         { key: "count", label: "Количество", min: 1, max: 100, step: 1, def: 10 },
+        { key: "diagonal", label: "Из левого верхнего угла в правый нижний", kind: "bool", def: false },
         { key: "side_spawn", label: "Из верхних углов (в обе стороны)", kind: "bool", def: true },
         { key: "angle_deg", label: "Наклон от вертикали, °", min: -80, max: 80, step: 1, def: 32 },
         { key: "speed_min", label: "Скорость мин, px/с", min: 50, max: 5000, step: 10, def: 950 },
@@ -830,6 +831,16 @@
     }
   }
 
+  // Направление диагонального метеора: из левого верхнего угла в правый нижний
+  // (+ небольшой разброс угла) — как meteor_diagonal_dir в fx.rs.
+  function meteorDiagonalDir(W, H, r) {
+    const len = Math.max(1, Math.hypot(W, H));
+    const ux = W / len, uy = H / len;
+    const jitter = (r - 0.5) * 0.24;
+    const sj = Math.sin(jitter), cj = Math.cos(jitter);
+    return [ux * cj - uy * sj, ux * sj + uy * cj];
+  }
+
   function drawMeteors(ctx, s, local_ms, p, W, H, seed, share) {
     const n = Math.max(1, Math.round(s.count * share));
     const a = s.angle_deg * Math.PI / 180;
@@ -841,21 +852,27 @@
       const r5 = rnd(seed, i * 7 + 5);
       const r6 = rnd(seed, i * 7 + 6);
       const r7 = rnd(seed, i * 7 + 7);
-      const sign = s.side_spawn ? (i % 2 === 0 ? 1 : -1) : 1;
-      const ang = s.side_spawn ? a * sign : a;
-      const dx = Math.sin(ang), dy = Math.cos(ang);
+      let dx, dy, x0, y0;
+      if (s.diagonal) {
+        [dx, dy] = meteorDiagonalDir(W, H, r2);
+        x0 = -s.length * 0.35 + r3 * W * 0.24;
+        y0 = -s.length * 0.35 + r4 * H * 0.16;
+      } else {
+        const sign = s.side_spawn ? (i % 2 === 0 ? 1 : -1) : 1;
+        const ang = s.side_spawn ? a * sign : a;
+        dx = Math.sin(ang); dy = Math.cos(ang);
+        if (s.side_spawn) {
+          x0 = sign > 0 ? (-0.08 + r3 * 0.44) * W : (0.64 + r3 * 0.44) * W;
+        } else {
+          x0 = (-0.15 + r3 * 1.3) * W;
+        }
+        y0 = -30 - r4 * s.length * 0.5;
+      }
       const start = r1 * s.spawn_ms;
       const dt = local_ms - start;
       if (dt < 0 || dt >= s.life_ms) continue;
       const sec = dt / 1000;
       const v = s.speed_min + r2 * (s.speed_max - s.speed_min);
-      let x0;
-      if (s.side_spawn) {
-        x0 = sign > 0 ? (-0.08 + r3 * 0.44) * W : (0.64 + r3 * 0.44) * W;
-      } else {
-        x0 = (-0.15 + r3 * 1.3) * W;
-      }
-      const y0 = -30 - r4 * s.length * 0.5;
       const x = x0 + dx * v * sec;
       const y = y0 + dy * v * sec;
       if (x < -s.length || x > W + s.length || y > H + s.length) continue;
@@ -992,9 +1009,12 @@
     }
   }
 
-  function drawFountain(ctx, s, local_ms, p, W, H, seed, share) {
+  function drawFountain(ctx, s, local_ms, p, W, H, seed, share, origin) {
     const n = Math.max(1, Math.round(s.count * share));
-    const ox = W / 2, oy = H / 2;
+    // Фонтан начинается из карточки дропа (origin = центр X / нижний край карточки),
+    // если она есть; иначе — из центра экрана.
+    const ox = origin ? origin.x : W / 2;
+    const oy = origin ? origin.y : H / 2;
     for (let i = 0; i < n; i++) {
       const r1 = rnd(seed, i * 6 + 1);
       const r2 = rnd(seed, i * 6 + 2);
@@ -1121,7 +1141,7 @@
       const p = clamp(local / span, 0, 1);
       if (p >= 1 && layer.type !== "flash") continue;
       const seed = layerSeed(baseSeed, 0, li, layer.seed || 0);
-      drawer(ctx, layer, local, p, W, H, seed, density);
+      drawer(ctx, layer, local, p, W, H, seed, density, o.fountainOrigin || null);
     }
   }
 
@@ -1156,14 +1176,26 @@
     return "trophy";
   }
 
+  // Геометрия карточки дропа: масштаб (50–150%) и смещение от центра/верха (px),
+  // с зажимом в границы экрана — как banner_layout в fx.rs.
+  function bannerLayout(W, H, opt) {
+    const o = opt || {};
+    const userScale = clamp(toNum(o.scale, 1), 0.5, 1.5);
+    const bw = 700 * userScale, bh = 120 * userScale;
+    const x = clamp((W - bw) / 2 + toNum(o.offsetX, 0), 8, Math.max(8, W - bw - 8));
+    const y = clamp(Math.max(44, H * 0.10) + toNum(o.offsetY, 0), 8, Math.max(8, H - bh - 8));
+    return { x, y, w: bw, h: bh, cx: x + bw / 2, originX: x + bw / 2, originY: y + bh };
+  }
+
   function banner(ctx, elapsedMs, activeMs, W, H, sample) {
     if (!sample || activeMs <= 0) return;
     const p = clamp(elapsedMs / activeMs, 0, 2);
     if (p >= 1) return;
     const tIn = clamp(elapsedMs / 220, 0, 1);
     const e = easeOutCubic(tIn);
-    const yTop = Math.max(44, H * 0.10) - (1 - e) * 30;
-    const scale = 0.92 + 0.08 * e;
+    const userScale = clamp(toNum(sample.scale, 1), 0.5, 1.5);
+    const layout = bannerLayout(W, H, sample);
+    const scale = userScale * (0.92 + 0.08 * e);
     const alpha = Math.min(1, (1 - p) * 2.4);
     const icon = sample.icon || "trophy";
     const accents = { gold: "#ffd166", card: "#a9dcff", gear: "#a6c7f2", consumable: "#f27a6b", resource: "#9edb8c" };
@@ -1173,7 +1205,7 @@
 
     ctx.save();
     ctx.globalAlpha = alpha;
-    ctx.translate(W / 2, yTop + cardH / 2);
+    ctx.translate(layout.cx, layout.y + layout.h / 2 - (1 - e) * 30);
     ctx.scale(scale, scale);
 
     // тень и панель
@@ -1318,6 +1350,7 @@
     renderEffect,
     renderKinds,
     banner,
+    bannerLayout,
     bannerIcon,
     thanks,
     clamp,

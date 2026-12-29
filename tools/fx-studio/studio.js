@@ -30,7 +30,10 @@
     showBanner: true,
     sampleName: "Карта Борозубки",
     bannerIcon: "auto",
-    sampleThanks: "Murder, Разлом, WitherBlade",
+    bannerScale: 1,
+    bannerOffsetX: 0,
+    bannerOffsetY: 0,
+    sampleThanks: "Ник1, Ник2",
   };
 
   const canvas = $("stage");
@@ -96,6 +99,15 @@
     const dur = Math.max(1, state.effect.duration_ms);
     const cycle = cycleMs();
     drawBackground();
+    const bannerOpt = {
+      scale: state.bannerScale,
+      offsetX: state.bannerOffsetX,
+      offsetY: state.bannerOffsetY,
+    };
+    const layout = FX.bannerLayout(W, H, bannerOpt);
+    const fountainOrigin = state.showBanner
+      ? { x: layout.originX, y: layout.originY }
+      : null;
     if (!state.effect.layers.length) {
       ctx.save();
       ctx.fillStyle = "rgba(255,255,255,0.45)";
@@ -105,13 +117,20 @@
       ctx.fillText("Нет слоёв — добавь слой справа или открой JSON", W / 2, H / 2);
       ctx.restore();
     } else {
-      FX.renderKinds(ctx, [state.effect], state.elapsed, W, H, { seed: state.seed, intensity: state.intensity });
+      FX.renderKinds(ctx, [state.effect], state.elapsed, W, H, {
+        seed: state.seed,
+        intensity: state.intensity,
+        fountainOrigin,
+      });
     }
     if (state.showBanner) {
       const icon = state.bannerIcon === "auto" ? FX.bannerIcon(state.effect) : state.bannerIcon;
       FX.banner(ctx, state.elapsed, Math.max(2200, dur), W, H, {
         name: state.sampleName,
         icon,
+        scale: state.bannerScale,
+        offsetX: state.bannerOffsetX,
+        offsetY: state.bannerOffsetY,
       });
     }
     if (state.sampleThanks.trim()) {
@@ -512,6 +531,18 @@
     $("show-banner").addEventListener("change", () => { state.showBanner = $("show-banner").checked; });
     $("sample-name").addEventListener("input", () => { state.sampleName = $("sample-name").value; });
     $("banner-icon").addEventListener("change", () => { state.bannerIcon = $("banner-icon").value; });
+    $("banner-scale").addEventListener("input", () => {
+      state.bannerScale = FX.clamp(Number($("banner-scale").value) || 1, 0.5, 1.5);
+      $("banner-scale-label").textContent = Math.round(state.bannerScale * 100) + "%";
+    });
+    $("banner-offset-x").addEventListener("input", () => {
+      const v = parseFloat(String($("banner-offset-x").value).replace(",", "."));
+      if (isFinite(v)) state.bannerOffsetX = FX.clamp(v, -2000, 2000);
+    });
+    $("banner-offset-y").addEventListener("input", () => {
+      const v = parseFloat(String($("banner-offset-y").value).replace(",", "."));
+      if (isFinite(v)) state.bannerOffsetY = FX.clamp(v, -2000, 2000);
+    });
     $("sample-thanks").addEventListener("input", () => {
       state.sampleThanks = $("sample-thanks").value;
       $("timeline").max = String(cycleMs());

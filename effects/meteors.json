@@ -9,16 +9,17 @@
       "delay_ms": 0,
       "seed": 0,
       "count": 10,
-      "side_spawn": true,
+      "side_spawn": false,
+      "diagonal": true,
       "angle_deg": 32,
-      "speed_min": 950,
-      "speed_max": 1500,
+      "speed_min": 1100,
+      "speed_max": 1800,
       "length": 240,
       "thickness": 8,
       "color": "#ffd9a0",
       "alpha": 1.0,
-      "spawn_ms": 700,
-      "life_ms": 1400
+      "spawn_ms": 500,
+      "life_ms": 1600
     }
   ]
 }

@@ -491,6 +491,10 @@ pub struct PanelState {
     pub cfg_fx_threshold: TextEdit,
     pub cfg_fx_duration: TextEdit,
     pub cfg_fx_intensity: TextEdit,
+    /// Масштаб карточки дропа, % (50–150) и смещение от центра/верха, px.
+    pub cfg_fx_card_scale: TextEdit,
+    pub cfg_fx_card_x: TextEdit,
+    pub cfg_fx_card_y: TextEdit,
     /// Показывать ники поддержки при ценном дропе (`supporters.thanks`, по умолчанию да).
     pub cfg_supporters_thanks: bool,
     pub fx_monitor: usize,
@@ -1149,6 +1153,9 @@ fn apply_settings_fields(p: &mut PanelState, settings: &Value) {
     p.cfg_fx_threshold.text = hud::money(fx_num("threshold", 0.0) as i64);
     p.cfg_fx_duration.text = format!("{:.1}", fx_num("duration_seconds", 2.2));
     p.cfg_fx_intensity.text = format!("{:.0}", fx_num("intensity", 1.0) * 100.0);
+    p.cfg_fx_card_scale.text = format!("{:.0}", fx_num("card_scale", 1.0) * 100.0);
+    p.cfg_fx_card_x.text = format!("{:.0}", fx_num("card_offset_x", 0.0));
+    p.cfg_fx_card_y.text = format!("{:.0}", fx_num("card_offset_y", 0.0));
     p.cfg_supporters_thanks = settings
         .get("supporters")
         .and_then(|v| v.get("thanks"))
@@ -1513,12 +1520,18 @@ impl PanelState {
                 let threshold = num(&self.cfg_fx_threshold.text);
                 let duration = float_num(&self.cfg_fx_duration.text) as f32;
                 let intensity = (float_num(&self.cfg_fx_intensity.text) / 100.0) as f32;
+                let card_scale = (float_num(&self.cfg_fx_card_scale.text) / 100.0).clamp(0.5, 1.5) as f32;
+                let card_x = float_num(&self.cfg_fx_card_x.text).round().clamp(-2000.0, 2000.0) as f32;
+                let card_y = float_num(&self.cfg_fx_card_y.text).round().clamp(-2000.0, 2000.0) as f32;
                 crate::apply_fx_settings(
                     threshold,
                     duration,
                     intensity,
                     self.fx_monitor,
                     self.cfg_supporters_thanks,
+                    card_scale,
+                    card_x,
+                    card_y,
                 );
                 if !self.wizard_done && self.wizard_step == 0 {
                     request_state(self, "get_regions");
@@ -2857,6 +2870,9 @@ fn setting_line(label: &str, key: &str, edit: &TextEdit, width: f32, hint: &str)
                             "cfg-fx-threshold" => &mut s.panel.cfg_fx_threshold,
                             "cfg-fx-duration" => &mut s.panel.cfg_fx_duration,
                             "cfg-fx-intensity" => &mut s.panel.cfg_fx_intensity,
+                            "cfg-fx-card-scale" => &mut s.panel.cfg_fx_card_scale,
+                            "cfg-fx-card-x" => &mut s.panel.cfg_fx_card_x,
+                            "cfg-fx-card-y" => &mut s.panel.cfg_fx_card_y,
                             "cfg-interval" => &mut s.panel.cfg_interval,
                             "cfg-force-ocr" => &mut s.panel.cfg_force_ocr,
                             "cfg-loc-scan" => &mut s.panel.cfg_loc_scan,
@@ -3427,6 +3443,9 @@ fn settings_save_values(p: &PanelState) -> Value {
     let threshold = num(&p.cfg_fx_threshold.text);
     let duration = float_num(&p.cfg_fx_duration.text).clamp(0.5, 10.0);
     let intensity = (float_num(&p.cfg_fx_intensity.text) / 100.0).clamp(0.5, 2.0);
+    let card_scale = (float_num(&p.cfg_fx_card_scale.text) / 100.0).clamp(0.5, 1.5);
+    let card_x = float_num(&p.cfg_fx_card_x.text).round().clamp(-2000.0, 2000.0) as i64;
+    let card_y = float_num(&p.cfg_fx_card_y.text).round().clamp(-2000.0, 2000.0) as i64;
     // Кнопка «Сохранить настройки» валидирует поля заранее; сюда попадают
     // нормализованные значения (при прямом вызове с пустыми полями — дефолты).
     let hk = crate::hotkeys::validate(
@@ -3463,6 +3482,9 @@ fn settings_save_values(p: &PanelState) -> Value {
                 "duration_seconds": duration,
                 "intensity": intensity,
                 "monitor": p.fx_monitor,
+                "card_scale": card_scale,
+                "card_offset_x": card_x,
+                "card_offset_y": card_y,
             },
             "supporters": {
                 "thanks": p.cfg_supporters_thanks,
@@ -3908,6 +3930,27 @@ fn settings_view(s: &State) -> El {
             90.0,
             "50–200%: множитель количества частиц эффектов (карты, монеты, искры и т.д.)",
         ),
+        setting_line(
+            "Масштаб уведомления, %",
+            "cfg-fx-card-scale",
+            &p.cfg_fx_card_scale,
+            90.0,
+            "50–150%: размер карточки дропа (100% — базовый 700×120)",
+        ),
+        setting_line(
+            "Сдвиг уведомления по X, px",
+            "cfg-fx-card-x",
+            &p.cfg_fx_card_x,
+            90.0,
+            "смещение карточки от центра: минус — влево, плюс — вправо",
+        ),
+        setting_line(
+            "Сдвиг уведомления по Y, px",
+            "cfg-fx-card-y",
+            &p.cfg_fx_card_y,
+            90.0,
+            "смещение карточки от верха: минус — выше, плюс — ниже",
+        ),
     ];
     if p.fx_monitors.len() > 1 {
         let mut monitor_row = row()
@@ -4333,8 +4376,20 @@ fn settings_view(s: &State) -> El {
                         let monitor = s.panel.fx_monitor;
                         let payload = settings_save_values(&s.panel);
                         let thanks = s.panel.cfg_supporters_thanks;
+                        let card_scale = (float_num(&s.panel.cfg_fx_card_scale.text) / 100.0).clamp(0.5, 1.5);
+                        let card_x = float_num(&s.panel.cfg_fx_card_x.text).round().clamp(-2000.0, 2000.0);
+                        let card_y = float_num(&s.panel.cfg_fx_card_y.text).round().clamp(-2000.0, 2000.0);
                         request(s, "set_settings", Some(payload));
-                        crate::apply_fx_settings(threshold, duration as f32, intensity as f32, monitor, thanks);
+                        crate::apply_fx_settings(
+                            threshold,
+                            duration as f32,
+                            intensity as f32,
+                            monitor,
+                            thanks,
+                            card_scale as f32,
+                            card_x as f32,
+                            card_y as f32,
+                        );
                     }),
             )
             .child(

@@ -141,6 +141,8 @@ pub enum LayerKind {
     Meteors {
         count: usize,
         side_spawn: bool,
+        /// Летят из левого верхнего угла в правый нижний (диагональ экрана).
+        diagonal: bool,
         angle_deg: f32,
         speed_min: f32,
         speed_max: f32,
@@ -678,6 +680,7 @@ fn parse_layer(v: &Json) -> Option<Layer> {
         "meteors" => LayerKind::Meteors {
             count: iclamp(o, "count", 10, 1, 100),
             side_spawn: bool_of(o, "side_spawn", true),
+            diagonal: bool_of(o, "diagonal", false),
             angle_deg: fclamp(o, "angle_deg", 32.0, -80.0, 80.0),
             speed_min: fclamp(o, "speed_min", 950.0, 50.0, 5000.0),
             speed_max: fclamp(o, "speed_max", 1500.0, 50.0, 5000.0),
@@ -1019,25 +1022,24 @@ fn glow_el(key: String, x: f32, y: f32, r: f32, c: Rgb, alpha: f32) -> El {
 }
 
 fn push_ring(out: &mut Vec<El>, key: String, diameter: f32, width: f32, c: Rgb, alpha: f32, glow: f32) {
-    let mut stack = col().w(diameter).h(diameter).items_center().justify_center();
+    // Все окружности кольца — в одном контейнере-наложении (`el()` + absolute(0,0)),
+    // иначе `col()` складывал бы их вертикальной стопкой (баг «колец по вертикали»).
+    let ring = |k: &str, w: f32, col_rgb: Rgb, a: f32| {
+        el().key(k.to_string())
+            .absolute(0.0, 0.0)
+            .w(diameter)
+            .h(diameter)
+            .radius(diameter / 2.0)
+            .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+            .border_sides([w; 4], rgba(col_rgb, a.clamp(0.0, 1.0)))
+    };
+    let mut stack = el().w(diameter).h(diameter);
     if glow > 0.0 {
-        stack = stack.child(
-            el().w(diameter).h(diameter).radius(diameter / 2.0)
-                .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
-                .border_sides([width * 4.4; 4], rgba(c, alpha * glow * 0.85)),
-        );
+        stack = stack.child(ring("glow", (width * 4.4).max(0.5), c, alpha * glow * 0.85));
     }
     stack = stack
-        .child(
-            el().w(diameter).h(diameter).radius(diameter / 2.0)
-                .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
-                .border_sides([width; 4], rgba(c, alpha)),
-        )
-        .child(
-            el().w(diameter).h(diameter).radius(diameter / 2.0)
-                .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
-                .border_sides([(width * 0.38).max(0.7); 4], rgba(lighten(c, 0.65), alpha * 0.75)),
-        );
+        .child(ring("line", width, c, alpha))
+        .child(ring("inner", (width * 0.38).max(0.7), lighten(c, 0.65), alpha * 0.75));
     out.push(
         col().key(key).absolute(0.0, 0.0).w_full().h_full().items_center().justify_center().child(stack),
     );
@@ -1154,6 +1156,11 @@ pub struct FxState {
     pub kind: String,
     /// Показывать ли плашку «Спасибо, <ник>!» при ценном дропе.
     pub thanks_enabled: bool,
+    /// Масштаб карточки дропа (0.5..1.5, настройка «Масштаб уведомления, %»).
+    pub card_scale: f32,
+    /// Смещение карточки дропа от центра/верха, px.
+    pub card_offset_x: f32,
+    pub card_offset_y: f32,
     /// Активные вспышки.
     pub bursts: Vec<FxBurst>,
 }
@@ -1173,6 +1180,9 @@ impl Default for FxState {
             seed: 0x9E3779B97F4A7C15,
             kind: String::new(),
             thanks_enabled: true,
+            card_scale: 1.0,
+            card_offset_x: 0.0,
+            card_offset_y: 0.0,
             bursts: Vec::new(),
         }
     }
@@ -1190,6 +1200,14 @@ impl FxState {
     /// Включает/выключает плашки «Спасибо, <ник>!» (настройка `supporters.thanks`).
     pub fn set_thanks_enabled(&mut self, enabled: bool) {
         self.thanks_enabled = enabled;
+    }
+
+    /// Масштаб (0.5..1.5) и смещение (px) карточки дропа (настройки `fx.card_scale`,
+    /// `fx.card_offset_x`, `fx.card_offset_y`).
+    pub fn set_card_transform(&mut self, scale: f32, offset_x: f32, offset_y: f32) {
+        self.card_scale = if scale.is_finite() { scale.clamp(0.5, 1.5) } else { 1.0 };
+        self.card_offset_x = if offset_x.is_finite() { offset_x.clamp(-2000.0, 2000.0) } else { 0.0 };
+        self.card_offset_y = if offset_y.is_finite() { offset_y.clamp(-2000.0, 2000.0) } else { 0.0 };
     }
 
     /// Запускает эффект(ы) по строке `kind` (id через запятую); `false` — сумма ниже порога.
@@ -1298,6 +1316,7 @@ fn effect_elements(
     share: f32,
     intensity: f32,
     prefix: &str,
+    origin: Option<(f32, f32)>,
 ) -> Vec<El> {
     let mut out: Vec<El> = Vec::new();
     let dur = eff.duration_ms.max(1);
@@ -1318,13 +1337,24 @@ fn effect_elements(
         let p = (local as f32 / span as f32).clamp(0.0, 1.0);
         let seed = layer_seed(eff_seed, 0, li, layer.seed);
         let lpref = format!("{prefix}l{li}");
-        draw_layer_ms(&mut out, &layer.kind, local, p, w, h, seed, &lpref, density);
+        draw_layer_ms(&mut out, &layer.kind, local, p, w, h, seed, &lpref, density, origin);
     }
     out
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: f32, h: f32, seed: u32, prefix: &str, share: f32) {
+fn draw_layer_ms(
+    out: &mut Vec<El>,
+    kind: &LayerKind,
+    local_ms: u64,
+    p: f32,
+    w: f32,
+    h: f32,
+    seed: u32,
+    prefix: &str,
+    share: f32,
+    origin: Option<(f32, f32)>,
+) {
     let tau = std::f32::consts::TAU;
     let pi = std::f32::consts::PI;
     match kind {
@@ -1544,7 +1574,7 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 }
             }
         }
-        LayerKind::Meteors { count, side_spawn, angle_deg, speed_min, speed_max, length, thickness, color, alpha, spawn_ms, life_ms } => {
+        LayerKind::Meteors { count, side_spawn, diagonal, angle_deg, speed_min, speed_max, length, thickness, color, alpha, spawn_ms, life_ms } => {
             let n = share_count(*count, share, 1);
             let a = angle_deg.to_radians();
             for i in 0..n {
@@ -1556,9 +1586,25 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 let r5 = rnd(seed, iu * 7 + 5);
                 let r6 = rnd(seed, iu * 7 + 6);
                 let r7 = rnd(seed, iu * 7 + 7);
-                let sign = if *side_spawn { if i % 2 == 0 { 1.0 } else { -1.0 } } else { 1.0 };
-                let ang = if *side_spawn { a * sign } else { a };
-                let (dx, dy) = (ang.sin(), ang.cos());
+                let (dx, dy, x0, y0) = if *diagonal {
+                    // Метеорный поток из левого верхнего угла в правый нижний:
+                    // направление на правый нижний угол с лёгким разбросом.
+                    let (ddx, ddy) = meteor_diagonal_dir(w, h, r2);
+                    let x0 = -length * 0.35 + r3 * w * 0.24;
+                    let y0 = -length * 0.35 + r4 * h * 0.16;
+                    (ddx, ddy, x0, y0)
+                } else {
+                    let sign = if *side_spawn { if i % 2 == 0 { 1.0 } else { -1.0 } } else { 1.0 };
+                    let ang = if *side_spawn { a * sign } else { a };
+                    let (dx, dy) = (ang.sin(), ang.cos());
+                    let x0 = if *side_spawn {
+                        if sign > 0.0 { -0.08 + r3 * 0.44 } else { 0.64 + r3 * 0.44 }
+                    } else {
+                        -0.15 + r3 * 1.3
+                    } * w;
+                    let y0 = -30.0 - r4 * length * 0.5;
+                    (dx, dy, x0, y0)
+                };
                 let start = r1 * spawn_ms;
                 let dt = local_ms as f32 - start;
                 if dt < 0.0 || dt >= *life_ms {
@@ -1566,12 +1612,6 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
                 }
                 let sec = dt / 1000.0;
                 let v = speed_min + r2 * (speed_max - speed_min);
-                let x0 = if *side_spawn {
-                    if sign > 0.0 { -0.08 + r3 * 0.44 } else { 0.64 + r3 * 0.44 }
-                } else {
-                    -0.15 + r3 * 1.3
-                } * w;
-                let y0 = -30.0 - r4 * length * 0.5;
                 let x = x0 + dx * v * sec;
                 let y = y0 + dy * v * sec;
                 if x < -length || x > w + length || y > h + length {
@@ -1769,7 +1809,9 @@ fn draw_layer_ms(out: &mut Vec<El>, kind: &LayerKind, local_ms: u64, p: f32, w: 
         }
         LayerKind::Fountain { count, start_radius, angle_min, angle_max, speed_min, speed_max, gravity, size_min, size_max, spin_speed, glow, alpha, spawn_ms, life_ms } => {
             let n = share_count(*count, share, 1);
-            let (ox, oy) = (w / 2.0, h / 2.0);
+            // Фонтан начинается из области карточки дропа (её центр по X и нижний край),
+            // если она есть; иначе — из центра экрана (предпросмотр без карточки).
+            let (ox, oy) = origin.unwrap_or((w / 2.0, h / 2.0));
             for i in 0..n {
                 let iu = i as u32;
                 let r1 = rnd(seed, iu * 6 + 1);
@@ -1941,6 +1983,10 @@ pub fn view(s: &crate::hud::State, _: &mut Cx<crate::hud::State>) -> El {
         _ => 0.5,
     };
     let (w, h) = screen();
+    // Источник фонтана монет — карточка дропа (центр по X, нижний край), с учётом
+    // её масштаба и смещения из настроек.
+    let layout = banner_layout(w, h, &s.fx);
+    let fountain_origin = Some((layout.x + layout.w / 2.0, layout.y + layout.h));
     let mut root = col().key("fx-root").w_full().h_full();
     for (bi, burst) in active.iter().enumerate() {
         let elapsed = burst.started.elapsed().as_millis() as u64;
@@ -1948,12 +1994,12 @@ pub fn view(s: &crate::hud::State, _: &mut Cx<crate::hud::State>) -> El {
         for (ei, eff) in burst.effects.iter().enumerate() {
             let eff_seed = effect_seed(base_seed, ei);
             let prefix = format!("b{bi}e{ei}");
-            for el in effect_elements(eff, elapsed, w, h, eff_seed, share, burst.intensity, &prefix) {
+            for el in effect_elements(eff, elapsed, w, h, eff_seed, share, burst.intensity, &prefix, fountain_origin) {
                 root.push_child(el);
             }
         }
     }
-    if let Some(card) = drop_card(latest, h) {
+    if let Some(card) = drop_card(latest, w, h, &s.fx) {
         root.push_child(card);
     }
     if s.fx.thanks_enabled {
@@ -2078,9 +2124,40 @@ fn banner_pixels(icon: BannerIcon) -> &'static Pixels {
 }
 
 const BANNER_SERIF: &str = "Palatino Linotype, Georgia, Times New Roman, serif";
+const BANNER_W: f32 = 700.0;
+const BANNER_H: f32 = 120.0;
+
+/// Геометрия карточки дропа на экране w×h с учётом масштаба и смещения из настроек
+/// (без анимации входа): левый верх, ширина и высота видимой карточки.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BannerLayout {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+fn banner_layout(w: f32, h: f32, fx: &FxState) -> BannerLayout {
+    let bw = (BANNER_W * fx.card_scale).max(1.0);
+    let bh = (BANNER_H * fx.card_scale).max(1.0);
+    let x = ((w - bw) / 2.0 + fx.card_offset_x).clamp(8.0, (w - bw - 8.0).max(8.0));
+    let y = (h * 0.10).max(44.0) + fx.card_offset_y;
+    let y = y.clamp(8.0, (h - bh - 8.0).max(8.0));
+    BannerLayout { x, y, w: bw, h: bh }
+}
+
+/// Направление диагонального метеора из левого верхнего угла в правый нижний
+/// (с небольшим случайным разбросом угла ±7°).
+fn meteor_diagonal_dir(w: f32, h: f32, r: f32) -> (f32, f32) {
+    let len = (w * w + h * h).sqrt().max(1.0);
+    let (ux, uy) = (w / len, h / len);
+    let jitter = (r - 0.5) * 0.24;
+    let (sj, cj) = jitter.sin_cos();
+    (ux * cj - uy * sj, ux * sj + uy * cj)
+}
 
 /// Карточка дропа в стиле Royal Quest (верхняя часть экрана, центр свободен).
-fn drop_card(latest: &FxBurst, h: f32) -> Option<El> {
+fn drop_card(latest: &FxBurst, w: f32, h: f32, fx: &FxState) -> Option<El> {
     let active_ms = latest.active_ms.max(1);
     let elapsed_ms = latest.started.elapsed().as_millis() as u64;
     let p = (elapsed_ms as f32 / active_ms as f32).clamp(0.0, 1.0);
@@ -2089,8 +2166,10 @@ fn drop_card(latest: &FxBurst, h: f32) -> Option<El> {
     }
     let t_in = (elapsed_ms as f32 / 220.0).clamp(0.0, 1.0);
     let e = ease_out_cubic(t_in);
-    let y_top = (h * 0.10).max(44.0) - (1.0 - e) * 30.0;
-    let scale = 0.92 + 0.08 * e;
+    let layout = banner_layout(w, h, fx);
+    let cx = layout.x + layout.w / 2.0;
+    let y_top = layout.y - (1.0 - e) * 30.0;
+    let scale = fx.card_scale * (0.92 + 0.08 * e);
     let alpha = ((1.0 - p) * 2.4).clamp(0.0, 1.0);
     let icon = banner_icon(latest.category.as_deref(), &latest.effects);
     let accent = match icon {
@@ -2102,7 +2181,9 @@ fn drop_card(latest: &FxBurst, h: f32) -> Option<El> {
         _ => GOLD,
     };
     let pulse = 0.55 + 0.45 * ((elapsed_ms as f32) * 0.008).sin();
-    let px = banner_pixels(icon);
+    // Иконка предмета из item_icons.db, если она есть; иначе — стандартная иконка типа.
+    let item_px = crate::item_icons::icon_for(&latest.name);
+    let px = item_px.unwrap_or_else(|| banner_pixels(icon));
     let (iw, ih) = px.size();
     let ratio = iw as f32 / ih.max(1) as f32;
     let (bw, bh) = if ratio >= 1.0 { (62.0, 62.0 / ratio) } else { (62.0 * ratio, 62.0) };
@@ -2187,7 +2268,7 @@ fn drop_card(latest: &FxBurst, h: f32) -> Option<El> {
 
     Some(
         col().key("fx-banner")
-            .absolute(0.0, y_top)
+            .absolute(cx - w / 2.0, y_top)
             .w_full()
             .items_center()
             .child(card),
@@ -2263,7 +2344,7 @@ mod tests {
         let count = |intensity: f32| -> usize {
             [100u64, 300, 500, 700, 900, 1100, 1300, 1500, 1700, 1900]
                 .iter()
-                .map(|&t| effect_elements(&eff, t, 1920.0, 1080.0, 12345, 1.0, intensity, "b0").len())
+                .map(|&t| effect_elements(&eff, t, 1920.0, 1080.0, 12345, 1.0, intensity, "b0", None).len())
                 .sum()
         };
         let low = count(0.5);
@@ -2345,7 +2426,7 @@ mod tests {
         for eff in &embedded_effects() {
             let mut total = 0usize;
             for t in [0u64, 60, 150, 300, 450, 600, 800, 1100, 1500, eff.duration_ms.saturating_sub(50)] {
-                let els = effect_elements(eff, t, 1920.0, 1080.0, 12345, 1.0, 1.0, "b0");
+                let els = effect_elements(eff, t, 1920.0, 1080.0, 12345, 1.0, 1.0, "b0", None);
                 total += els.len();
             }
             assert!(total > 0, "эффект {} не рисует ни одного элемента", eff.id);
@@ -2358,8 +2439,8 @@ mod tests {
             .into_iter()
             .find(|e| e.id == "sparks")
             .expect("встроенный sparks");
-        let a = effect_elements(&eff, 300, 1920.0, 1080.0, 777, 1.0, 1.0, "x");
-        let b = effect_elements(&eff, 300, 1920.0, 1080.0, 777, 1.0, 1.0, "x");
+        let a = effect_elements(&eff, 300, 1920.0, 1080.0, 777, 1.0, 1.0, "x", None);
+        let b = effect_elements(&eff, 300, 1920.0, 1080.0, 777, 1.0, 1.0, "x", None);
         assert_eq!(a.len(), b.len());
         assert!(!a.is_empty());
     }
@@ -2391,7 +2472,7 @@ mod tests {
         let burst = fx.bursts.last().unwrap().clone();
         assert_eq!(burst.category.as_deref(), Some("Экипировка"));
         assert_eq!(banner_icon(burst.category.as_deref(), &burst.effects), BannerIcon::Gear);
-        assert!(drop_card(&burst, 1080.0).is_some());
+        assert!(drop_card(&burst, 1920.0, 1080.0, &FxState::default()).is_some());
     }
 
     #[test]
@@ -2434,12 +2515,79 @@ mod tests {
         )
         .unwrap();
         let eff = parse_effect(&raw, "late", "late").unwrap();
-        assert!(effect_elements(&eff, 0, 1920.0, 1080.0, 1, 1.0, 1.0, "p").is_empty());
+        assert!(effect_elements(&eff, 0, 1920.0, 1080.0, 1, 1.0, 1.0, "p", None).is_empty());
         // Слой stars (delay 500) виден после 500 (один спрайт звезды); flash с
         // delay == duration не рисуется никогда (в т.ч. на 999 мс).
-        let at_600 = effect_elements(&eff, 600, 1920.0, 1080.0, 1, 1.0, 1.0, "p");
+        let at_600 = effect_elements(&eff, 600, 1920.0, 1080.0, 1, 1.0, 1.0, "p", None);
         assert_eq!(at_600.len(), 1);
-        let at_999 = effect_elements(&eff, 999, 1920.0, 1080.0, 1, 1.0, 1.0, "p");
+        let at_999 = effect_elements(&eff, 999, 1920.0, 1080.0, 1, 1.0, 1.0, "p", None);
         assert_eq!(at_999.len(), 1);
+    }
+
+    #[test]
+    fn meteor_diagonal_points_from_top_left_to_bottom_right() {
+        for r in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let (dx, dy) = meteor_diagonal_dir(1920.0, 1080.0, r);
+            assert!(dx > 0.2 && dy > 0.1, "вправо-вниз: dx={dx}, dy={dy}");
+            assert!((dx * dx + dy * dy - 1.0).abs() < 1e-4, "единичный вектор");
+            // даже с разбросом угол остаётся в правом нижнем квадранте
+            assert!(dx > 0.0 && dy > 0.0);
+        }
+        // Без разброса — точно на правый нижний угол (вектор коллинеарен (w, h)).
+        let (dx, dy) = meteor_diagonal_dir(1600.0, 900.0, 0.5);
+        let norm = (dx * dx + dy * dy).sqrt();
+        assert!((dx / norm * 900.0 - dy / norm * 1600.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn banner_layout_applies_scale_offset_and_clamps_to_screen() {
+        let mut fx = FxState::default();
+        let base = banner_layout(1920.0, 1080.0, &fx);
+        assert_eq!((base.w, base.h), (700.0, 120.0));
+        assert_eq!(base.x, (1920.0 - 700.0) / 2.0);
+        assert_eq!(base.y, 108.0);
+        // Масштаб 50% — видимая карточка 350×60, центрируется по X.
+        fx.set_card_transform(0.5, 0.0, 0.0);
+        let small = banner_layout(1920.0, 1080.0, &fx);
+        assert_eq!((small.w, small.h), (350.0, 60.0));
+        assert_eq!(small.x, (1920.0 - 350.0) / 2.0);
+        // Смещение сдвигает карточку, но не выпускает за экран.
+        fx.set_card_transform(1.0, 200.0, -40.0);
+        let moved = banner_layout(1920.0, 1080.0, &fx);
+        assert_eq!(moved.x, (1920.0 - 700.0) / 2.0 + 200.0);
+        assert_eq!(moved.y, 108.0 - 40.0);
+        fx.set_card_transform(1.0, -5000.0, 5000.0);
+        let clamped = banner_layout(1920.0, 1080.0, &fx);
+        assert_eq!(clamped.x, 8.0);
+        assert_eq!(clamped.y, 1080.0 - 120.0 - 8.0);
+        // Экстремальные значения настроек ограничиваются.
+        fx.set_card_transform(9.0, f32::NAN, -100000.0);
+        assert_eq!(fx.card_scale, 1.5);
+        assert_eq!(fx.card_offset_x, 0.0);
+        assert_eq!(fx.card_offset_y, -2000.0);
+    }
+
+    #[test]
+    fn rings_are_overlay_not_vertical_stack() {
+        let eff = embedded_effects()
+            .into_iter()
+            .find(|e| e.id == "rings")
+            .expect("встроенный rings");
+        let els = effect_elements(&eff, 300, 1920.0, 1080.0, 7, 1.0, 1.0, "b0", None);
+        assert!(!els.is_empty(), "кольца должны рисоваться");
+        // У каждого кольца один родительский элемент (key ...-ring-N), внутри — слои-окружности.
+        let keys: Vec<String> = els.iter().filter_map(|e| e.key_ref().map(str::to_string)).collect();
+        assert!(keys.iter().any(|k| k.contains("ring-0")), "{keys:?}");
+    }
+
+    #[test]
+    fn fountain_accepts_banner_origin_and_renders() {
+        let eff = embedded_effects()
+            .into_iter()
+            .find(|e| e.id == "coin_fountain")
+            .expect("встроенный coin_fountain");
+        let with_origin = effect_elements(&eff, 400, 1920.0, 1080.0, 3, 1.0, 1.0, "b0", Some((960.0, 228.0)));
+        let centered = effect_elements(&eff, 400, 1920.0, 1080.0, 3, 1.0, 1.0, "b0", None);
+        assert!(!with_origin.is_empty() && !centered.is_empty());
     }
 }

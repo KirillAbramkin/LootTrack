@@ -10,9 +10,9 @@ window.FX_PRESETS = [
         "type": "vortex",
         "delay_ms": 0,
         "seed": 0,
-        "count": 18,
-        "radius_start": 150,
-        "radius_end": 430,
+        "count": 20,
+        "radius_start": 120,
+        "radius_end": 920,
         "turns": 1.35,
         "wobble_px": 24,
         "size_min": 44,
@@ -20,7 +20,7 @@ window.FX_PRESETS = [
         "spin_cycles": 0.9,
         "clockwise": true,
         "alpha": 0.92,
-        "fade": 0.25
+        "fade": 0.22
       }
     ]
   },
@@ -248,16 +248,17 @@ window.FX_PRESETS = [
         "delay_ms": 0,
         "seed": 0,
         "count": 10,
-        "side_spawn": true,
+        "side_spawn": false,
+        "diagonal": true,
         "angle_deg": 32,
-        "speed_min": 950,
-        "speed_max": 1500,
+        "speed_min": 1100,
+        "speed_max": 1800,
         "length": 240,
         "thickness": 8,
         "color": "#ffd9a0",
         "alpha": 1.0,
-        "spawn_ms": 700,
-        "life_ms": 1400
+        "spawn_ms": 500,
+        "life_ms": 1600
       }
     ]
   },

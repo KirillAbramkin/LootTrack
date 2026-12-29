@@ -21,6 +21,7 @@ mod analytics_window;
 mod protocol;
 mod royal;
 mod supporters;
+mod item_icons;
 mod theme;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -1397,12 +1398,22 @@ fn fx_deadline_set() -> bool {
 }
 
 /// Применяет настройки эффекта без перезапуска.
-pub fn apply_fx_settings(threshold: i64, duration_seconds: f32, intensity: f32, monitor: usize, thanks_enabled: bool) {
+pub fn apply_fx_settings(
+    threshold: i64,
+    duration_seconds: f32,
+    intensity: f32,
+    monitor: usize,
+    thanks_enabled: bool,
+    card_scale: f32,
+    card_offset_x: f32,
+    card_offset_y: f32,
+) {
     if let Ok(guard) = HANDLE.lock() {
         if let Some(handle) = guard.as_ref() {
             handle.update(move |s: &mut State, _| {
                 s.fx.configure(threshold, duration_seconds, intensity);
                 s.fx.set_thanks_enabled(thanks_enabled);
+                s.fx.set_card_transform(card_scale, card_offset_x, card_offset_y);
             });
         }
     }
@@ -1901,6 +1912,9 @@ fn settings_advanced_scene(s: &mut State) {
     s.panel.cfg_fx_threshold.text = "5000".to_string();
     s.panel.cfg_fx_duration.text = "1.5".to_string();
     s.panel.cfg_fx_intensity.text = "100".to_string();
+    s.panel.cfg_fx_card_scale.text = "100".to_string();
+    s.panel.cfg_fx_card_x.text = "0".to_string();
+    s.panel.cfg_fx_card_y.text = "0".to_string();
 }
 
 /// Сцена «Профили серверов»: настройки с открытым меню профилей.
@@ -2106,15 +2120,15 @@ fn virtual_screen_bounds() -> (i32, i32, u32, u32) {
 }
 
 /// Настройки эффекта из settings.json: порог, секунды, интенсивность, монитор.
-fn load_fx_settings(project: &str, data_dir: Option<&str>) -> (i64, f32, f32, usize) {
+fn load_fx_settings(project: &str, data_dir: Option<&str>) -> (i64, f32, f32, usize, f32, f32, f32) {
     let dir = data_dir.unwrap_or(project);
     let path = std::path::Path::new(dir).join("settings.json");
     let Ok(bytes) = std::fs::read(path) else {
-        return (0, 2.2, 1.0, 0);
+        return (0, 2.2, 1.0, 0, 1.0, 0.0, 0.0);
     };
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return (0, 2.2, 1.0, 0);
+        return (0, 2.2, 1.0, 0, 1.0, 0.0, 0.0);
     };
     let fx = value.get("fx");
     let num = |key: &str, default: f64| {
@@ -2129,6 +2143,9 @@ fn load_fx_settings(project: &str, data_dir: Option<&str>) -> (i64, f32, f32, us
         fx.and_then(|v| v.get("monitor"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize,
+        num("card_scale", 1.0) as f32,
+        num("card_offset_x", 0.0) as f32,
+        num("card_offset_y", 0.0) as f32,
     )
 }
 
@@ -2360,7 +2377,7 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
 
     // Окна панели, FX, подсказки и логотипа создаются лениво (см. open_shared).
     logo_loop();
-    let (fx_threshold, fx_duration, fx_intensity, fx_monitor) =
+    let (fx_threshold, fx_duration, fx_intensity, fx_monitor, fx_card_scale, fx_card_x, fx_card_y) =
         load_fx_settings(&args.project, args.data_dir.as_deref());
     let supporters_thanks = load_supporters_thanks(&args.project, args.data_dir.as_deref());
     FX_MONITOR.store(fx_monitor, Ordering::Relaxed);
@@ -2375,6 +2392,7 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
     app.handle().update(move |s: &mut State, _| {
         s.fx.configure(fx_threshold, fx_duration, fx_intensity);
         s.fx.set_thanks_enabled(supporters_thanks);
+        s.fx.set_card_transform(fx_card_scale, fx_card_x, fx_card_y);
     });
     app.handle().update(move |s: &mut State, _| {
         s.pinned = pinned;
@@ -2608,6 +2626,7 @@ fn run_sidecar(args: Args) {
     // Внешние эффекты дропа и supporters.json ищем и в --data-dir.
     fx::set_data_dir(Path::new(&data_dir));
     supporters::set_data_dir(Path::new(&data_dir));
+    item_icons::set_data_dir(Path::new(&data_dir));
     let app = build_app(&args, true, Some(previous));
     let handle = app.handle();
     // Штатный выход: Rune должен вернуть управление из app.run(), чтобы

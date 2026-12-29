@@ -151,6 +151,8 @@ def assemble() -> None:
         raise SystemExit("нет monsters.db в корне проекта")
     if not (ROOT / "locations.db").is_file():
         raise SystemExit("нет locations.db в корне проекта")
+    if not (ROOT / "item_icons.db").is_file():
+        raise SystemExit("нет item_icons.db в корне проекта")
     if TARGET.exists():
         shutil.rmtree(TARGET)
     TARGET.mkdir(parents=True)
@@ -185,7 +187,7 @@ def assemble() -> None:
             if path.is_file() and path.suffix.lower() in SOUND_EXTS:
                 shutil.copy2(path, TARGET / "sounds" / path.name)
 
-    for name in ("prices.json", "aliases.json", "cards.db", "monsters.db", "locations.db"):
+    for name in ("prices.json", "aliases.json", "cards.db", "monsters.db", "locations.db", "item_icons.db"):
         source = ROOT / name
         if source.is_file():
             shutil.copy2(source, TARGET / name)
@@ -206,6 +208,7 @@ def check() -> int:
         TARGET / "cards.db",
         TARGET / "monsters.db",
         TARGET / "locations.db",
+        TARGET / "item_icons.db",
         TARGET / "prices.json",
         TARGET / "LootTrack.vbs",
         TARGET / "README.txt",
@@ -347,6 +350,17 @@ def check() -> int:
         print("supporters.json: нужен JSON-массив непустых ников")
         return 1
     print(f"supporters: {len(supporters)}")
+    icons_path = TARGET / "item_icons.db"
+    try:
+        with sqlite3.connect(f"file:{icons_path}?mode=ro", uri=True) as icon_con:
+            icons_n = icon_con.execute("SELECT count(*) FROM icons").fetchone()[0]
+    except sqlite3.Error as exc:
+        print(f"битый item_icons.db: {exc}")
+        return 1
+    if icons_n <= 0:
+        print("item_icons.db: нет иконок")
+        return 1
+    print(f"item_icons: {icons_n}")
     size_mb = sum(path.stat().st_size for path in TARGET.rglob("*") if path.is_file()) / 1024 / 1024
     print(f"portable: {size_mb:.1f} МБ")
     if size_mb > PORTABLE_TARGET_MB:
@@ -373,6 +387,9 @@ def check() -> int:
         return 1
     if "supporters.json" not in zip_names:
         print("в zip нет supporters.json")
+        return 1
+    if "item_icons.db" not in zip_names:
+        print("в zip нет item_icons.db")
         return 1
     for path in TARGET.rglob("*"):
         if not path.is_file():

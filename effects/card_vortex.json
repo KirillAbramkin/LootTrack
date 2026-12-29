@@ -8,9 +8,9 @@
       "type": "vortex",
       "delay_ms": 0,
       "seed": 0,
-      "count": 18,
-      "radius_start": 150,
-      "radius_end": 430,
+      "count": 20,
+      "radius_start": 120,
+      "radius_end": 920,
       "turns": 1.35,
       "wobble_px": 24,
       "size_min": 44,
@@ -18,7 +18,7 @@
       "spin_cycles": 0.9,
       "clockwise": true,
       "alpha": 0.92,
-      "fade": 0.25
+      "fade": 0.22
     }
   ]
 }

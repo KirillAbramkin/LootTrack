@@ -13,6 +13,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 image = { version = "0.25", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] }
 zip = { version = "2.6.1", default-features = false, features = ["deflate"] }
+png = "0.17"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
