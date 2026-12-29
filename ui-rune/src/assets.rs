@@ -32,6 +32,15 @@ static TROPHY: LazyLock<Pixels> = LazyLock::new(|| {
     )
 });
 
+/// Корона «Зала славы» (88×73, прозрачный фон) — перед никами поддержавших.
+static HALL_CROWN: LazyLock<Pixels> = LazyLock::new(|| {
+    Pixels::from_rgba(
+        generated::HALL_CROWN_W,
+        generated::HALL_CROWN_H,
+        generated::HALL_CROWN_RGBA.to_vec(),
+    )
+});
+
 static ITEMS: LazyLock<Pixels> = LazyLock::new(|| {
     Pixels::from_rgba(
         generated::ITEMS_W,
@@ -224,6 +233,10 @@ pub fn trophy() -> &'static Pixels {
     &TROPHY
 }
 
+pub fn hall_crown() -> &'static Pixels {
+    &HALL_CROWN
+}
+
 pub fn items() -> &'static Pixels {
     &ITEMS
 }
@@ -310,5 +323,20 @@ mod tests {
         assert_eq!(&t[331 * row..365 * row], &b[25 * row..59 * row]);
         assert_eq!(&t[365 * row..399 * row], &b[25 * row..59 * row]);
         assert_eq!(&t[399 * row..], &b[331 * row..]);
+    }
+
+    #[test]
+    fn hall_crown_has_transparent_corners_and_opaque_center() {
+        let (w, h, data) = rgba(hall_crown());
+        assert_eq!((w, h), (88, 73));
+        let alpha = |x: u32, y: u32| data[((y * w + x) * 4 + 3) as usize];
+        // Углы и края прозрачные (фон вырезан), в центре есть непрозрачные пиксели.
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            assert_eq!(alpha(x, y), 0, "угол ({x},{y}) должен быть прозрачным");
+        }
+        let opaque = (0..w).flat_map(|x| (0..h).map(move |y| (x, y))).filter(|&(x, y)| alpha(x, y) > 200).count();
+        let transparent = (0..w).flat_map(|x| (0..h).map(move |y| (x, y))).filter(|&(x, y)| alpha(x, y) < 16).count();
+        assert!(opaque > 1500, "непрозрачных пикселей короны мало: {opaque}");
+        assert!(transparent > 2500, "фон короны вырезан не полностью: {transparent}");
     }
 }

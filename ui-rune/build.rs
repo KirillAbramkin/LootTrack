@@ -15,6 +15,7 @@ fn main() {
         ("GOLD", "assets/gold.png"),
         ("CARD", "assets/card.png"),
         ("TROPHY", "assets/trophy.png"),
+        ("HALL_CROWN", "assets/hall_crown.png"),
         ("ITEMS", "assets/items.png"),
         ("EXP", "assets/exp.png"),
         ("GEAR", "assets/gear.png"),

@@ -3679,7 +3679,7 @@ fn profiles_modal(s: &State) -> El {
         .child(card)
 }
 
-/// «Зал славы»: ники поддержавших (хронологически, без топа/сумм/дат) + футер.
+/// «Зал славы»: ники поддержавших (хронологически, без топа/сумм/дат) с иконкой короны.
 fn hall_of_fame_view() -> El {
     let list = crate::supporters::list();
     let mut root = col().key("fame-section").w_full().gap(12.0);
@@ -3697,7 +3697,7 @@ fn hall_of_fame_view() -> El {
                 .padding(8.0)
                 .radius(8.0)
                 .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
-                .child(el().w(24.0).h(24.0).pixels(crate::assets::trophy()))
+                .child(el().w(29.0).h(24.0).pixels(crate::assets::hall_crown()))
                 .child(text(nick.clone()).font(SECTION).color(TEXT)),
         );
     }
@@ -3718,10 +3718,6 @@ fn hall_of_fame_view() -> El {
                 .font(BODY)
                 .color(DIM),
             list_col,
-            text("Хочешь оказаться здесь? Письмо с любой мелочью на игровую почту: Феникс — Гаубица · Гелиос — ActiveBaby")
-                .font(SECTION)
-                .color(DIM)
-                .wrap(),
         ],
     ));
     root
