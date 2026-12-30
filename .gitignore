@@ -23,9 +23,7 @@ __pycache__/
 .idea/
 .vscode/
 
-# Внешние бинарники, звуки и рабочие скриншоты (не входят в репозиторий)
-/Tesseract-OCR/
-/sounds/
+# Рабочие скриншоты (Tesseract-OCR и sounds лежат в приватном репозитории)
 /screenshots/
 ui-rune/--scene
 
