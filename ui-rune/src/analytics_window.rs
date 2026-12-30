@@ -13,18 +13,19 @@ use crate::hud::{self, State};
 
 // Палитра встроенной аналитики в стиле OpenCode: нейтральные поверхности,
 // белый акцент, без «стеклянных» градиентов.
-const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.045 };
-const TEXT: Color = Color { r: 0.925, g: 0.925, b: 0.935, a: 1.0 };
-const DIM: Color = Color { r: 0.545, g: 0.545, b: 0.575, a: 1.0 };
-const GOLD: Color = Color { r: 0.949, g: 0.949, b: 0.957, a: 1.0 };
-const DANGER: Color = Color { r: 0.89, g: 0.33, b: 0.30, a: 1.0 };
+const CARD: Color = Color { r: 0.0080, g: 0.0110, b: 0.0176, a: 1.0 };
+const CARD_HI: Color = Color { r: 0.0130, g: 0.0185, b: 0.0319, a: 1.0 };
+const TEXT: Color = Color { r: 0.8388, g: 0.8714, b: 0.9387, a: 1.0 };
+const DIM: Color = Color { r: 0.3140, g: 0.3613, b: 0.4508, a: 1.0 };
+const GOLD: Color = Color { r: 0.8879, g: 0.5776, b: 0.1070, a: 1.0 };
+const DANGER: Color = Color { r: 0.8550, g: 0.1470, b: 0.1221, a: 1.0 };
 const BTN_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 const TRACK: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 
-const TITLE: TextStyle = TextStyle::new(19.0, 700.0);
-const SECTION: TextStyle = TextStyle::new(12.0, 600.0);
-const BODY: TextStyle = TextStyle::new(14.0, 400.0);
-const BTN: TextStyle = TextStyle::new(13.0, 600.0);
+const TITLE: TextStyle = TextStyle::new(22.0, 700.0);
+const SECTION: TextStyle = TextStyle::new(11.0, 700.0);
+const BODY: TextStyle = TextStyle::new(13.5, 400.0);
+const BTN: TextStyle = TextStyle::new(12.5, 600.0);
 
 /// Строка таблицы сессий во вкладке «Аналитика».
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -647,23 +648,30 @@ fn panel_card(key: &str, title: &str, children: Vec<El>) -> El {
 }
 
 fn btn(key: &str, label: &str, color: Color) -> El {
+    let accent = color == GOLD;
+    let (fill, hover, border) = if accent {
+        (Color { r: 0.8879, g: 0.5776, b: 0.1070, a: 0.14 }, Color { r: 0.8879, g: 0.5776, b: 0.1070, a: 0.14 }, Color { r: 0.8879, g: 0.5776, b: 0.1070, a: 0.42 })
+    } else {
+        (CARD, CARD_HI, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.14 })
+    };
     el()
         .key(key)
         .label(label)
         .help(label)
         .role("button")
         .focusable(true)
-        .h(38.0)
-        .padding(12.0)
-        .radius(10.0)
-        .fill(CARD)
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
-        .hover(BTN_HOVER)
+        .h(34.0)
+        .padding(11.0)
+        .radius(9.0)
+        .fill(fill)
+        .border_gradient(1.0, border, border)
+        .hover_fill(hover)
+        .items_center()
         .child(text(label.to_string()).font(BTN).color(color))
 }
 
 fn small_btn(key: &str, label: &str, color: Color) -> El {
-    btn(key, label, color).h(32.0).padding(10.0)
+    btn(key, label, color).h(30.0).padding(9.0).radius(8.0)
 }
 
 /// Кнопка фиксированной ширины с обрезкой длинной подписи и полной подсказкой

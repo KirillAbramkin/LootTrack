@@ -19,22 +19,39 @@ use crate::theme::Theme;
 pub const WIDTH: f32 = 1160.0;
 pub const HEIGHT: f32 = 780.0;
 
-// Палитра панели в стиле OpenCode: тёмный плоский фон, нейтральные поверхности,
-// белый акцент, без «стеклянных» градиентов.
-const BG: Color = Color { r: 0.071, g: 0.071, b: 0.078, a: 1.0 };
-const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.045 };
-const TEXT: Color = Color { r: 0.925, g: 0.925, b: 0.935, a: 1.0 };
-const DIM: Color = Color { r: 0.545, g: 0.545, b: 0.575, a: 1.0 };
-const GOLD: Color = Color { r: 0.949, g: 0.949, b: 0.957, a: 1.0 };
-const OK: Color = Color { r: 0.32, g: 0.76, b: 0.50, a: 1.0 };
-const DANGER: Color = Color { r: 0.89, g: 0.33, b: 0.30, a: 1.0 };
-const WARN: Color = Color { r: 0.85, g: 0.65, b: 0.26, a: 1.0 };
+// Палитра нового UI (значения — линейный sRGB, как требует Rune Color):
+// фон #0E1014, сайдбар #12151B, карточки #161B24, золото #F2C85C.
+const BG: Color = Color { r: 0.0044, g: 0.0052, b: 0.0070, a: 1.0 };
+const SIDEBAR: Color = Color { r: 0.0060, g: 0.0075, b: 0.0110, a: 1.0 };
+const CARD: Color = Color { r: 0.0080, g: 0.0110, b: 0.0176, a: 1.0 };
+const CARD_HI: Color = Color { r: 0.0130, g: 0.0185, b: 0.0319, a: 1.0 };
+const INPUT: Color = Color { r: 0.0037, g: 0.0048, b: 0.0070, a: 1.0 };
+const BORDER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 };
+const BORDER_STRONG: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.14 };
+const TEXT: Color = Color { r: 0.8388, g: 0.8714, b: 0.9387, a: 1.0 };
+const DIM: Color = Color { r: 0.3140, g: 0.3613, b: 0.4508, a: 1.0 };
+const FAINT: Color = Color { r: 0.1470, g: 0.1812, b: 0.2462, a: 1.0 };
+const GOLD: Color = Color { r: 0.8879, g: 0.5776, b: 0.1070, a: 1.0 };
+const GOLD_HOVER: Color = Color { r: 1.0, g: 0.6867, b: 0.1845, a: 1.0 };
+const GOLD_SOFT: Color = Color { r: 0.8879, g: 0.5776, b: 0.1070, a: 0.14 };
+const GOLD_BORDER: Color = Color { r: 0.8879, g: 0.5776, b: 0.1070, a: 0.42 };
+const GOLD_DARK: Color = Color { r: 0.0075, g: 0.0065, b: 0.0037, a: 1.0 };
+const OK: Color = Color { r: 0.1070, g: 0.6308, b: 0.2705, a: 1.0 };
+const OK_SOFT: Color = Color { r: 0.1070, g: 0.6308, b: 0.2705, a: 0.14 };
+const OK_BORDER: Color = Color { r: 0.1070, g: 0.6308, b: 0.2705, a: 0.5 };
+const DANGER: Color = Color { r: 0.8550, g: 0.1470, b: 0.1221, a: 1.0 };
+const DANGER_SOFT: Color = Color { r: 0.8550, g: 0.1470, b: 0.1221, a: 0.14 };
+const WARN: Color = Color { r: 0.7454, g: 0.3712, b: 0.0423, a: 1.0 };
+const WARN_SOFT: Color = Color { r: 0.7454, g: 0.3712, b: 0.0423, a: 0.14 };
+const BLUE: Color = Color { r: 0.1878, g: 0.4072, b: 0.9560, a: 1.0 };
+const BLUE_SOFT: Color = Color { r: 0.1878, g: 0.4072, b: 0.9560, a: 0.14 };
 const BTN_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 
-const TITLE: TextStyle = TextStyle::new(19.0, 700.0);
-const SECTION: TextStyle = TextStyle::new(12.0, 600.0);
-const BODY: TextStyle = TextStyle::new(14.0, 400.0);
-const BTN: TextStyle = TextStyle::new(13.0, 600.0);
+const TITLE: TextStyle = TextStyle::new(22.0, 700.0);
+const SECTION: TextStyle = TextStyle::new(11.0, 700.0);
+const BODY: TextStyle = TextStyle::new(13.5, 400.0);
+const BTN: TextStyle = TextStyle::new(12.5, 600.0);
+const SMALL: TextStyle = TextStyle::new(12.0, 400.0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
@@ -82,28 +99,47 @@ impl Section {
     }
 }
 
-/// Вкладка раздела «Настройки».
+/// Вкладка раздела «Настройки» (новый UI: категории вместо «Основные/Расширенные»).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SettingsTab {
     #[default]
-    Basic,
-    Advanced,
+    General,
+    Capture,
+    Alerts,
+    Trophies,
+    Profiles,
+    Service,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 2] = [SettingsTab::Basic, SettingsTab::Advanced];
+    pub const ALL: [SettingsTab; 6] = [
+        SettingsTab::General,
+        SettingsTab::Capture,
+        SettingsTab::Alerts,
+        SettingsTab::Trophies,
+        SettingsTab::Profiles,
+        SettingsTab::Service,
+    ];
 
     pub fn key(self) -> &'static str {
         match self {
-            SettingsTab::Basic => "basic",
-            SettingsTab::Advanced => "advanced",
+            SettingsTab::General => "general",
+            SettingsTab::Capture => "capture",
+            SettingsTab::Alerts => "alerts",
+            SettingsTab::Trophies => "trophies",
+            SettingsTab::Profiles => "profiles",
+            SettingsTab::Service => "service",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            SettingsTab::Basic => "Основные",
-            SettingsTab::Advanced => "Расширенные",
+            SettingsTab::General => "Общее",
+            SettingsTab::Capture => "Захват и OCR",
+            SettingsTab::Alerts => "Оповещения",
+            SettingsTab::Trophies => "Трофеи и цены",
+            SettingsTab::Profiles => "Профили",
+            SettingsTab::Service => "Сервис",
         }
     }
 }
@@ -927,7 +963,7 @@ pub fn select(s: &mut crate::hud::State, section: Section) {
     s.panel.profiles_open = false;
     s.panel.profile_rename = None;
     if section == Section::Settings {
-        s.panel.settings_tab = SettingsTab::Basic;
+        s.panel.settings_tab = SettingsTab::General;
     }
     match section {
         Section::Prices => {
@@ -1303,7 +1339,7 @@ fn apply_regions(p: &mut PanelState, data: &Value) {
     if should_auto_start_wizard(p.has_chat, p.has_location, p.wizard_done, p.wizard_step) {
         // Областей нет — ведём пользователя по шагам, но не блокируем игру.
         p.wizard_step = 1;
-        p.settings_tab = SettingsTab::Basic;
+        p.settings_tab = SettingsTab::General;
         p.section = Section::Settings;
         crate::open_panel();
     }
@@ -1703,18 +1739,25 @@ fn apply_hud_theme(s: &mut State, theme: Theme) {
 }
 
 fn btn(key: &str, label: &str, color: Color) -> El {
+    let accent = color == GOLD;
+    let (fill, hover, border) = if accent {
+        (GOLD_SOFT, GOLD_SOFT, GOLD_BORDER)
+    } else {
+        (CARD, CARD_HI, BORDER_STRONG)
+    };
     el()
         .key(key)
         .label(label)
         .help(label)
         .role("button")
         .focusable(true)
-        .h(38.0)
-        .padding(12.0)
-        .radius(10.0)
-        .fill(CARD)
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.12 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
-        .hover(BTN_HOVER)
+        .h(34.0)
+        .padding(11.0)
+        .radius(9.0)
+        .fill(fill)
+        .border_gradient(1.0, border, if accent { GOLD_BORDER } else { BORDER })
+        .hover_fill(hover)
+        .items_center()
         .child(text(label).font(BTN).color(color))
 }
 
@@ -1723,22 +1766,23 @@ fn field(key: &str, edit: &TextEdit, width: f32) -> El {
         .key(key)
         .single_line()
         .w(width)
-        .h(40.0)
-        .fill(CARD)
+        .h(36.0)
+        .fill(INPUT)
         .radius(8.0)
-        .padding(8.0)
+        .padding(9.0)
+        .border_gradient(1.0, BORDER, BORDER)
 }
 
 type State = crate::hud::State;
 
 fn section_title(title: &str) -> El {
-    text(title.to_string()).font(SECTION).color(DIM)
+    text(title.to_string()).font(SECTION).color(FAINT)
 }
 
 fn empty_state(message: &str) -> El {
     col()
         .w_full()
-        .padding(14.0)
+        .padding(18.0)
         .items_center()
         .child(text(message.to_string()).font(BODY).color(DIM))
 }
@@ -1748,10 +1792,10 @@ fn panel_card(key: &str, title: &str, children: Vec<El>) -> El {
         .key(key)
         .w_full()
         .gap(12.0)
-        .padding(16.0)
-        .radius(12.0)
+        .padding(18.0)
+        .radius(14.0)
         .fill(CARD)
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
+        .border_gradient(1.0, BORDER, BORDER)
         .child(section_title(title));
     for child in children {
         card.push_child(child);
@@ -1761,9 +1805,9 @@ fn panel_card(key: &str, title: &str, children: Vec<El>) -> El {
 
 /// Шапка таблицы: `None` — колонка растягивается, `Some(w)` — фиксированная ширина.
 fn table_header(key: &str, cells: Vec<(&str, Option<f32>)>) -> El {
-    let mut header = row().key(key).w_full().gap(8.0).padding(6.0);
+    let mut header = row().key(key).w_full().gap(8.0).padding(8.0);
     for (label, width) in cells {
-        let cell = text(label.to_string()).font(SECTION).color(DIM);
+        let cell = text(label.to_string()).font(SECTION).color(FAINT);
         header.push_child(match width {
             Some(w) => cell.w(w).justify_end(),
             None => cell.grow(1.0),
@@ -1773,7 +1817,7 @@ fn table_header(key: &str, cells: Vec<(&str, Option<f32>)>) -> El {
 }
 
 fn small_btn(key: &str, label: &str, color: Color) -> El {
-    btn(key, label, color).h(32.0).padding(10.0)
+    btn(key, label, color).h(30.0).padding(9.0).radius(8.0)
 }
 
 /// Выбор неизвестного трофея: цель по умолчанию и запрос подсказок похожих
@@ -2755,7 +2799,7 @@ fn update_modal(s: &State) -> El {
         .gap(8.0)
         .padding(14.0)
         .radius(10.0)
-        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+        .fill(CARD_HI)
         .border_gradient(
             1.0,
             Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
@@ -3359,7 +3403,7 @@ fn picker_modal(s: &State) -> El {
         .gap(8.0)
         .padding(12.0)
         .radius(10.0)
-        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+        .fill(CARD_HI)
         .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
         .child(
             row()
@@ -3443,7 +3487,7 @@ fn wizard_area_row(
         .gap(10.0)
         .padding(10.0)
         .radius(8.0)
-        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+        .fill(CARD_HI)
         .child(text(title.to_string()).font(SECTION).color(TEXT).w(150.0))
         .child(text(hint.to_string()).font(SECTION).color(DIM))
         .child(el().grow(1.0))
@@ -3473,7 +3517,7 @@ fn wizard_check_row(key: &str, title: &str, has_region: bool, check_done: bool, 
         .gap(10.0)
         .padding(10.0)
         .radius(8.0)
-        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+        .fill(CARD_HI)
         .child(text(title.to_string()).font(SECTION).color(TEXT).w(120.0))
         .child(text(status).font(SECTION).color(color).grow(1.0).wrap())
 }
@@ -3520,7 +3564,7 @@ fn wizard_screen(s: &State) -> El {
                     .gap(10.0)
                     .padding(10.0)
                     .radius(8.0)
-                    .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+                    .fill(CARD_HI)
                     .child(text(status).font(BODY).color(if found { OK } else { DANGER })),
             );
             if found && !p.window_label.is_empty() {
@@ -3765,7 +3809,7 @@ fn wizard_screen(s: &State) -> El {
                             |s: &mut State| {
                                 finish_wizard(s);
                                 s.panel.section = Section::Settings;
-                                s.panel.settings_tab = SettingsTab::Basic;
+                                s.panel.settings_tab = SettingsTab::General;
                                 s.panel.status = "настройка завершена".to_string();
                             },
                         ),
@@ -4085,7 +4129,7 @@ fn profiles_modal(s: &State) -> El {
         .gap(10.0)
         .padding(14.0)
         .radius(10.0)
-        .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+        .fill(CARD_HI)
         .border_gradient(
             1.0,
             Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
@@ -4158,7 +4202,7 @@ fn hall_of_fame_view() -> El {
                 .gap(10.0)
                 .padding(8.0)
                 .radius(8.0)
-                .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+                .fill(CARD_HI)
                 .child(el().w(29.0).h(24.0).pixels(crate::assets::hall_crown()))
                 .child(text("Здесь могли быть ВЫ").font(BODY).color(TEXT))],
         ));
@@ -4173,7 +4217,7 @@ fn hall_of_fame_view() -> El {
             .gap(10.0)
             .padding(8.0)
             .radius(8.0)
-            .fill(Color { r: 0.13, g: 0.13, b: 0.14, a: 1.0 })
+            .fill(CARD_HI)
             .child(el().w(29.0).h(24.0).pixels(crate::assets::hall_crown()))
             .child(text(nick.clone()).font(SECTION).color(TEXT));
         let note = crate::supporters::note_for(nick);
@@ -4871,23 +4915,46 @@ fn settings_view(s: &State) -> El {
             )],
     );
 
-    let mut tabs = row().key("settings-tabs").w_full().gap(6.0);
+    let mut tabs = row()
+        .key("settings-tabs")
+        .gap(4.0)
+        .padding(4.0)
+        .radius(10.0)
+        .fill(INPUT)
+        .border_gradient(1.0, BORDER, BORDER)
+        .items_center();
     for tab in SettingsTab::ALL {
         let active = p.settings_tab == tab;
         let hint = match tab {
-            SettingsTab::Basic => "Основные: интерфейс, тема, захват, опыт, карты, звук",
-            SettingsTab::Advanced => "Расширенные: OCR, сессии и поиск, эффект дропа, сервис",
+            SettingsTab::General => "Общее: интерфейс, тема HUD, опыт и убийства, горячие клавиши",
+            SettingsTab::Capture => "Захват и OCR: области, справочник ников, обработка чата и OCR",
+            SettingsTab::Alerts => "Оповещения: пороги, звук, эффект дропа",
+            SettingsTab::Trophies => "Трофеи и цены: карты, мирные локации",
+            SettingsTab::Profiles => "Профили серверов",
+            SettingsTab::Service => "Сервис: сессии и поиск, папка данных, сброс",
         };
-        tabs.push_child(
-            btn(&format!("settings-tab-{}", tab.key()), tab.label(), if active { GOLD } else { DIM })
-                .help(hint)
-                .on_press(move |s: &mut State| {
-                    s.panel.settings_tab = tab;
-                }),
-        );
+        let mut tab_btn = el()
+            .key(format!("settings-tab-{}", tab.key()))
+            .label(tab.label())
+            .help(hint)
+            .role("button")
+            .focusable(true)
+            .h(30.0)
+            .padding(10.0)
+            .radius(7.0)
+            .fill(if active { CARD_HI } else { INPUT })
+            .hover_fill(if active { CARD_HI } else { CARD })
+            .items_center()
+            .child(text(tab.label()).font(BTN).color(if active { GOLD } else { DIM }));
+        if active {
+            tab_btn = tab_btn.border_gradient(1.0, GOLD_BORDER, GOLD_BORDER);
+        }
+        tabs.push_child(tab_btn.on_press(move |s: &mut State| {
+            s.panel.settings_tab = tab;
+        }));
     }
 
-    let mut root = col().key("settings-section").gap(8.0);
+    let mut root = col().key("settings-section").w_full().gap(12.0);
     if p.wizard_step == 0 && !p.regions_text.is_empty() && (!p.has_chat || !p.has_location) {
         root.push_child(
             row()
@@ -4897,7 +4964,7 @@ fn settings_view(s: &State) -> El {
                 .gap(10.0)
                 .padding(12.0)
                 .radius(8.0)
-                .fill(Color { r: 0.16, g: 0.13, b: 0.08, a: 1.0 })
+                .fill(WARN_SOFT)
                 .border_gradient(1.0, WARN, WARN)
                 .child(
                     text("Области не заданы — без чата и локации подсчёт не работает.")
@@ -4968,49 +5035,58 @@ fn settings_view(s: &State) -> El {
                     }),
             )
             .child(
-                text("Изменения применяются целиком — с обеих вкладок")
-                    .font(SECTION)
-                    .color(DIM),
+                text("Изменения применяются целиком — со всех вкладок")
+                    .font(SMALL)
+                    .color(FAINT),
             ),
     );
+    let factory_reset_card = panel_card(
+        "card-factory-reset",
+        "СБРОС",
+        vec![
+            text("Настройки и области захвата вернутся к заводским, снова откроется мастер первого запуска. База цен, сессии и аналитика сохранятся.")
+                .font(SECTION)
+                .color(DIM),
+            row().gap(10.0).child(
+                btn("settings-reset", "Заводские настройки", DANGER)
+                    .help("Сбросить настройки и области захвата к заводским (с подтверждением)")
+                    .on_press(|s: &mut State| {
+                        s.panel.confirm = Some(Confirm {
+                            question: "Сбросить настройки и области захвата до заводских? База цен, сессии и аналитика сохранятся.".to_string(),
+                            action: ConfirmAction::ResetSettings,
+                        });
+                    }),
+            ),
+        ],
+    );
     match p.settings_tab {
-        SettingsTab::Basic => {
-            root.push_child(profiles_card(s));
+        SettingsTab::General => {
             root.push_child(scale_card);
             root.push_child(theme_card);
             root.push_child(exp_card);
-            root.push_child(regions_card);
-            root.push_child(character_nicknames_card(p));
-            root.push_child(cards_card);
-            root.push_child(settings_card("card-tiers", "СРАБАТЫВАНИЯ (ПОРОГ · ЗВУК)", tier_card_rows));
-            root.push_child(sound_card);
             root.push_child(hotkeys_card(p));
         }
-        SettingsTab::Advanced => {
+        SettingsTab::Capture => {
+            root.push_child(regions_card);
+            root.push_child(character_nicknames_card(p));
             root.push_child(ocr_card);
-            root.push_child(excluded_card(s));
-            root.push_child(session_card);
+        }
+        SettingsTab::Alerts => {
+            root.push_child(settings_card("card-tiers", "СРАБАТЫВАНИЯ (ПОРОГ · ЗВУК)", tier_card_rows));
+            root.push_child(sound_card);
             root.push_child(fx_card);
+        }
+        SettingsTab::Trophies => {
+            root.push_child(cards_card);
+            root.push_child(excluded_card(s));
+        }
+        SettingsTab::Profiles => {
+            root.push_child(profiles_card(s));
+        }
+        SettingsTab::Service => {
+            root.push_child(session_card);
             root.push_child(service_card);
-            root.push_child(panel_card(
-                "card-factory-reset",
-                "СБРОС",
-                vec![
-                    text("Настройки и области захвата вернутся к заводским, снова откроется мастер первого запуска. База цен, сессии и аналитика сохранятся.")
-                        .font(SECTION)
-                        .color(DIM),
-                    row().gap(10.0).child(
-                        btn("settings-reset", "Заводские настройки", DANGER)
-                            .help("Сбросить настройки и области захвата к заводским (с подтверждением)")
-                            .on_press(|s: &mut State| {
-                                s.panel.confirm = Some(Confirm {
-                                    question: "Сбросить настройки и области захвата до заводских? База цен, сессии и аналитика сохранятся.".to_string(),
-                                    action: ConfirmAction::ResetSettings,
-                                });
-                            }),
-                    ),
-                ],
-            ));
+            root.push_child(factory_reset_card);
         }
     }
     root
@@ -5033,12 +5109,8 @@ fn update_banner(s: &State) -> Option<El> {
         .items_center()
         .padding(10.0)
         .radius(8.0)
-        .fill(Color { r: 0.32, g: 0.76, b: 0.50, a: 0.14 })
-        .border_gradient(
-            1.0,
-            Color { r: 0.32, g: 0.76, b: 0.50, a: 0.55 },
-            Color { r: 0.32, g: 0.76, b: 0.50, a: 0.25 },
-        )
+        .fill(OK_SOFT)
+        .border_gradient(1.0, OK_BORDER, OK_SOFT)
         .child(
             text(format!(
                 "Доступно обновление {} (сейчас {})",
@@ -5079,76 +5151,156 @@ fn nav_sections() -> Vec<Section> {
     sections
 }
 
-/// Полное окно панели: заголовок, навигация, статус, раздел, модалка.
+/// Группы разделов в боковом меню нового UI.
+fn nav_groups() -> Vec<(&'static str, Vec<Section>)> {
+    vec![
+        ("ФАРМ", vec![Section::Session, Section::History, Section::Analytics]),
+        ("ТРОФЕИ", vec![Section::Unknown, Section::Prices, Section::HallOfFame]),
+        ("ПРОЧЕЕ", vec![Section::Settings, Section::Info]),
+    ]
+}
+
+fn section_subtitle(section: Section) -> &'static str {
+    match section {
+        Section::Unknown => "Предметы без цены — привязка и синонимы",
+        Section::Prices => "База цен на трофеи и карты",
+        Section::History => "Сохранённые сегменты по локациям",
+        Section::Session => "Текущая сессия: все локации с запуска",
+        Section::Analytics => "Динамика по дням, локациям и монстрам",
+        Section::HallOfFame => "Те, кто поддержал проект",
+        Section::Settings => "Интерфейс, захват, оповещения и сервис",
+        Section::Info => "О программе и обновления",
+    }
+}
+
+fn nav_item(section: Section, active: Section) -> El {
+    let is_active = section == active;
+    let mut r = row()
+        .key(format!("nav-{}", section.label()))
+        .label(section.label())
+        .help(format!("Открыть раздел «{}»", section.label()))
+        .role("button")
+        .focusable(true)
+        .w_full()
+        .h(34.0)
+        .gap(10.0)
+        .padding(10.0)
+        .radius(9.0)
+        .items_center()
+        .fill(if is_active { GOLD_SOFT } else { SIDEBAR })
+        .hover_fill(if is_active { GOLD_SOFT } else { CARD })
+        .child(
+            row()
+                .w(6.0)
+                .h(6.0)
+                .radius(3.0)
+                .fill(if is_active { GOLD } else { FAINT }),
+        )
+        .child(
+            text(section.label())
+                .font(BTN)
+                .color(if is_active { TEXT } else { DIM }),
+        );
+    if is_active {
+        r = r.border_gradient(1.0, GOLD_BORDER, GOLD_BORDER);
+    }
+    r.on_press(move |s: &mut State| select(s, section))
+}
+
+/// Боковое меню: бренд, группы разделов, подпись внизу.
+fn panel_sidebar(s: &State, wizard_active: bool) -> El {
+    let p = &s.panel;
+    let mut sb = col()
+        .key("panel-sidebar")
+        .w(220.0)
+        .h_full()
+        .gap(8.0)
+        .padding(14.0)
+        .fill(SIDEBAR);
+    sb = sb.child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .items_center()
+            .padding(4.0)
+            .child(
+                row()
+                    .w(34.0)
+                    .h(34.0)
+                    .radius(10.0)
+                    .fill(GOLD)
+                    .items_center()
+                    .justify_center()
+                    .child(text("L").font(TITLE).color(GOLD_DARK)),
+            )
+            .child(
+                col()
+                    .gap(1.0)
+                    .child(text("LOOTTRACK").font(BTN).color(TEXT))
+                    .child(text("НОВЫЙ UI").font(SECTION).color(GOLD)),
+            ),
+    );
+    sb = sb.child(row().w_full().h(1.0).fill(BORDER));
+    if !wizard_active {
+        for (title, sections) in nav_groups() {
+            let mut group = col()
+                .w_full()
+                .gap(4.0)
+                .child(text(title).font(SECTION).color(FAINT).padding(4.0).w_full());
+            for section in sections {
+                group = group.child(nav_item(section, p.section));
+            }
+            sb = sb.child(group);
+        }
+    }
+    sb = sb.child(el().grow(1.0));
+    sb = sb.child(row().w_full().h(1.0).fill(BORDER));
+    sb = sb.child(
+        text(if wizard_active { "мастер настройки" } else { "LootTrack · ветка ui-redesign" })
+            .font(SMALL)
+            .color(FAINT),
+    );
+    sb
+}
+
+/// Полное окно панели: боковое меню, шапка раздела, статус, контент, модалки.
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(s.scale);
     let p = &s.panel;
-    let nav = nav_sections()
-        .into_iter()
-        .map(|section| {
-            let active = p.section == section;
-            btn(
-                &format!("nav-{}", section.label()),
-                section.label(),
-                if active { GOLD } else { DIM },
-            )
-            .help(format!("Открыть раздел «{}»", section.label()))
-            .on_press(move |s: &mut State| {
-                select(s, section);
-            })
-        })
-        .collect::<Vec<_>>();
-
     let status_color = if p.error.is_empty() { DIM } else { DANGER };
     let status_text = if p.error.is_empty() { p.status.clone() } else { p.error.clone() };
     let wizard_active = p.wizard_step > 0 && !p.wizard_done;
 
-    let mut root = col()
-        .key("panel-root")
+    let mut header = row()
+        .key("panel-header")
         .w_full()
-        .h_full()
+        .h(72.0)
         .padding(20.0)
-        .gap(14.0)
-        .radius(14.0)
-        .fill(BG)
-        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 })
-        .on_drag(|_: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::drag_panel(*d))
-        .child(
-            row()
-                .key("panel-header")
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(text("LOOTTRACK").font(TITLE).color(GOLD))
-                .child(el().grow(1.0))
-                .child(
-                    text(if status_text.is_empty() {
-                        if wizard_active { "первый запуск" } else { "панель" }
-                    } else {
-                        &status_text
-                    })
-                    .font(SECTION)
-                    .color(status_color),
-                )
-                .child(
-                    btn("panel-close", "×", DIM)
-                        .help("Закрыть панель")
-                        .on_press(|_: &mut State, tx: &mut Tx| {
-                            tx.close_window();
-                        }),
-                ),
+        .items_center()
+        .gap(12.0);
+    if wizard_active {
+        header = header
+            .child(text("LOOTTRACK").font(TITLE).color(GOLD))
+            .child(text("первый запуск").font(SMALL).color(DIM));
+    } else {
+        header = header.child(
+            col()
+                .gap(2.0)
+                .child(text(p.section.label()).font(TITLE).color(TEXT))
+                .child(text(section_subtitle(p.section)).font(SMALL).color(DIM)),
         );
-    if !wizard_active {
-        let mut nav_row = row().key("panel-nav").gap(10.0).w_full();
-        for button in nav {
-            nav_row.push_child(button);
-        }
-        root.push_child(nav_row);
-
-        if let Some(banner) = update_banner(s) {
-            root.push_child(banner);
-        }
     }
+    header = header.child(el().grow(1.0));
+    if !status_text.is_empty() {
+        header = header.child(text(status_text).font(SMALL).color(status_color));
+    }
+    header = header.child(
+        btn("panel-close", "×", DIM)
+            .help("Закрыть панель")
+            .on_press(|_: &mut State, tx: &mut Tx| {
+                tx.close_window();
+            }),
+    );
 
     let content = if wizard_active {
         wizard_screen(s)
@@ -5171,10 +5323,40 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(8.0)
+        .padding(20.0)
+        .gap(12.0)
         .scroll(ScrollSpec { stick_bottom: false });
+    if !wizard_active {
+        if let Some(banner) = update_banner(s) {
+            body.push_child(banner);
+        }
+    }
     body.push_child(content);
-    root.push_child(body);
+
+    let content_col = col()
+        .key("panel-content")
+        .w_full()
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .child(header)
+        .child(row().w_full().h(1.0).fill(BORDER))
+        .child(body);
+
+    let mut root = row()
+        .key("panel-root")
+        .w_full()
+        .h_full()
+        .radius(14.0)
+        .fill(BG)
+        .border_gradient(1.0, BORDER, BORDER)
+        .on_drag(|_: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::drag_panel(*d));
+    if !wizard_active {
+        root = root
+            .child(panel_sidebar(s, false))
+            .child(row().w(1.0).h_full().fill(BORDER));
+    }
+    root = root.child(content_col);
     // Подтверждение — фиксированное внизу, а не в прокручиваемом списке.
     if let Some(confirm) = &p.confirm {
         root.push_child(
@@ -5182,13 +5364,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .key("confirm-card")
                 .gap(8.0)
                 .padding(12.0)
-                .radius(8.0)
-                .fill(Color { r: 0.15, g: 0.15, b: 0.16, a: 1.0 })
-                .border_gradient(
-                    1.0,
-                    Color { r: 1.0, g: 1.0, b: 1.0, a: 12.0 / 255.0 },
-                    Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 },
-                )
+                .radius(10.0)
+                .fill(CARD_HI)
+                .border_gradient(1.0, BORDER_STRONG, BORDER)
                 .child(text(confirm.question.clone()).font(BODY).color(TEXT))
                 .child(
                     row()
@@ -6315,11 +6493,11 @@ mod tests {
         let settings_pos = nav.iter().position(|s| *s == Section::Settings).unwrap();
         assert_eq!(nav.get(settings_pos + 1), Some(&Section::Info));
         s.panel.section = Section::Settings;
-        s.panel.settings_tab = SettingsTab::Basic;
+        s.panel.settings_tab = SettingsTab::General;
         assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
         select(&mut s, Section::Info);
         assert_eq!(s.panel.section, Section::Info);
-        assert_eq!(s.panel.settings_tab, SettingsTab::Basic);
+        assert_eq!(s.panel.settings_tab, SettingsTab::General);
     }
 
     #[test]
@@ -6363,7 +6541,7 @@ mod tests {
         assert_eq!(update_modal(&s).key_ref(), Some("update-overlay"));
         assert_eq!(update_card(&s).key_ref(), Some("card-update"));
         s.panel.section = Section::Settings;
-        s.panel.settings_tab = SettingsTab::Basic;
+        s.panel.settings_tab = SettingsTab::General;
         assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
     }
 
@@ -6416,18 +6594,36 @@ mod tests {
 
         let mut st = state();
         st.panel.section = Section::Settings;
-        st.panel.settings_tab = SettingsTab::Basic;
+        st.panel.settings_tab = SettingsTab::General;
         assert_eq!(settings_view(&st).key_ref(), Some("settings-section"));
     }
 
     #[test]
-    fn settings_tabs_and_views_build_for_both_tabs_with_and_without_wizard() {
-        assert_eq!(SettingsTab::default(), SettingsTab::Basic);
-        assert_eq!(SettingsTab::ALL, [SettingsTab::Basic, SettingsTab::Advanced]);
-        assert_eq!(SettingsTab::Basic.label(), "Основные");
-        assert_eq!(SettingsTab::Advanced.label(), "Расширенные");
-        assert_eq!(SettingsTab::Basic.key(), "basic");
-        assert_eq!(SettingsTab::Advanced.key(), "advanced");
+    fn settings_tabs_and_views_build_for_all_tabs_with_and_without_wizard() {
+        assert_eq!(SettingsTab::default(), SettingsTab::General);
+        assert_eq!(
+            SettingsTab::ALL,
+            [
+                SettingsTab::General,
+                SettingsTab::Capture,
+                SettingsTab::Alerts,
+                SettingsTab::Trophies,
+                SettingsTab::Profiles,
+                SettingsTab::Service,
+            ]
+        );
+        assert_eq!(SettingsTab::General.label(), "Общее");
+        assert_eq!(SettingsTab::Capture.label(), "Захват и OCR");
+        assert_eq!(SettingsTab::Alerts.label(), "Оповещения");
+        assert_eq!(SettingsTab::Trophies.label(), "Трофеи и цены");
+        assert_eq!(SettingsTab::Profiles.label(), "Профили");
+        assert_eq!(SettingsTab::Service.label(), "Сервис");
+        assert_eq!(SettingsTab::General.key(), "general");
+        assert_eq!(SettingsTab::Capture.key(), "capture");
+        assert_eq!(SettingsTab::Alerts.key(), "alerts");
+        assert_eq!(SettingsTab::Trophies.key(), "trophies");
+        assert_eq!(SettingsTab::Profiles.key(), "profiles");
+        assert_eq!(SettingsTab::Service.key(), "service");
 
         let mut s = state();
         s.panel.section = Section::Settings;
@@ -6440,18 +6636,18 @@ mod tests {
                 assert_eq!(root.key_ref(), Some("settings-section"), "{tab:?} wizard={wizard_step}");
             }
         }
-        // Выбор раздела «Настройки» сбрасывает вкладку на «Основные».
-        s.panel.settings_tab = SettingsTab::Advanced;
+        // Выбор раздела «Настройки» сбрасывает вкладку на «Общее».
+        s.panel.settings_tab = SettingsTab::Capture;
         s.panel.wizard_step = 0;
         select(&mut s, Section::Settings);
-        assert_eq!(s.panel.settings_tab, SettingsTab::Basic);
+        assert_eq!(s.panel.settings_tab, SettingsTab::General);
         assert_eq!(s.panel.section, Section::Settings);
     }
 
     #[test]
     fn settings_save_includes_all_fields_visible_on_either_tab() {
         let mut s = state();
-        s.panel.settings_tab = SettingsTab::Advanced;
+        s.panel.settings_tab = SettingsTab::Capture;
         s.panel.cfg_interval.text = "0.25".into();
         s.panel.cfg_autosave.text = "300".into();
         s.panel.cfg_force_ocr.text = "6".into();
@@ -6504,7 +6700,7 @@ mod tests {
         assert_eq!(v["cards"]["sign_price"], json!(50000));
 
         // И на «Основных» все поля, включая поля «Расширенных».
-        s.panel.settings_tab = SettingsTab::Basic;
+        s.panel.settings_tab = SettingsTab::General;
         s.panel.cfg_ocr_workers.text = "3".into();
         let payload = settings_save_values(&s.panel);
         assert_eq!(payload["values"]["engine"]["ocr_workers"], json!(3));
@@ -6759,7 +6955,7 @@ mod tests {
 
         // Вьюхи с профилями и слотами собираются без паники.
         s.panel.section = Section::Settings;
-        s.panel.settings_tab = SettingsTab::Basic;
+        s.panel.settings_tab = SettingsTab::General;
         s.panel.profiles = vec![
             ProfileRow { id: "base".into(), name: "Феникс".into(), active: true, base: true },
             ProfileRow { id: "p1".into(), name: "Gelius".into(), active: false, base: false },
@@ -6810,7 +7006,7 @@ mod tests {
         let view = hall_of_fame_view();
         assert_eq!(view.key_ref(), Some("fame-section"));
         s.panel.section = Section::Settings;
-        s.panel.settings_tab = SettingsTab::Basic;
+        s.panel.settings_tab = SettingsTab::General;
         s.panel.cfg_supporters_thanks = true;
         assert_eq!(settings_view(&s).key_ref(), Some("settings-section"));
         let payload = settings_save_values(&s.panel);

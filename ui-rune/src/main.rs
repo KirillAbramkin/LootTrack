@@ -1880,7 +1880,7 @@ fn settings_scene(s: &mut State) {
     demo(s);
     s.panel_preview = true;
     s.panel.section = panel::Section::Settings;
-    s.panel.settings_tab = panel::SettingsTab::Basic;
+    s.panel.settings_tab = panel::SettingsTab::General;
     s.panel.cfg_interval.text = "0.25".to_string();
     s.panel.cfg_autosave.text = "300".to_string();
     s.panel.cfg_force_ocr.text = "6".to_string();
@@ -1902,7 +1902,7 @@ fn settings_scene(s: &mut State) {
 
 fn settings_advanced_scene(s: &mut State) {
     settings_scene(s);
-    s.panel.settings_tab = panel::SettingsTab::Advanced;
+    s.panel.settings_tab = panel::SettingsTab::Capture;
     s.panel.cfg_volume.text = "80".to_string();
     s.panel.excluded_set = engine::store::DEFAULT_EXCLUDED_LOCATIONS
         .iter()
@@ -1992,7 +1992,7 @@ fn first_run_scene(s: &mut State) {
     demo(s);
     s.panel_preview = true;
     s.panel.section = panel::Section::Settings;
-    s.panel.settings_tab = panel::SettingsTab::Basic;
+    s.panel.settings_tab = panel::SettingsTab::General;
     s.panel.wizard_done = false;
     s.panel.wizard_step = 1;
     s.stats.window_found = true;
@@ -3156,9 +3156,9 @@ mod tests {
         settings_scene(&mut s);
         assert!(s.panel_preview);
         assert_eq!(s.panel.section, panel::Section::Settings);
-        assert_eq!(s.panel.settings_tab, panel::SettingsTab::Basic);
+        assert_eq!(s.panel.settings_tab, panel::SettingsTab::General);
         settings_advanced_scene(&mut s);
-        assert_eq!(s.panel.settings_tab, panel::SettingsTab::Advanced);
+        assert_eq!(s.panel.settings_tab, panel::SettingsTab::Capture);
         assert_eq!(s.panel.cfg_volume.text, "80");
         assert_eq!(s.panel.cfg_fx_threshold.text, "5000");
         // Сцены профилей и слотов.

@@ -917,7 +917,7 @@ pub fn spawn_periodic(handle: crate::AppHandle<State>) {
 /// Ручная проверка обновлений (кнопка в настройках / пункт трея).
 pub fn manual_check(s: &mut State) {
     s.panel.section = crate::panel::Section::Settings;
-    s.panel.settings_tab = crate::panel::SettingsTab::Basic;
+    s.panel.settings_tab = crate::panel::SettingsTab::General;
     if CHECK_BUSY.swap(true, Ordering::SeqCst) {
         // Уже идёт проверка — показываем статус и открываем карточку обновлений.
         s.update.phase = UpdatePhase::Checking;

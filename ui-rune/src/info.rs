@@ -39,13 +39,14 @@ pub const SUPPORT_FRIENDS: &str = "• расскажи о LootTrack друзь�
 pub const FAREWELL: &str = "Спасибо, что пользуешься LootTrack. Удачного фарма!";
 
 // Палитра в стиле панели (OpenCode): тёмный плоский фон, нейтральные карточки.
-const BG: Color = Color { r: 0.071, g: 0.071, b: 0.078, a: 1.0 };
-const CARD: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.045 };
-const TEXT: Color = Color { r: 0.925, g: 0.925, b: 0.935, a: 1.0 };
-const BODY_COLOR: Color = Color { r: 0.820, g: 0.820, b: 0.850, a: 1.0 };
-const DIM: Color = Color { r: 0.545, g: 0.545, b: 0.575, a: 1.0 };
-const ACCENT: Color = Color { r: 0.953, g: 0.850, b: 0.590, a: 1.0 };
-const SERVER_COLOR: Color = Color { r: 0.965, g: 0.900, b: 0.740, a: 1.0 };
+const BG: Color = Color { r: 0.0044, g: 0.0052, b: 0.0070, a: 1.0 };
+const CARD: Color = Color { r: 0.0080, g: 0.0110, b: 0.0176, a: 1.0 };
+const CARD_HI: Color = Color { r: 0.0130, g: 0.0185, b: 0.0319, a: 1.0 };
+const TEXT: Color = Color { r: 0.8388, g: 0.8714, b: 0.9387, a: 1.0 };
+const BODY_COLOR: Color = Color { r: 0.48, g: 0.52, b: 0.60, a: 1.0 };
+const DIM: Color = Color { r: 0.3140, g: 0.3613, b: 0.4508, a: 1.0 };
+const ACCENT: Color = Color { r: 0.8879, g: 0.5776, b: 0.1070, a: 1.0 };
+const SERVER_COLOR: Color = Color { r: 0.90, g: 0.66, b: 0.20, a: 1.0 };
 const BTN_HOVER: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.08 };
 
 const TITLE_FONT: TextStyle = TextStyle::new(19.0, 700.0);
@@ -71,16 +72,13 @@ fn btn(key: &str, label: &str, color: Color) -> El {
         .help(label)
         .role("button")
         .focusable(true)
-        .h(38.0)
-        .padding(12.0)
-        .radius(10.0)
+        .h(34.0)
+        .padding(11.0)
+        .radius(9.0)
         .fill(CARD)
-        .border_gradient(
-            1.0,
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.12 },
-            Color { r: 1.0, g: 1.0, b: 1.0, a: 0.10 },
-        )
-        .hover(BTN_HOVER)
+        .border_gradient(1.0, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }, Color { r: 1.0, g: 1.0, b: 1.0, a: 0.07 })
+        .hover_fill(CARD_HI)
+        .items_center()
         .child(text(label.to_string()).font(BTN_FONT).color(color))
 }
 
