@@ -7,7 +7,7 @@
 //! - вертикальный компакт 88×446.
 
 use rune::tok::TextStyle;
-use rune::{Color, Cx, El, Tx, col, el, row, text};
+use rune::{Color, El, Tx, col, el, row, text};
 
 use crate::assets;
 use crate::hud::{self, State};
@@ -125,6 +125,7 @@ fn info_mini_btn() -> El {
 /// variant: 0 = lg 172×34, 1 = sm 76×28 (компакт вертикальный).
 fn pause_btn(s: &State, variant: u8) -> El {
     let paused = s.stats.paused;
+    let town_only = s.stats.town_paused && !s.stats.manual_paused;
     let (w, h, tex, label, style, glyph_sz, gap) = match variant {
         0 => (
             172.0,
@@ -134,7 +135,7 @@ fn pause_btn(s: &State, variant: u8) -> El {
             } else {
                 assets::royal_btn_pause_red_lg()
             },
-            if paused { "Продолжить" } else { "Пауза" },
+            if town_only { "Пауза: город" } else if paused { "Продолжить" } else { "Пауза" },
             theme::royal_btn(),
             12.0,
             4.5,
@@ -147,7 +148,7 @@ fn pause_btn(s: &State, variant: u8) -> El {
             } else {
                 assets::royal_btn_pause_red_sm()
             },
-            if paused { "Играть" } else { "Пауза" },
+            if town_only { "Город" } else if paused { "Играть" } else { "Пауза" },
             theme::royal_btn_sm(),
             9.0,
             3.5,
@@ -175,7 +176,7 @@ fn pause_btn(s: &State, variant: u8) -> El {
                 .child(glyph)
                 .child(t(el2(label), style, R_BTN_TEXT)),
         );
-    hud::with_tip(base, label).on_press(|_: &mut State| crate::toggle_pause())
+    hud::with_tip(base, label).on_press(move |_: &mut State| { if !town_only { crate::toggle_pause(); } })
 }
 
 /// В Rune `text` принимает String/&str напрямую; хелпер для явного владения.
@@ -669,32 +670,8 @@ fn v_compact(s: &State) -> El {
     root
 }
 
-/// Логотип рисуется в отдельном прозрачном окне 128×128 поверх всего;
-/// его центр выставляется в левый верхний угол HUD (см. logo_loop).
-pub fn logo_window_view(s: &State, _cx: &mut Cx<State>) -> El {
-    let base = crate::logo_draw_size();
-    let k = if s.scale > 0.0 { s.scale } else { 1.0 };
-    let sz = (base * k).clamp(0.0, 128.0);
-    if sz <= 0.0 {
-        return el().key("logo-win").w_full().h_full().padding(0.0);
-    }
-    row()
-        .key("logo-win")
-        .w_full()
-        .h_full()
-        .padding(0.0)
-        .items_center()
-        .justify_center()
-        .child(el().w(sz).h(sz).pixels(assets::royal_logo()))
-}
-
 pub(crate) fn view(s: &State) -> El {
-    let (mut root, logo_sz) = if s.collapsed {
-        (v_compact(s), 40.0)
-    } else {
-        (v_normal(s), 72.0)
-    };
-    crate::set_logo_state(true, logo_sz);
+    let mut root = if s.collapsed { v_compact(s) } else { v_normal(s) };
     if s.confirm_reset {
         root.push_child(hud::reset_dialog(s.theme, s.collapsed));
     }

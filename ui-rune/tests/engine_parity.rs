@@ -569,7 +569,7 @@ fn portable_tesseract_ocr_works() {
     let fixture = load_fixture("ocr_expected.json");
     let chat = image::open(fixtures_dir().join("ocr_chat.png")).unwrap().to_rgb8();
     let loc = image::open(fixtures_dir().join("ocr_location.png")).unwrap().to_rgb8();
-    assert_eq!(json!(ocr.read_chat_lines(&chat)), fixture["chat_expected"]);
+    assert_eq!(json!(ocr.read_chat_lines(&chat).expect("chat OCR")), fixture["chat_expected"]);
     assert_eq!(json!(ocr.read_line(&loc)), fixture["location_expected"]);
     assert_eq!(ocr.failures, 0);
     ocr.close();
@@ -598,7 +598,7 @@ fn ocr_golden_latency_bench() {
     let p95 = times[(times.len() * 95) / 100];
     eprintln!("OCR golden chat: setting=auto workers={} runs={} p50={} ms p95={} ms min={} max={} all={:?}",
         ocr.current_workers(), ocr.runs, p50, p95, times[0], times[times.len() - 1], times);
-    assert_eq!(json!(ocr.read_chat_lines(&chat)), fixture["chat_expected"]);
+    assert_eq!(json!(ocr.read_chat_lines(&chat).expect("chat OCR")), fixture["chat_expected"]);
     assert!(p50 <= 100, "OCR p50 {} мс > 100 мс", p50);
     ocr.close();
 }
@@ -612,7 +612,7 @@ fn parity_ocr_golden_frames() {
     let mut ocr = OcrEngine::new(&paths, "rus+eng", 2, &json!(1)).expect("OCR должен запуститься на репозиторном Tesseract-OCR");
     let chat = image::open(fixtures_dir().join("ocr_chat.png")).unwrap().to_rgb8();
     let loc = image::open(fixtures_dir().join("ocr_location.png")).unwrap().to_rgb8();
-    let chat_lines = ocr.read_chat_lines(&chat);
+    let chat_lines = ocr.read_chat_lines(&chat).expect("chat OCR");
     assert_eq!(json!(chat_lines), fixture["chat_expected"], "chat OCR");
     let loc_line = ocr.read_line(&loc);
     assert_eq!(json!(loc_line), fixture["location_expected"], "location OCR");

@@ -29,7 +29,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::thread;
 
 use loottrack_ui::engine;
@@ -60,7 +60,6 @@ static HOTKEYS: Mutex<Option<HotkeyRuntime>> = Mutex::new(None);
 /// Явные CLI-флаги `--pause-key`/`--toggle-key`/`--panel-key`: приоритет на время запуска.
 static CLI_HOTKEY_OVERRIDES: Mutex<[Option<String>; 3]> = Mutex::new([None, None, None]);
 static ENGINE: Mutex<Option<Box<dyn Write + Send>>> = Mutex::new(None);
-static PAUSED: Mutex<bool> = Mutex::new(false);
 static PANEL: Mutex<Option<WindowHandle>> = Mutex::new(None);
 /// Окно «О программе» (открывается кнопкой «i» на HUD; создаётся лениво).
 static INFO_WINDOW: Mutex<Option<WindowHandle>> = Mutex::new(None);
@@ -76,9 +75,6 @@ static FX_DEADLINE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// Индекс монитора FX для ленивого создания окна эффекта.
 static FX_MONITOR: AtomicUsize = AtomicUsize::new(0);
 static TIP: Mutex<Option<WindowHandle>> = Mutex::new(None);
-static LOGO: Mutex<Option<WindowHandle>> = Mutex::new(None);
-static LOGO_ACTIVE: AtomicBool = AtomicBool::new(false);
-static LOGO_SIZE: AtomicU32 = AtomicU32::new(0);
 /// Ожидание запуска эффекта без постоянных пробуждений fx_loop.
 static FX_WAKE_LOCK: Mutex<()> = Mutex::new(());
 static FX_WAKE: Condvar = Condvar::new();
@@ -362,7 +358,7 @@ pub fn open_info_window() {
 fn drag_window_by_title(title: &str) {
     #[cfg(windows)]
     {
-        if let Some(hwnd) = find_hwnd(title) {
+        if let Some(hwnd) = find_own_hwnd(title) {
             unsafe {
                 use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
                 use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
@@ -407,6 +403,76 @@ fn find_hwnd(title: &str) -> Option<windows_sys::Win32::Foundation::HWND> {
     let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
     if hwnd.is_null() { None } else { Some(hwnd) }
+}
+
+/// Совпадает ли PID окна с PID нашего процесса (нулевой PID не считается совпадением).
+#[cfg(windows)]
+fn same_process(own_pid: u32, window_pid: u32) -> bool {
+    own_pid != 0 && own_pid == window_pid
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn window_pid(hwnd: windows_sys::Win32::Foundation::HWND) -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    pid
+}
+
+/// Ищет окно с данным заголовком только среди окон нашего процесса.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn find_own_hwnd(title: &str) -> Option<windows_sys::Win32::Foundation::HWND> {
+    let hwnd = find_hwnd(title)?;
+    if same_process(std::process::id(), window_pid(hwnd)) {
+        Some(hwnd)
+    } else {
+        None
+    }
+}
+
+/// Ищет окно LootTrack среди окон процессов с тем же именем exe, что у нас
+/// (например, старый экземпляр без именованного мьютекса); чужие окна
+/// (Проводник с папкой «LootTrack») отбрасываются.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn find_app_hwnd(title: &str) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let hwnd = find_hwnd(title)?;
+    let pid = window_pid(hwnd);
+    if same_process(std::process::id(), pid) {
+        return Some(hwnd);
+    }
+    if pid == 0 {
+        return None;
+    }
+    let own = std::env::current_exe().ok()?.file_name()?.to_string_lossy().to_lowercase();
+    unsafe {
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(proc);
+        if ok == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = std::path::Path::new(&path).file_name()?.to_string_lossy().to_lowercase();
+        if name == own {
+            Some(hwnd)
+        } else {
+            None
+        }
+    }
 }
 
 /// Сохраняет позицию и UI-флаги HUD (закрепление, сворачивание).
@@ -747,7 +813,7 @@ fn center_window_title(title: &str) {
         GetSystemMetrics, GetWindowRect, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
         SWP_NOSIZE, SWP_NOZORDER,
     };
-    if let Some(hwnd) = find_hwnd(title) {
+    if let Some(hwnd) = find_own_hwnd(title) {
         unsafe {
             let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
             if GetWindowRect(hwnd, &mut rect) != 0 {
@@ -781,7 +847,7 @@ fn resize_window_title(title: &str, base_w: f32, base_h: f32, scale: f32) -> boo
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     };
-    let Some(hwnd) = find_hwnd(title) else { return false };
+    let Some(hwnd) = find_own_hwnd(title) else { return false };
     let dpi = window_dpi_scale(hwnd);
     let width = (base_w * scale * dpi).round().max(1.0) as i32;
     let height = (base_h * scale * dpi).round().max(1.0) as i32;
@@ -1016,161 +1082,6 @@ fn tip_spec() -> SharedWindowSpec<State> {
     )
 }
 
-/// Спека окна логотипа (создаётся только при активной теме Royal).
-fn logo_spec() -> SharedWindowSpec<State> {
-    SharedWindowSpec::new("logo", "LootTrackLogo", (128.0, 128.0), royal::logo_window_view)
-        .options(
-            WindowOptions::default()
-                .visible(false)
-                .borderless(true)
-                .transparent(true)
-                .always_on_top(true)
-                .click_through(true)
-                .resizable(false)
-                .min_size((0.0, 0.0))
-                .position((-10000, -10000))
-                .windows(|w| w.no_activate(true)),
-        )
-}
-
-/// Включает/выключает логотип и задаёт его логический размер (px при 100%).
-pub fn set_logo_state(active: bool, size: f32) {
-    LOGO_ACTIVE.store(active, Ordering::Relaxed);
-    LOGO_SIZE.store(size.to_bits(), Ordering::Relaxed);
-}
-
-/// Размер логотипа для отрисовки в его окне.
-pub fn logo_draw_size() -> f32 {
-    f32::from_bits(LOGO_SIZE.load(Ordering::Relaxed))
-}
-
-/// Ведёт отдельное окно логотипа: центр окна — в левом верхнем углу HUD
-/// с отступом 0.15 размера лого внутрь; если HUD скрыт или тема не Royal —
-/// окно лого не открывается/скрывается.
-#[allow(unsafe_code)]
-fn logo_loop() {
-    std::thread::spawn(|| {
-        const OFF: i32 = -10000;
-        const LOGO_WINDOW: f32 = 128.0;
-        // Логотип чуть заходит внутрь HUD: центр смещён от угла на 0.15 размера.
-        const INSET: f32 = 0.15;
-        let mut opened = false;
-        let mut last_owner: usize = 0;
-        let mut last_top: Option<usize> = None;
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(8));
-            let active = LOGO_ACTIVE.load(Ordering::Relaxed);
-            if !active {
-                // В темах не-Royal окно лого уничтожаем (spec без keep_running) и
-                // освобождаем его GPU-ресурсы; при возврате Royal окно создастся заново.
-                let had = LOGO.lock().map(|g| g.is_some()).unwrap_or(false);
-                if opened || had {
-                    if let Ok(mut guard) = LOGO.lock() {
-                        if let Some(win) = guard.take() {
-                            win.close();
-                        }
-                    }
-                    opened = false;
-                    last_owner = 0;
-                    last_top = None;
-                }
-                continue;
-            }
-            if !opened {
-                let alive = LOGO
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|w| !w.is_closed()))
-                    .unwrap_or(false);
-                if !alive {
-                    if let Ok(mut guard) = LOGO.lock() {
-                        if let Some(stale) = guard.take() {
-                            stale.close();
-                        }
-                    }
-                    if let Some(handle) = open_shared(logo_spec()) {
-                        if handle.is_closed() {
-                            // Ключ "logo" ещё занят предыдущим хостом (закрывается
-                            // асинхронно) — повторим попытку на следующем тике.
-                            continue;
-                        }
-                        handle.set_position((-10000, -10000));
-                        if let Ok(mut guard) = LOGO.lock() {
-                            *guard = Some(handle);
-                        }
-                    }
-                }
-                if let Ok(guard) = LOGO.lock() {
-                    if let Some(win) = guard.as_ref().filter(|w| !w.is_closed()) {
-                        win.open();
-                        opened = true;
-                    }
-                }
-                continue;
-            }
-            #[cfg(windows)]
-            if let Some(hwnd) = find_hwnd("LootTrackLogo") {
-                unsafe {
-                    use windows_sys::Win32::Foundation::RECT;
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{
-                        GetWindowRect, SetWindowLongPtrW, SetWindowPos, GWLP_HWNDPARENT,
-                        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-                        SWP_NOSIZE,
-                    };
-                    let mut style_changed = false;
-                    // Не показывать логотип отдельным приложением в Alt+Tab/панели задач.
-                    if last_top != Some(hwnd as usize) {
-                        style_changed |= hide_from_alt_tab(hwnd);
-                        last_top = Some(hwnd as usize);
-                    }
-                    // Владелец — окно HUD: при нативном перетаскивании Windows
-                    // двигает дочернее окно логотипа вместе с HUD без отставания.
-                    if window_visible("LootTrack") {
-                        if let Some(hud) = find_hwnd("LootTrack") {
-                            if last_owner != hud as usize {
-                                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, hud as isize);
-                                last_owner = hud as usize;
-                                style_changed = true;
-                            }
-                        }
-                    }
-                    // Физический размер окна учитывает DPI (128 логических px).
-                    let mut rect: RECT = std::mem::zeroed();
-                    let (ww, wh) = if GetWindowRect(hwnd, &mut rect) != 0 {
-                        ((rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1))
-                    } else {
-                        (128, 128)
-                    };
-                    let dpi = ww as f32 / LOGO_WINDOW;
-                    let off = (logo_draw_size() * dpi * INSET).round() as i32;
-                    let mut target = (OFF, OFF);
-                    if window_visible("LootTrack") {
-                        if let Some((hx, hy)) = window_rect("LootTrack") {
-                            target = (hx + off - ww / 2, hy + off - wh / 2);
-                        }
-                    }
-                    // Сверяем фактическую позицию окна: Rune может вернуть его
-                    // к начальной позиции (-10000,-10000) при своей конфигурации.
-                    let cur = if GetWindowRect(hwnd, &mut rect) != 0 {
-                        (rect.left, rect.top)
-                    } else {
-                        (OFF, OFF)
-                    };
-                    if cur != target || style_changed {
-                        let mut flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-                        if style_changed {
-                            flags |= SWP_FRAMECHANGED;
-                        }
-                        SetWindowPos(hwnd, HWND_TOPMOST, target.0, target.1, 0, 0, flags);
-                    }
-                }
-            }
-            #[cfg(not(windows))]
-            let _ = (last_owner, last_top);
-        }
-    });
-}
-
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn hide_from_alt_tab(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
@@ -1253,7 +1164,7 @@ pub fn show_tip_window(text: &str) {
         win.open();
         win.raise();
         // Поверх HUD (оба окна topmost): поднимаем подсказку в верх topmost-слоя.
-        if let Some(hwnd) = find_hwnd("LootTrackTip") {
+        if let Some(hwnd) = find_own_hwnd("LootTrackTip") {
             style_tip_hwnd(hwnd);
         } else if created {
             // Первый показ: окно ещё создаётся в UI-потоке — применим стили, как
@@ -1261,7 +1172,7 @@ pub fn show_tip_window(text: &str) {
             std::thread::spawn(|| {
                 for _ in 0..8 {
                     std::thread::sleep(std::time::Duration::from_millis(40));
-                    if let Some(hwnd) = find_hwnd("LootTrackTip") {
+                    if let Some(hwnd) = find_own_hwnd("LootTrackTip") {
                         style_tip_hwnd(hwnd);
                         break;
                     }
@@ -1440,7 +1351,7 @@ pub fn apply_fx_monitor(index: usize) {
                 });
             }
         }
-        if let Some(hwnd) = find_hwnd("LootTrack FX") {
+        if let Some(hwnd) = find_own_hwnd("LootTrack FX") {
             unsafe {
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
                     SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
@@ -1623,9 +1534,8 @@ pub fn toggle_panel() {
 }
 
 pub fn toggle_pause() {
-    let Ok(mut paused) = PAUSED.lock() else { return };
-    *paused = !*paused;
-    send(if *paused { "pause" } else { "resume" });
+    // Единственный источник истины о паузе — движок (`paused_flag`/`town_paused`).
+    send("toggle_pause");
 }
 
 fn on_pause(_: &mut State, _: &mut Tx) {
@@ -1665,6 +1575,8 @@ fn demo(s: &mut State) {
         character: "Кирилл".to_string(),
         window_found: true,
         paused: false,
+        town_paused: false,
+        manual_paused: false,
         last_event: "+1 500 голд".to_string(),
         ocr_lag: 0,
         items_map: vec![("Морион".to_string(), 5), ("Клык орка".to_string(), 2)],
@@ -2426,8 +2338,7 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
     // Горячие клавиши регистрируются в on_ready (register_shortcut) — их можно
     // менять в настройках без перезапуска.
 
-    // Окна панели, FX, подсказки и логотипа создаются лениво (см. open_shared).
-    logo_loop();
+    // Окна панели, FX и подсказки создаются лениво (см. open_shared).
     let (fx_threshold, fx_duration, fx_intensity, fx_monitor, fx_card_scale, fx_card_x, fx_card_y) =
         load_fx_settings(&args.project, args.data_dir.as_deref());
     let supporters_thanks = load_supporters_thanks(&args.project, args.data_dir.as_deref());
@@ -2858,7 +2769,7 @@ fn main() {
     }
     // Старый экземпляр без мьютекса (например, прошлая сборка в трее): не
     // запускаем второй движок и звук, показываем существующий HUD.
-    if find_hwnd("LootTrack").is_some() {
+    if find_app_hwnd("LootTrack").is_some() {
         show_existing_instance();
         return;
     }
@@ -3227,5 +3138,14 @@ mod tests {
             rune::set_app_icon(APP_ICON_PNG.to_vec()).is_ok(),
             "PNG иконки приложения должен декодироваться Rune"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_process_matches_only_same_nonzero_pid() {
+        assert!(same_process(42, 42));
+        assert!(!same_process(42, 43));
+        assert!(!same_process(0, 0));
+        assert!(!same_process(42, 0));
     }
 }

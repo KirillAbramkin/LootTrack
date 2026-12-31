@@ -95,12 +95,19 @@ pub fn message_content() -> El {
         .max_w(860.0)
         .gap(10.0)
         .child(
-            text(TITLE_TEXT)
-                .key("about-title")
-                .font(TITLE_FONT)
-                .color(ACCENT)
+            row()
                 .w_full()
-                .wrap(),
+                .gap(14.0)
+                .items_center()
+                .child(el().w(64.0).h(64.0).pixels(crate::assets::royal_logo()))
+                .child(
+                    text(TITLE_TEXT)
+                        .key("about-title")
+                        .font(TITLE_FONT)
+                        .color(ACCENT)
+                        .grow(1.0)
+                        .wrap(),
+                ),
         )
         .child(para(GREETING))
         .child(para(FREE))

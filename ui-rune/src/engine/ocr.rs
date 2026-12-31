@@ -17,9 +17,11 @@ use super::parser::{clean_character, match_character_dictionary, same_character}
 use super::store::Paths;
 
 pub const MAX_OCR_WORKERS: usize = 5;
+/// В auto-режиме пул не растёт выше двух воркеров (бережём ядра игры).
+pub const AUTO_MAX_WORKERS: usize = 2;
 const CHAT_PSM: u32 = 6;
 const LINE_PSM: u32 = 7;
-const AUTO_SLOW_MS: i64 = 100;
+const AUTO_SLOW_MS: i64 = 400;
 const AUTO_DROP_WINDOW_S: f64 = 5.0;
 const AUTO_DROP_THRESHOLD: usize = 3;
 const AUTO_COOLDOWN_S: f64 = 60.0;
@@ -96,7 +98,11 @@ pub fn select_workers(
     let WorkersSetting::Auto = setting else {
         return (setting.fixed_workers(), String::new());
     };
-    let desired = bands.clamp(1, MAX_OCR_WORKERS);
+    // Без сжатия/дёрганья: пул в auto только растёт до AUTO_MAX_WORKERS.
+    let desired = bands.clamp(1, AUTO_MAX_WORKERS).max(current.min(AUTO_MAX_WORKERS));
+    if desired <= current {
+        return (current, String::new());
+    }
     if desired > 1 && last_chat_ms > AUTO_SLOW_MS {
         return (desired, format!("медленно {} мс", last_chat_ms));
     }
@@ -534,6 +540,60 @@ fn resize_rgb(image: &RgbImage, scale: i64) -> RgbImage {
     RgbImage::from_raw(out_w as u32, out_h as u32, out).unwrap_or_else(|| image.clone())
 }
 
+/// Ланцош-ресайз одного серого канала (та же математика, что у resize_rgb,
+/// но без работы с тремя RGB-каналами: сначала rgb_to_gray, потом ресайз).
+fn resize_gray(src: &[u8], in_w: i32, in_h: i32, scale: i64) -> Vec<u8> {
+    let in_w = in_w.max(1);
+    let in_h = in_h.max(1);
+    if scale <= 1 {
+        let mut out = src.to_vec();
+        out.resize((in_w * in_h) as usize, 0);
+        return out;
+    }
+    let out_w = (in_w * scale as i32).max(1);
+    let out_h = (in_h * scale as i32).max(1);
+    let hc = precompute_coeffs(in_w, out_w);
+    let vc = precompute_coeffs(in_h, out_h);
+    let ybox_first = vc.bounds[0].0;
+    let (last_ymin, last_count) = vc.bounds[(out_h - 1) as usize];
+    let ybox_last = last_ymin + last_count;
+    let temp_h = (ybox_last - ybox_first).max(0) as usize;
+    let out_w_usize = out_w as usize;
+    let in_w_usize = in_w as usize;
+    let mut temp: Vec<u8> = vec![0; out_w_usize * temp_h];
+    let half = 1i64 << (RESAMPLE_PRECISION_BITS - 1);
+    for row in 0..temp_h {
+        let src_y = ybox_first as usize + row;
+        for xx in 0..out_w_usize {
+            let (xmin, count) = hc.bounds[xx];
+            let count = count as usize;
+            let kbase = xx * hc.ksize;
+            let mut ss = half;
+            for i in 0..count {
+                let px = src[src_y * in_w_usize + (xmin as usize + i)] as i64;
+                ss += px * hc.kk[kbase + i] as i64;
+            }
+            temp[row * out_w_usize + xx] = clip8_resample(ss);
+        }
+    }
+    let mut out: Vec<u8> = vec![0; out_w_usize * out_h as usize];
+    for yy in 0..out_h as usize {
+        let (ymin, count) = vc.bounds[yy];
+        let ymin = (ymin - ybox_first) as usize;
+        let count = count as usize;
+        let kbase = yy * vc.ksize;
+        for xx in 0..out_w_usize {
+            let mut ss = half;
+            for i in 0..count {
+                let px = temp[(ymin + i) * out_w_usize + xx] as i64;
+                ss += px * vc.kk[kbase + i] as i64;
+            }
+            out[yy * out_w_usize + xx] = clip8_resample(ss);
+        }
+    }
+    out
+}
+
 fn mean_u8(data: &[u8]) -> f64 {
     if data.is_empty() {
         return 0.0;
@@ -593,8 +653,9 @@ fn binarize(data: &[u8], mean_orig: f64) -> Vec<u8> {
 }
 
 fn pipeline_rgb_gray(image: &RgbImage, scale: i64) -> (Vec<u8>, f64) {
-    let resized = resize_rgb(image, scale);
-    let gray = rgb_to_gray(&resized);
+    // Серый канал до ресайза: один канал вместо трёх — примерно в 3 раза меньше работы.
+    let gray0 = rgb_to_gray(image);
+    let gray = resize_gray(&gray0, image.width() as i32, image.height() as i32, scale);
     let m = mean_u8(&gray);
     (gray, m)
 }
@@ -843,11 +904,16 @@ fn crop_character_text(image: &RgbImage) -> RgbImage {
     image::imageops::crop_imm(image, left as u32, top as u32, (right - left) as u32, (bottom - top) as u32).to_image()
 }
 
-/// Увеличивает вырезку ника до высоты ~72 px (масштаб 3–6x, LANCZOS).
-fn upscale_character(cropped: &RgbImage) -> RgbImage {
+/// Увеличивает серую вырезку ника до высоты ~72 px (масштаб 3–6x, LANCZOS).
+/// Сначала перевод в серый, потом ресайз одного канала.
+fn upscale_character(cropped: &RgbImage) -> (Vec<u8>, u32, u32) {
     let h = cropped.height().max(1) as i64;
     let scale = ((72 + h - 1) / h).clamp(3, 6);
-    resize_rgb(cropped, scale)
+    let gray0 = rgb_to_gray(cropped);
+    let out = resize_gray(&gray0, cropped.width() as i32, cropped.height() as i32, scale);
+    let w = cropped.width().max(1) * scale as u32;
+    let hh = cropped.height().max(1) * scale as u32;
+    (out, w, hh)
 }
 
 fn pad_gray(data: Vec<u8>, w: u32, h: u32, pad: u32, fill: u8) -> GrayImage {
@@ -862,9 +928,7 @@ fn pad_gray(data: Vec<u8>, w: u32, h: u32, pad: u32, fill: u8) -> GrayImage {
 
 /// Вариант 1: обрезка текста + Otsu-бинаризация (тёмный текст на белом).
 pub fn preprocess_for_character_binary(image: &RgbImage) -> GrayImage {
-    let up = upscale_character(&crop_character_text(image));
-    let (w, h) = (up.width(), up.height());
-    let gray = rgb_to_gray(&up);
+    let (gray, w, h) = upscale_character(&crop_character_text(image));
     let mean = mean_u8(&gray);
     let inverted: Vec<u8> = gray.iter().map(|v| 255 - *v).collect();
     let factor = if mean < 100.0 { 2.8 } else { 3.2 };
@@ -877,9 +941,7 @@ pub fn preprocess_for_character_binary(image: &RgbImage) -> GrayImage {
 /// Вариант 2: обрезка текста + серый контраст без жёсткой бинаризации
 /// (Tesseract LSTM лучше читает антиалиасинг букв вроде «ц»).
 pub fn preprocess_for_character_gray(image: &RgbImage) -> GrayImage {
-    let up = upscale_character(&crop_character_text(image));
-    let (w, h) = (up.width(), up.height());
-    let gray = rgb_to_gray(&up);
+    let (gray, w, h) = upscale_character(&crop_character_text(image));
     let mean = mean_u8(&gray);
     let inverted: Vec<u8> = gray.iter().map(|v| 255 - *v).collect();
     let factor = if mean < 100.0 { 2.2 } else { 2.6 };
@@ -994,6 +1056,13 @@ impl OcrPool {
         let handle = std::thread::Builder::new()
             .name("ocr-worker".to_string())
             .spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
                 let api = TessApi::new(lib, &tessdata, &lang);
                 match api {
                     Ok(api) => {
@@ -1061,7 +1130,8 @@ impl OcrPool {
             .tx
             .send(Job { image: image.clone(), psm, resp: tx })
             .map_err(|_| "OCR-воркер остановлен".to_string())?;
-        rx.recv().map_err(|_| "OCR-воркер не ответил".to_string())?
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "OCR-воркер не ответил (таймаут)".to_string())?
     }
 
     fn pick_worker(&mut self) -> usize {
@@ -1098,7 +1168,9 @@ impl OcrPool {
             }
             self.next = (self.next + bands.len()) % self.workers.len();
             for (rx, y0) in receivers {
-                let chunk = rx.recv().map_err(|_| "OCR-воркер не ответил".to_string())??;
+                let chunk = rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|_| "OCR-воркер не ответил (таймаут)".to_string())??;
                 chunks.push((chunk, y0));
             }
         }
@@ -1168,6 +1240,12 @@ struct OcrePoolHolder {
 #[cfg(windows)]
 impl OcrEngine {
     pub fn new(paths: &Paths, lang: &str, scale: i64, workers: &Value) -> Result<Self, String> {
+        // Внутренние потоки Tesseract (OpenMP) ограничиваем одним, чтобы OCR не
+        // забирал ядра у игры. Ставим до загрузки libtesseract.
+        #[cfg(windows)]
+        unsafe {
+            std::env::set_var("OMP_THREAD_LIMIT", "1");
+        }
         let setting = normalize_workers(Some(workers));
         let (tess_dir, tessdata) = find_tesseract(paths)?;
         let started = Instant::now();
@@ -1291,28 +1369,38 @@ impl OcrEngine {
 
     /// Распознаёт строки чата (фильтр > 5 символов) и сохраняет их bbox в
     /// координатах исходного кадра (для определения слотов).
-    fn read_chat_lines_raw(&mut self, image: &RgbImage) -> Vec<(String, Option<OcrLineBox>)> {
+    fn read_chat_lines_raw(
+        &mut self,
+        image: &RgbImage,
+        is_chat: bool,
+    ) -> Result<Vec<(String, Option<OcrLineBox>)>, String> {
         let started = Instant::now();
         let now = Instant::now();
         let prep = preprocess_for_chat(image, self.scale);
-        if self.workers_setting.is_auto() {
+        if is_chat && self.workers_setting.is_auto() {
             let bands = split_bands(&prep, MAX_OCR_WORKERS).len();
             self.apply_auto_workers(bands, now);
         }
-        let mut recognized: Vec<(String, Option<OcrLineBox>)> = Vec::new();
-        match self.recognize_chat_prepared(&prep) {
+        let recognized: Vec<(String, Option<OcrLineBox>)> = match self.recognize_chat_prepared(&prep) {
             Ok(rec) => {
                 self.runs += 1;
                 self.last_success = Some(Instant::now());
-                recognized = rec.lines;
+                self.last_ms = started.elapsed().as_millis() as i64;
+                if is_chat {
+                    self.last_chat_ms = self.last_ms;
+                }
+                rec.lines
             }
             Err(err) => {
                 self.failures += 1;
+                self.last_ms = started.elapsed().as_millis() as i64;
+                if is_chat {
+                    self.last_chat_ms = self.last_ms;
+                }
                 super::log_warn("ocr", &format!("Ошибка OCR: {}", err));
+                return Err(err);
             }
-        }
-        self.last_ms = started.elapsed().as_millis() as i64;
-        self.last_chat_ms = self.last_ms;
+        };
         let index = super::trace_next_frame();
         if super::trace_enabled() {
             super::trace_write(&format!(
@@ -1336,19 +1424,24 @@ impl OcrEngine {
         if super::trace_enabled() {
             super::trace_write(&format!("  итого строк для парсера: {}", lines.len()));
         }
-        lines
+        Ok(lines)
     }
 
     /// Строки чата без определения слотов (опыт/локации и совместимость).
-    pub fn read_chat_lines(&mut self, image: &RgbImage) -> Vec<String> {
-        self.read_chat_lines_raw(image).into_iter().map(|(line, _)| line).collect()
+    pub fn read_chat_lines(&mut self, image: &RgbImage) -> Result<Vec<String>, String> {
+        self.read_chat_lines_raw(image, false)
+            .map(|raw| raw.into_iter().map(|(line, _)| line).collect())
     }
 
     /// Строки чата с определением слотов: `(строка, слоты 0..3, неуверенно)`.
     /// Иконки ищутся только в строках «Получен предмет» с известным bbox.
-    pub fn read_chat_lines_with_slots(&mut self, image: &RgbImage) -> Vec<(String, i64, bool)> {
-        let raw = self.read_chat_lines_raw(image);
-        raw.into_iter()
+    pub fn read_chat_lines_with_slots(
+        &mut self,
+        image: &RgbImage,
+    ) -> Result<Vec<(String, i64, bool)>, String> {
+        let raw = self.read_chat_lines_raw(image, true)?;
+        Ok(raw
+            .into_iter()
             .map(|(line, rect)| {
                 if is_item_line(&line) {
                     if let Some(rect) = rect {
@@ -1358,7 +1451,7 @@ impl OcrEngine {
                 }
                 (line, 0, false)
             })
-            .collect()
+            .collect())
     }
 
     pub fn read_line(&mut self, image: &RgbImage) -> Option<String> {
@@ -1418,17 +1511,18 @@ impl OcrEngine {
     /// Tesseract и сопоставление со справочником ников `engine.character_nicknames`.
     pub fn read_character(&mut self, image: &RgbImage, nicknames: &[String]) -> Option<String> {
         let started = Instant::now();
-        let variants = [
-            preprocess_for_character_binary(image),
-            preprocess_for_character_gray(image),
-            preprocess_for_character_fallback(image, self.scale),
-        ];
         let mut candidates: Vec<(String, i32)> = Vec::new();
-        for (idx, prep) in variants.iter().enumerate() {
+        for idx in 0..3usize {
             if idx == 2 && !candidates.is_empty() {
                 break;
             }
-            let chunk = match self.recognize_line_prepared(prep) {
+            // Варианты предобработки считаем лениво: следующий — только если предыдущий не подошёл.
+            let prep = match idx {
+                0 => preprocess_for_character_binary(image),
+                1 => preprocess_for_character_gray(image),
+                _ => preprocess_for_character_fallback(image, self.scale),
+            };
+            let chunk = match self.recognize_line_prepared(&prep) {
                 Ok(chunk) => {
                     self.runs += 1;
                     self.last_success = Some(Instant::now());
@@ -1512,8 +1606,8 @@ impl OcrEngine {
     pub fn close(&mut self) {}
     pub fn note_drops(&mut self, _count: usize) {}
     pub fn maintain(&mut self, _now: Option<Instant>) {}
-    pub fn read_chat_lines(&mut self, _image: &RgbImage) -> Vec<String> { Vec::new() }
-    pub fn read_chat_lines_with_slots(&mut self, _image: &RgbImage) -> Vec<(String, i64, bool)> { Vec::new() }
+    pub fn read_chat_lines(&mut self, _image: &RgbImage) -> Result<Vec<String>, String> { Ok(Vec::new()) }
+    pub fn read_chat_lines_with_slots(&mut self, _image: &RgbImage) -> Result<Vec<(String, i64, bool)>, String> { Ok(Vec::new()) }
     pub fn read_line(&mut self, _image: &RgbImage) -> Option<String> { None }
     pub fn read_character(&mut self, _image: &RgbImage, _nicknames: &[String]) -> Option<String> { None }
     pub fn lag_seconds(&self) -> i64 { 0 }
@@ -1537,10 +1631,13 @@ mod tests {
 
     #[test]
     fn workers_select() {
-        assert_eq!(select_workers(WorkersSetting::Auto, 1, 3, 150, 0), (3, "медленно 150 мс".to_string()));
-        assert_eq!(select_workers(WorkersSetting::Auto, 1, 1, 150, 5), (1, String::new()));
-        assert_eq!(select_workers(WorkersSetting::Auto, 1, 5, 50, 3), (5, "дропы 3/5 с".to_string()));
-        assert_eq!(select_workers(WorkersSetting::Fixed(2), 1, 5, 200, 9), (2, String::new()));
+        // Auto ограничен двумя воркерами; порог медленного чтения — 400 мс.
+        assert_eq!(select_workers(WorkersSetting::Auto, 1, 5, 500, 0), (2, "медленно 500 мс".to_string()));
+        assert_eq!(select_workers(WorkersSetting::Auto, 1, 5, 150, 0), (1, String::new()));
+        assert_eq!(select_workers(WorkersSetting::Auto, 1, 1, 500, 5), (1, String::new()));
+        assert_eq!(select_workers(WorkersSetting::Auto, 1, 5, 150, 3), (2, "дропы 3/5 с".to_string()));
+        assert_eq!(select_workers(WorkersSetting::Auto, 2, 3, 100, 0), (2, String::new()), "пул не сжимается на кадре");
+        assert_eq!(select_workers(WorkersSetting::Fixed(3), 1, 5, 500, 9), (3, String::new()));
     }
 
     #[test]
@@ -1738,7 +1835,7 @@ mod tests {
             image::open(&path).unwrap_or_else(|e| panic!("не открыть {}: {e}", path.display())).to_rgb8()
         };
         // 1) Полный кадр чата: одна слотовая строка — 1 слот (Боевой велингский термоблокатор).
-        let lines1 = ocr.read_chat_lines_with_slots(&fixture("slots_chat_096dc818.png"));
+        let lines1 = ocr.read_chat_lines_with_slots(&fixture("slots_chat_096dc818.png")).expect("OCR ok");
         let slot_lines: Vec<(&str, i64)> = lines1
             .iter()
             .filter(|(_, s, _)| *s > 0)
@@ -1752,7 +1849,7 @@ mod tests {
         assert!(lines1.iter().filter(|(l, _, _)| l.to_lowercase().contains("термоблокатор")).all(|(_, s, _)| *s == 1),
             "иконка именно у термоблокатора: {lines1:?}");
         // 2) Фрагмент чата: 3 слота (Видящий истину), 1 слот (Силовая пластина), 0 (Мерцающий мох).
-        let lines2 = ocr.read_chat_lines_with_slots(&fixture("slots_chat_4eac5cfc.png"));
+        let lines2 = ocr.read_chat_lines_with_slots(&fixture("slots_chat_4eac5cfc.png")).expect("OCR ok");
         let slot_lines2: Vec<(&str, i64)> = lines2
             .iter()
             .filter(|(_, s, _)| *s > 0)

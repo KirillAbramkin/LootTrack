@@ -38,6 +38,9 @@ pub struct Stats {
     pub character: String,
     pub window_found: bool,
     pub paused: bool,
+    /// Автопауза в мирной локации и ручная пауза раздельно (для HUD «Пауза: город»).
+    pub town_paused: bool,
+    pub manual_paused: bool,
     /// Разбирается для отладки; на HUD имена добычи не показываем —
     /// они пишутся в loottrack.log и в журнал сессии.
     #[allow(dead_code)]
@@ -171,6 +174,8 @@ pub fn parse(line: &str) -> Option<Message> {
                 character: text(&value, "character"),
                 window_found: flag(&value, "window_found"),
                 paused: flag(&value, "paused"),
+                town_paused: flag(&value, "town_paused"),
+                manual_paused: flag(&value, "manual_paused"),
                 last_event: text(&value, "last_event"),
                 ocr_lag: obj
                     .get("ocr")

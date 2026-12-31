@@ -337,7 +337,11 @@ impl State {
                         Some(crate::panel::SessionDetail::from_stats(&self.stats));
                 }
                 self.status = if self.stats.paused {
-                    "пауза".to_string()
+                    if self.stats.town_paused && !self.stats.manual_paused {
+                        "пауза: город".to_string()
+                    } else {
+                        "пауза".to_string()
+                    }
                 } else if self.stats.window_found {
                     "игра на связи".to_string()
                 } else {
@@ -742,8 +746,8 @@ fn pause_button_colors(paused: bool) -> (Color, Color, Color) {
 }
 
 /// Большая кнопка паузы Glass (48×48).
-fn pause_button(paused: bool, _theme: Theme) -> El {
-    let label = if paused { "Продолжить" } else { "Пауза" };
+fn pause_button(paused: bool, town_only: bool, _theme: Theme) -> El {
+    let label = if town_only { "Пауза: город" } else if paused { "Продолжить" } else { "Пауза" };
     let (bg, border, fg) = pause_button_colors(paused);
     let icon = if paused {
         glyph(&ICONS.play, 20.0, fg)
@@ -767,12 +771,12 @@ fn pause_button(paused: bool, _theme: Theme) -> El {
             .child(icon),
         label,
     )
-    .on_press(|_: &mut State| crate::toggle_pause())
+    .on_press(move |_: &mut State| { if !town_only { crate::toggle_pause(); } })
 }
 
 /// Малая круглая кнопка паузы Glass для компактного HUD (38×38).
-fn pause_button_small(paused: bool, _theme: Theme) -> El {
-    let label = if paused { "Продолжить" } else { "Пауза" };
+fn pause_button_small(paused: bool, town_only: bool, _theme: Theme) -> El {
+    let label = if town_only { "Пауза: город" } else if paused { "Продолжить" } else { "Пауза" };
     let (bg, border, fg) = pause_button_colors(paused);
     let icon = if paused {
         glyph(&ICONS.play, 16.0, fg)
@@ -796,7 +800,7 @@ fn pause_button_small(paused: bool, _theme: Theme) -> El {
             .child(icon),
         label,
     )
-    .on_press(|_: &mut State| crate::toggle_pause())
+    .on_press(move |_: &mut State| { if !town_only { crate::toggle_pause(); } })
 }
 
 fn dialog_btn(key: &str, label: &str, color: Color, theme: Theme) -> El {
@@ -1364,7 +1368,7 @@ fn strip_view_vertical(s: &State) -> El {
                         .items_center()
                         .justify_center()
                         .gap(6.0)
-                        .child(pause_button_small(s.stats.paused, theme))
+                        .child(pause_button_small(s.stats.manual_paused, s.stats.town_paused && !s.stats.manual_paused, theme))
                         .child(
                             icon_btn("hud-info", "О программе", &ICONS.info, c_dim(theme), 14.0, theme)
                                 .w(24.0)
@@ -1494,9 +1498,6 @@ pub fn tip_window_view(s: &State, _cx: &mut Cx<State>) -> El {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(s.scale);
-    if !s.theme.is_royal() {
-        crate::set_logo_state(false, 0.0);
-    }
     hud_view(s)
 }
 
@@ -1574,9 +1575,15 @@ fn hud_view(s: &State) -> El {
                             col()
                                 .items_center()
                                 .gap(2.0)
-                                .child(pause_button(s.stats.paused, theme))
+                                .child(pause_button(s.stats.manual_paused, s.stats.town_paused && !s.stats.manual_paused, theme))
                                 .child(
-                                    text(if s.stats.paused { "Продолжить" } else { "Пауза" })
+                                    text(if s.stats.town_paused && !s.stats.manual_paused {
+                                        "Пауза: город"
+                                    } else if s.stats.manual_paused {
+                                        "Продолжить"
+                                    } else {
+                                        "Пауза"
+                                    })
                                         .font(theme::tiny(theme))
                                         .color(c_dim(theme)),
                                 ),

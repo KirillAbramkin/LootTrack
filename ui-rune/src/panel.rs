@@ -3855,6 +3855,13 @@ fn test_nick_edit(text: &str) -> TextEdit {
     edit
 }
 
+/// Сразу сохраняет настройки после изменения справочника ников, чтобы список
+/// не пропадал при уходе с раздела «Настройки» и возврате (get_settings).
+fn save_settings_after_nick_change(s: &mut crate::hud::State) {
+    let payload = settings_save_values(&s.panel);
+    request(s, "set_settings", Some(payload));
+}
+
 /// Добавляет ник из поля ввода в справочник (Enter или «Добавить»).
 fn add_character_nick(s: &mut crate::hud::State) {
     let raw = s.panel.cfg_character_nicknames.text.clone();
@@ -3879,8 +3886,8 @@ fn add_character_nick(s: &mut crate::hud::State) {
     }
     s.panel.character_nicknames.push(nick);
     s.panel.cfg_character_nicknames.text.clear();
-    s.panel.error.clear();
-    s.panel.status = "ник добавлен — нажми «Сохранить настройки»".to_string();
+    save_settings_after_nick_change(s);
+    s.panel.status = "ник добавлен — настройки сохранены".to_string();
 }
 
 /// Сохраняет изменение выбранного ника в справочнике (Enter или «Сохранить»).
@@ -3908,8 +3915,8 @@ fn save_character_nick_edit(s: &mut crate::hud::State) {
     if let Some(slot) = s.panel.character_nicknames.get_mut(idx) {
         *slot = nick;
         s.panel.character_nick_edit = None;
-        s.panel.error.clear();
-        s.panel.status = "ник изменён — нажми «Сохранить настройки»".to_string();
+        save_settings_after_nick_change(s);
+        s.panel.status = "ник изменён — настройки сохранены".to_string();
     }
 }
 
@@ -3918,8 +3925,8 @@ fn remove_character_nick(s: &mut crate::hud::State, idx: usize) {
     if idx < s.panel.character_nicknames.len() {
         s.panel.character_nicknames.remove(idx);
         s.panel.character_nick_edit = None;
-        s.panel.error.clear();
-        s.panel.status = "ник удалён — нажми «Сохранить настройки»".to_string();
+        save_settings_after_nick_change(s);
+        s.panel.status = "ник удалён — настройки сохранены".to_string();
     }
 }
 
@@ -4347,9 +4354,9 @@ fn character_nicknames_card(p: &PanelState) -> El {
                 .wrap(),
             list,
             add_row,
-            text("Ник — 2–24 символа, без пробелов, запятых и точек с запятой. После изменений нажми «Сохранить настройки».")
-                .font(SECTION)
-                .color(DIM)
+            text("Ник — 2–24 символа, без пробелов, запятых и точек с запятой. Изменения справочника сохраняются сразу.")
+                .font(SMALL)
+                .color(FAINT)
                 .wrap(),
         ],
     )
@@ -5225,13 +5232,11 @@ fn panel_sidebar(s: &State, wizard_active: bool) -> El {
             .padding(4.0)
             .child(
                 row()
-                    .w(34.0)
-                    .h(34.0)
-                    .radius(10.0)
-                    .fill(GOLD)
+                    .w(42.0)
+                    .h(42.0)
                     .items_center()
                     .justify_center()
-                    .child(text("L").font(TITLE).color(GOLD_DARK)),
+                    .child(el().w(42.0).h(42.0).pixels(crate::assets::royal_logo())),
             )
             .child(
                 col()

@@ -1,0 +1,71 @@
+{
+ "focused_1_hud_render_perf.md": {
+  "scope": "Фокус 1: HUD, рендер, производительность, потоки, обновления, FX, хоткеи.",
+  "files": [
+   "ui-rune/Cargo.toml",
+   "ui-rune/build.rs",
+   "ui-rune/.cargo/config.toml",
+   "ui-rune/src/lib.rs",
+   "ui-rune/src/main.rs",
+   "ui-rune/src/hud.rs",
+   "ui-rune/src/fx.rs",
+   "ui-rune/src/hotkeys.rs",
+   "ui-rune/src/theme.rs",
+   "ui-rune/src/protocol.rs",
+   "ui-rune/src/assets.rs",
+   "ui-rune/src/item_icons.rs",
+   "ui-rune/src/royal.rs",
+   "ui-rune/src/update.rs",
+   "ui-rune/src/supporters.rs",
+   "ui-rune/src/info.rs"
+  ],
+  "bytes": 508661,
+  "tokens": 134913
+ },
+ "focused_2_settings_ux.md": {
+  "scope": "Фокус 2: окно настроек (panel.rs, 6 вкладок), аналитика (analytics_window.rs), тема.",
+  "files": [
+   "ui-rune/src/panel.rs",
+   "ui-rune/src/analytics_window.rs",
+   "ui-rune/src/theme.rs",
+   "ui-rune/src/royal.rs"
+  ],
+  "bytes": 437760,
+  "tokens": 116210
+ },
+ "focused_3_engine_core.md": {
+  "scope": "Фокус 3a: ядро движка — главный цикл, захват экрана, OCR, звук, пороги, опыт.",
+  "files": [
+   "ui-rune/src/engine/mod.rs",
+   "ui-rune/src/engine/capture.rs",
+   "ui-rune/src/engine/ocr.rs",
+   "ui-rune/src/engine/audio.rs",
+   "ui-rune/src/engine/alerts.rs",
+   "ui-rune/src/engine/exp.rs"
+  ],
+  "bytes": 251707,
+  "tokens": 66774
+ },
+ "focused_4_engine_logic.md": {
+  "scope": "Фокус 3b: логика движка — парсер чата, команды, сессии, профили, слоты, пикер области.",
+  "files": [
+   "ui-rune/src/engine/parser.rs",
+   "ui-rune/src/engine/commands.rs",
+   "ui-rune/src/engine/sessions.rs",
+   "ui-rune/src/engine/profiles.rs",
+   "ui-rune/src/engine/slots.rs",
+   "ui-rune/src/engine/picker.rs"
+  ],
+  "bytes": 393284,
+  "tokens": 104339
+ },
+ "focused_5_engine_store.md": {
+  "scope": "Фокус 3c: хранилище SQLite (store.rs) и команды (commands.rs).",
+  "files": [
+   "ui-rune/src/engine/store.rs",
+   "ui-rune/src/engine/commands.rs"
+  ],
+  "bytes": 407510,
+  "tokens": 107994
+ }
+}

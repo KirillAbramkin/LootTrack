@@ -594,3 +594,11 @@ cargo run -- --list-scenes
 Сцены аналитики (панель, вкладка «Аналитика», подвкладки): `analytics-window`
 («Обзор»), `analytics-sessions`, `analytics-trophies`, `analytics-monsters`,
 `analytics-locations`, `analytics-location-picker`.
+
+## Диагностика OCR (только для разработчиков)
+
+Параметр `trace.ocr` в `settings.json` — **тестовый/диагностический**, по умолчанию `false`.
+Он включает подробный `trace.log` (ротация и лимит размера — как у основного лога; файл лежит
+рядом с `loottrack.log` в папке данных). Включить: ключ `trace.ocr: true` в `settings.json`
+или переменная окружения `LOOTTRACK_TRACE_OCR=1` (имеет приоритет). Для обычных пользователей
+трассировка не нужна и в UI не выносится.

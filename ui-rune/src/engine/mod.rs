@@ -17,6 +17,7 @@ pub mod store;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as IoWrite;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -42,15 +43,36 @@ use store::{open_database, CardBook, Database, MonsterBook, Paths, PriceBook, Se
 // Логирование и трассировка
 // ---------------------------------------------------------------------------
 
+struct LogFile {
+    file: Option<File>,
+    size: u64,
+}
+
 struct Logger {
     path: PathBuf,
-    file: Mutex<Option<File>>,
+    inner: Mutex<LogFile>,
 }
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
 const LOG_MAX_BYTES: u64 = 2_000_000;
 const LOG_BACKUPS: usize = 3;
+/// Лимит trace.log (ротация как у основного лога); трассировка — только dev/тесты.
+const TRACE_MAX_BYTES: u64 = 2_000_000;
+/// Минимальный интервал проверки чата при активном чате (новые строки идут).
+const CHAT_ACTIVE_GAP_SECONDS: f64 = 0.35;
+
+fn rotate_with_backups(path: &Path, backups: usize) {
+    for i in (1..=backups).rev() {
+        let from = if i == 1 {
+            path.to_path_buf()
+        } else {
+            PathBuf::from(format!("{}.{}", path.display(), i - 1))
+        };
+        let to = PathBuf::from(format!("{}.{}", path.display(), i));
+        let _ = fs::rename(&from, &to);
+    }
+}
 
 pub fn setup_logging(paths: &Paths) {
     let path = paths.log_file();
@@ -58,41 +80,37 @@ pub fn setup_logging(paths: &Paths) {
         let _ = fs::create_dir_all(parent);
     }
     let file = OpenOptions::new().create(true).append(true).open(&path).ok();
-    let _ = LOGGER.set(Logger { path, file: Mutex::new(file) });
+    let size = file.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
+    let _ = LOGGER.set(Logger { path, inner: Mutex::new(LogFile { file, size }) });
+}
+
+/// Пора ли ротировать файл: текущий размер + новая строка превышают лимит.
+fn needs_rotation(size: u64, add: u64, max: u64) -> bool {
+    size.saturating_add(add) > max
+}
+
+/// Пора ли читать чат: прошёл интервал (активный или обычный) либо наступил force-OCR.
+fn chat_due(elapsed_secs: f64, force_seconds: f64, gap_secs: f64) -> bool {
+    elapsed_secs >= force_seconds || elapsed_secs >= gap_secs
 }
 
 fn log_line(level: &str, target: &str, msg: &str) {
     let Some(logger) = LOGGER.get() else { return };
-    let Ok(mut guard) = logger.file.lock() else { return };
-    if let Some(f) = guard.as_ref() {
-        if f.metadata().map(|m| m.len() >= LOG_MAX_BYTES).unwrap_or(false) {
-            drop(guard);
-            for i in (1..=LOG_BACKUPS).rev() {
-                let from = if i == 1 {
-                    logger.path.clone()
-                } else {
-                    PathBuf::from(format!("{}.{}", logger.path.display(), i - 1))
-                };
-                let to = PathBuf::from(format!("{}.{}", logger.path.display(), i));
-                let _ = fs::rename(&from, &to);
-            }
-            let reopened = OpenOptions::new().create(true).append(true).open(&logger.path).ok();
-            if let Ok(mut g) = logger.file.lock() {
-                *g = reopened;
-            }
-            let Ok(mut g) = logger.file.lock() else { return };
-            if let Some(f) = g.as_mut() {
-                let line = format!("{} {:<7} {:<14} {}\n", Local::now().format("%H:%M:%S"), level, target, msg);
-                let _ = f.write_all(line.as_bytes());
-                let _ = f.flush();
-            }
-            return;
-        }
+    let Ok(mut guard) = logger.inner.lock() else { return };
+    let line = format!("{} {:<7} {:<14} {}\n", Local::now().format("%Y-%m-%d %H:%M:%S"), level, target, msg);
+    if needs_rotation(guard.size, line.len() as u64, LOG_MAX_BYTES) {
+        guard.file = None;
+        rotate_with_backups(&logger.path, LOG_BACKUPS);
+        guard.file = OpenOptions::new().create(true).append(true).open(&logger.path).ok();
+        guard.size = guard.file.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
     }
-    if let Some(f) = guard.as_mut() {
-        let line = format!("{} {:<7} {:<14} {}\n", Local::now().format("%H:%M:%S"), level, target, msg);
-        let _ = f.write_all(line.as_bytes());
+    let mut written = false;
+    if let Some(f) = guard.file.as_mut() {
+        written = f.write_all(line.as_bytes()).is_ok();
         let _ = f.flush();
+    }
+    if written {
+        guard.size = guard.size.saturating_add(line.len() as u64);
     }
 }
 
@@ -103,34 +121,59 @@ pub fn log_error(target: &str, msg: &str) { log_line("ERROR", target, msg); }
 
 struct TraceState {
     file: Option<File>,
+    path: Option<PathBuf>,
     frame: u64,
+    size: u64,
 }
 
-static TRACE: Mutex<TraceState> = Mutex::new(TraceState { file: None, frame: 0 });
+static TRACE: Mutex<TraceState> = Mutex::new(TraceState { file: None, path: None, frame: 0, size: 0 });
+/// Быстрый lock-free признак «трассировка включена» (без мьютекса в горячем цикле).
+static TRACE_ON: AtomicBool = AtomicBool::new(false);
 
 pub fn trace_setup(enabled: bool, path: Option<&Path>) {
     if !enabled {
+        TRACE_ON.store(false, Ordering::Relaxed);
         return;
     }
     let Ok(mut state) = TRACE.lock() else { return };
     if state.file.is_some() {
+        TRACE_ON.store(true, Ordering::Relaxed);
         return;
     }
     if let Some(path) = path {
         state.file = File::create(path).ok();
+        state.path = state.file.as_ref().map(|_| path.to_path_buf());
+        state.size = 0;
+        TRACE_ON.store(state.file.is_some(), Ordering::Relaxed);
     }
 }
 
 pub fn trace_enabled() -> bool {
-    TRACE.lock().map(|s| s.file.is_some()).unwrap_or(false)
+    TRACE_ON.load(Ordering::Relaxed)
 }
 
 pub fn trace_write(message: &str) {
+    if !trace_enabled() {
+        return;
+    }
     let Ok(mut state) = TRACE.lock() else { return };
-    let Some(file) = state.file.as_mut() else { return };
     let line = format!("{} {}\n", Local::now().format("%H:%M:%S%.3f"), message);
-    let _ = file.write_all(line.as_bytes());
-    let _ = file.flush();
+    if needs_rotation(state.size, line.len() as u64, TRACE_MAX_BYTES) {
+        if let Some(path) = state.path.clone() {
+            state.file = None;
+            rotate_with_backups(&path, LOG_BACKUPS);
+            state.file = OpenOptions::new().create(true).append(true).open(&path).ok();
+            state.size = state.file.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
+        }
+    }
+    let mut written = false;
+    if let Some(file) = state.file.as_mut() {
+        written = file.write_all(line.as_bytes()).is_ok();
+        let _ = file.flush();
+    }
+    if written {
+        state.size = state.size.saturating_add(line.len() as u64);
+    }
 }
 
 pub fn trace_next_frame() -> u64 {
@@ -255,6 +298,8 @@ fn stats_message(
     snapshot: &parser::StatsSnapshot,
     window_found: bool,
     paused: bool,
+    town_paused: bool,
+    manual_paused: bool,
     last_event: &str,
     ocr: Option<Value>,
     item_values: &std::collections::BTreeMap<String, i64>,
@@ -269,6 +314,8 @@ fn stats_message(
     obj.insert("v".to_string(), json!(PROTOCOL_VERSION));
     obj.insert("window_found".to_string(), json!(window_found));
     obj.insert("paused".to_string(), json!(paused));
+    obj.insert("town_paused".to_string(), json!(town_paused));
+    obj.insert("manual_paused".to_string(), json!(manual_paused));
     obj.insert("last_event".to_string(), json!(last_event));
     obj.insert("item_values".to_string(), json!(item_values));
     obj.insert("exp_enabled".to_string(), json!(exp_enabled));
@@ -352,6 +399,8 @@ pub struct Engine {
     pub last_loc_scan: Option<Instant>,
     pub last_exp_ocr: Option<Instant>,
     pub exp_primed: bool,
+    pub chat_primed: bool,
+    pub chat_active_until: Option<Instant>,
     pub last_char_scan: Option<Instant>,
     /// Кандидат на смену ника (нужно два одинаковых чтения OCR подряд).
     pub pending_character: Option<String>,
@@ -378,9 +427,15 @@ fn open_base_database(paths: &Paths) -> Option<Arc<Mutex<Database>>> {
     )
 }
 
-/// Открывает БД активного профиля; если база нового профиля не открылась —
-/// возвращается к базовому профилю (данные не теряются).
-fn open_active_profile_database(paths: &Paths, registry: &mut ProfileRegistry) -> Option<Arc<Mutex<Database>>> {
+/// Открывает БД активного профиля; если база профиля не открылась (например,
+/// временно заблокирована) — работает на базовой БД только в рамках этого запуска.
+/// Реестр (`profiles.json`) и выбранный профиль НЕ меняются: после устранения
+/// причины и перезапуска приложение снова откроет нужный профиль.
+/// Возвращает `(db, Some(идентификатор проблемного профиля))` для notice в UI.
+fn open_active_profile_database(
+    paths: &Paths,
+    registry: &ProfileRegistry,
+) -> (Option<Arc<Mutex<Database>>>, Option<String>) {
     let id = registry.active.clone();
     let db = if id == BASE_PROFILE_ID {
         open_base_database(paths)
@@ -388,15 +443,13 @@ fn open_active_profile_database(paths: &Paths, registry: &mut ProfileRegistry) -
         open_database(&registry.db_path(&id), None, None, None, None)
     };
     if db.is_some() || id == BASE_PROFILE_ID {
-        return db;
+        return (db, None);
     }
     log_warn(
         "data.profiles",
-        &format!("Не удалось открыть базу профиля {} — переключаюсь на базовый", id),
+        &format!("Не удалось открыть базу профиля {} — временно работаю на базовой (профиль не изменён)", id),
     );
-    registry.active = BASE_PROFILE_ID.to_string();
-    let _ = registry.save();
-    open_base_database(paths)
+    (open_base_database(paths), Some(id))
 }
 
 /// Обработка одного чтения OCR ника: `(новый pending, ник к применению)`.
@@ -544,9 +597,15 @@ impl Engine {
         // Имя профиля в HUD не показываем (решение пользователя): никаких notice
         // с именем профиля; статус — только в ответе команды для панели.
         let prev_location = self.stats.location.clone();
+        let prev_active = self.profiles.active.clone();
         let saved = self.try_save()?;
         self.activate_profile_storage(id)?;
-        self.profiles.set_active(id)?;
+        if let Err(err) = self.profiles.set_active(id) {
+            // Откат: возвращаем и реестр, и открытую БД/цены/сессии к прежнему профилю.
+            self.profiles.active = prev_active.clone();
+            let _ = self.activate_profile_storage(&prev_active);
+            return Err(err);
+        }
         self.stats.reset();
         // Другой профиль — другой сервер: логическая сессия HUD начинается заново.
         self.session.reset();
@@ -560,6 +619,9 @@ impl Engine {
         self.char_detector.reset();
         self.last_char_scan = None;
         self.pending_character = None;
+        self.parser.reset();
+        self.chat_primed = false;
+        self.chat_active_until = None;
         self.last_save = Instant::now();
         log_info(
             "data.profiles",
@@ -589,7 +651,7 @@ impl Engine {
         let capture = CaptureConfig::load(paths.config_file());
         let mut profiles = ProfileRegistry::load(&paths.data_dir);
         profiles.ensure_file();
-        let db = open_active_profile_database(&paths, &mut profiles);
+        let (db, profile_fallback) = open_active_profile_database(&paths, &profiles);
         let active_id = profiles.active.clone();
         let cards_db = paths.cards_db();
         let cards = CardBook::load(&cards_db);
@@ -623,7 +685,7 @@ impl Engine {
         let window = GameWindow::new(&capture.window_title());
         let grabber = ScreenGrabber::new();
         let _ = &mut store;
-        Ok(Self {
+        let mut engine = Self {
             paths,
             settings,
             capture,
@@ -652,6 +714,8 @@ impl Engine {
             last_loc_scan: None,
             last_exp_ocr: None,
             exp_primed: false,
+            chat_primed: false,
+            chat_active_until: None,
             last_char_scan: None,
             pending_character: None,
             silent_streak: 0,
@@ -665,7 +729,14 @@ impl Engine {
             skip_detail: String::new(),
             last_emit: Instant::now(),
             emit,
-        })
+        };
+        if profile_fallback.is_some() {
+            engine.notify(
+                "Не удалось открыть базу профиля (файл занят или повреждён). Временно используется базовая база; активный профиль не изменён — перезапустите LootTrack после устранения причины.",
+                "error",
+            );
+        }
+        Ok(engine)
     }
 
     pub fn emit_json(&mut self, value: Value) {
@@ -690,6 +761,8 @@ impl Engine {
             &snapshot,
             self.window_found,
             paused,
+            self.town_paused,
+            self.paused_flag,
             &last_event,
             ocr,
             &item_values,
@@ -713,6 +786,9 @@ impl Engine {
         self.loc_detector.reset();
         self.exp_detector.reset();
         self.char_detector.reset();
+        self.parser.reset();
+        self.chat_primed = false;
+        self.chat_active_until = None;
         self.last_ocr = None;
         self.last_loc_scan = None;
         self.last_exp_ocr = None;
@@ -764,20 +840,27 @@ impl Engine {
         self.emit_json(msg);
     }
 
-    fn process_chat(&mut self, image: &image::RgbImage, prime: bool) {
+    /// Обрабатывает кадр чата; `false` — OCR не удался (кадр не считается прочитанным).
+    fn process_chat(&mut self, image: &image::RgbImage, prime: bool) -> bool {
         let lines = match self.ocr.as_mut() {
-            Some(ocr) => ocr.read_chat_lines_with_slots(image),
-            None => return,
+            Some(ocr) => match ocr.read_chat_lines_with_slots(image) {
+                Ok(lines) => lines,
+                Err(_) => {
+                    self.chat_detector.reset();
+                    return false;
+                }
+            },
+            None => return false,
         };
         if prime {
             let texts: Vec<String> = lines.into_iter().map(|(line, _, _)| line).collect();
             let count = self.parser.prime(&texts, &mut self.book);
             let _ = count;
-            return;
+            return true;
         }
         let events = self.parser.parse_frame_slots(&lines, &self.stats.location, &mut self.book);
         if events.is_empty() {
-            return;
+            return true;
         }
         for event in &events {
             self.stats.apply(event);
@@ -789,6 +872,7 @@ impl Engine {
             ocr.note_drops(events.len());
         }
         self.push_stats();
+        true
     }
 
     fn fire_alert(&mut self, event: ItemEvent) {
@@ -1095,21 +1179,34 @@ impl Engine {
         self.save();
     }
 
-    /// Один цикл опроса; возвращает (primed, дополнительная задержка).
-    fn cycle(&mut self, primed: bool) -> (bool, Option<Duration>) {
+    /// Пересинхронизация чата/опыта после паузы, смены областей или профиля:
+    /// строки, накопившиеся за это время, не должны засчитываться как новый дроп.
+    fn resync_after_pause(&mut self) {
+        self.parser.reset();
+        self.chat_detector.reset();
+        self.exp_detector.reset();
+        self.chat_primed = false;
+        self.chat_active_until = None;
+        self.last_ocr = None;
+        self.exp_primed = false;
+        self.last_exp_ocr = None;
+    }
+
+    /// Один цикл опроса; возвращает дополнительную задержку до следующего цикла.
+    fn cycle(&mut self) -> Option<Duration> {
         if self.reload_pending {
             self.reload_pending = false;
             self.reload_capture_now();
         }
         if !self.window.find(false) {
             self.report_window(false);
-            return (primed, Some(Duration::from_secs(1)));
+            return Some(Duration::from_secs(1));
         }
         self.report_window(true);
         if self.window.is_minimized() {
             // Не разворачиваем игру и не читаем экран, пока она свёрнута:
             // иначе OCR может прочитать чужое окно/панель задач вместо игры.
-            return (primed, Some(Duration::from_secs(1)));
+            return Some(Duration::from_secs(1));
         }
         let client_size = self.window.client_size();
         let origin = self.window.client_origin();
@@ -1121,100 +1218,114 @@ impl Engine {
                     &format!("Нулевой размер клиента игры: {:?}, origin {:?}", client_size, origin),
                 );
             }
-            return (primed, Some(Duration::from_secs(1)));
+            return Some(Duration::from_secs(1));
         }
         if self.town_paused {
             let now = Instant::now();
             self.scan_location(client_size, origin, now);
             self.scan_character(client_size, origin, now);
             self.autosave();
-            return (primed, None);
+            return None;
         }
-        let Some(chat_region) = self.capture.resolve("chat", client_size) else {
+        let now = Instant::now();
+        let force_seconds = self.settings.get_f64("engine.force_ocr_seconds", 6.0);
+        let gap = self.settings.get_f64("engine.ocr_min_gap", 1.0).max(0.05);
+        let silence_limit = self.settings.get_i64("engine.force_silence", 4);
+        let mut chat_wait: Option<Duration> = None;
+        let chat_region = self.capture.resolve("chat", client_size);
+        if chat_region.is_none() {
             if !self.warned_no_region {
                 self.warned_no_region = true;
                 self.notify("Область чата не задана. Меню → Настройки → Выбрать область.", "warn");
             }
-            return (primed, Some(Duration::from_secs(2)));
-        };
-        let Some(image) = self
-            .grabber
-            .grab_region(self.window.hwnd(), &chat_region, origin)
-        else {
-            if self.grabber.occluded {
-                return (primed, Some(Duration::from_millis(250)));
-            }
-            if self.grabber.failed {
-                return (primed, Some(Duration::from_secs(1)));
-            }
-            if !self.warned_grab {
-                self.warned_grab = true;
-                log_warn(
-                    "engine",
-                    &format!(
-                        "Захват чата вернул пустой кадр: область {:?}, клиент {:?}, origin {:?}",
-                        chat_region.as_list(), client_size, origin
-                    ),
-                );
-            }
-            return (primed, None);
-        };
-        let now = Instant::now();
-        let mut primed = primed;
-        if !primed {
-            self.last_ocr = Some(now);
-            self.process_chat(&image, true);
-            log_info("engine", "Чат синхронизирован, слежу за новыми строками");
-            primed = true;
         } else {
-            let elapsed = self
-                .last_ocr
-                .map(|t| now.duration_since(t).as_secs_f64())
-                .unwrap_or(f64::MAX);
-            let force_seconds = self.settings.get_f64("engine.force_ocr_seconds", 6.0);
-            let gap = self.settings.get_f64("engine.ocr_min_gap", 1.0);
-            let force_time = elapsed >= force_seconds;
-            let settled = elapsed >= gap;
-            let changed = if settled { self.chat_detector.changed(&image) } else { false };
-            let silence_limit = self.settings.get_i64("engine.force_silence", 4);
-            let mut force = force_time;
-            let mut suppressed = false;
-            if force && silence_limit > 0 && (self.silent_streak as i64) >= silence_limit {
-                force = false;
-                suppressed = true;
-                self.trace_skip(
-                    "force-OCR выключен: картинка стабильна",
-                    &format!("{} циклов без изменений", self.silent_streak),
-                );
-            }
-            if force || (settled && changed) {
-                self.flush_skip_trace();
-                self.last_ocr = Some(now);
-                self.silent_streak = 0;
-                self.process_chat(&image, false);
-            } else if !settled {
-                self.trace_skip(
-                    "ждём паузу между чтениями",
-                    &format!("прошло {:.2}с из {:.2}с", elapsed, gap),
-                );
-            } else {
-                self.silent_streak += 1;
-                if !suppressed {
-                    self.trace_skip(
-                        "картинка чата не изменилась",
-                        &format!("{:.2}с с последнего чтения", elapsed),
-                    );
+            let elapsed = self.last_ocr.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(f64::MAX);
+            let active = self.chat_active_until.map(|t| now < t).unwrap_or(false);
+            let due_gap = if active { CHAT_ACTIVE_GAP_SECONDS } else { gap };
+            if !self.chat_primed || chat_due(elapsed, force_seconds, due_gap) {
+                let region = chat_region.expect("chat_region checked");
+                match self.grabber.grab_region(self.window.hwnd(), &region, origin) {
+                    Some(image) => {
+                        let now = Instant::now();
+                        if !self.chat_primed {
+                            self.last_ocr = Some(now);
+                            if self.process_chat(&image, true) {
+                                log_info("engine", "Чат синхронизирован, слежу за новыми строками");
+                                self.chat_primed = true;
+                            } else {
+                                self.chat_detector.reset();
+                            }
+                        } else {
+                            let elapsed = self.last_ocr.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(f64::MAX);
+                            let active = self.chat_active_until.map(|t| now < t).unwrap_or(false);
+                            let due_gap = if active { CHAT_ACTIVE_GAP_SECONDS } else { gap };
+                            let force_time = elapsed >= force_seconds;
+                            let settled = elapsed >= due_gap;
+                            let changed = if settled { self.chat_detector.changed(&image) } else { false };
+                            let mut force = force_time;
+                            let mut suppressed = false;
+                            if force && silence_limit > 0 && (self.silent_streak as i64) >= silence_limit {
+                                force = false;
+                                suppressed = true;
+                                self.trace_skip(
+                                    "force-OCR выключен: картинка стабильна",
+                                    &format!("{} принудительных чтений без изменений", self.silent_streak),
+                                );
+                            }
+                            if force || (settled && changed) {
+                                self.flush_skip_trace();
+                                self.last_ocr = Some(now);
+                                if changed {
+                                    self.silent_streak = 0;
+                                    // На активном чате (идут новые строки) читаем чаще, чтобы пачка
+                                    // из 10–20 строк не успела уйти выше окна чата.
+                                    self.chat_active_until = Some(now + Duration::from_secs(5));
+                                } else {
+                                    self.silent_streak = self.silent_streak.saturating_add(1);
+                                }
+                                if !self.process_chat(&image, false) {
+                                    self.chat_detector.reset();
+                                }
+                            } else if !settled {
+                                self.trace_skip(
+                                    "ждём паузу между чтениями",
+                                    &format!("прошло {:.2}с из {:.2}с", elapsed, due_gap),
+                                );
+                            } else if !suppressed {
+                                self.trace_skip(
+                                    "картинка чата не изменилась",
+                                    &format!("{:.2}с с последнего чтения", elapsed),
+                                );
+                            }
+                            if force {
+                                self.push_stats();
+                            }
+                        }
+                    }
+                    None => {
+                        if self.grabber.occluded {
+                            chat_wait = Some(Duration::from_millis(250));
+                        } else if self.grabber.failed {
+                            chat_wait = Some(Duration::from_secs(1));
+                        } else if !self.warned_grab {
+                            self.warned_grab = true;
+                            log_warn(
+                                "engine",
+                                &format!(
+                                    "Захват чата вернул пустой кадр: область {:?}, клиент {:?}, origin {:?}",
+                                    region.as_list(), client_size, origin
+                                ),
+                            );
+                        }
+                    }
                 }
-            }
-            if force {
-                self.push_stats();
             }
         }
         self.scan_location(client_size, origin, now);
         self.scan_exp(client_size, origin, now);
         self.scan_character(client_size, origin, now);
         self.autosave();
-        (primed, None)
+        chat_wait
     }
 
     fn scan_exp(&mut self, client_size: (i32, i32), origin: (i32, i32), now: Instant) {
@@ -1241,11 +1352,19 @@ impl Engine {
         else {
             return;
         };
+        // Время последнего снимка опыта обновляем сразу после захвата, а не только
+        // при изменении картинки: иначе статичная область снималась бы каждый цикл.
+        self.last_exp_ocr = Some(now);
         if !self.exp_primed {
-            self.last_exp_ocr = Some(now);
             self.exp_detector.changed(&image);
             let lines = match self.ocr.as_mut() {
-                Some(ocr) => ocr.read_chat_lines(&image),
+                Some(ocr) => match ocr.read_chat_lines(&image) {
+                    Ok(lines) => lines,
+                    Err(_) => {
+                        self.exp_detector.reset();
+                        return;
+                    }
+                },
                 None => return,
             };
             self.exp_parser.prime(&lines);
@@ -1255,9 +1374,14 @@ impl Engine {
         if !self.exp_detector.changed(&image) {
             return;
         }
-        self.last_exp_ocr = Some(now);
         let lines = match self.ocr.as_mut() {
-            Some(ocr) => ocr.read_chat_lines(&image),
+            Some(ocr) => match ocr.read_chat_lines(&image) {
+                Ok(lines) => lines,
+                Err(_) => {
+                    self.exp_detector.reset();
+                    return;
+                }
+            },
             None => return,
         };
         let events = self.exp_parser.parse_frame(&lines);
@@ -1290,9 +1414,28 @@ impl Engine {
             return;
         }
         if name == "resume" {
+            let was_paused = self.paused_flag;
             self.paused_flag = false;
             if !self.town_paused {
                 self.stats.resume();
+            }
+            if was_paused {
+                self.resync_after_pause();
+            }
+            self.emit_result(id, true, None, "");
+            self.push_stats();
+            return;
+        }
+        if name == "toggle_pause" {
+            if self.paused_flag {
+                self.paused_flag = false;
+                if !self.town_paused {
+                    self.stats.resume();
+                }
+                self.resync_after_pause();
+            } else {
+                self.paused_flag = true;
+                self.stats.pause();
             }
             self.emit_result(id, true, None, "");
             self.push_stats();
@@ -1389,7 +1532,6 @@ impl Engine {
     pub fn run(&mut self, rx: Receiver<Vec<u8>>) {
         log_info("engine", "Движок запущен");
         self.window_found = false;
-        let mut primed = false;
         let mut stats_pushed = false;
         let mut stopping = false;
         let mut next_cycle = Instant::now();
@@ -1405,8 +1547,7 @@ impl Engine {
                 }
                 let mut extra_wait: Option<Duration> = None;
                 if !self.paused_flag {
-                    let (new_primed, wait) = self.cycle(primed);
-                    primed = new_primed;
+                    let wait = self.cycle();
                     extra_wait = wait;
                     if !stats_pushed {
                         self.push_stats();
@@ -1470,7 +1611,9 @@ pub fn run_engine(
     setup_logging(&paths);
     paths.ensure_dirs();
     let probe = Settings::load(paths.settings_file());
-    if probe.get_bool("trace.ocr", true) {
+    // Трассировка OCR — только для тестов/диагностики разработчика; по умолчанию выключена.
+    let trace_env = std::env::var("LOOTTRACK_TRACE_OCR").ok().as_deref() == Some("1");
+    if trace_env || probe.get_bool("trace.ocr", false) {
         trace_setup(true, Some(&paths.trace_file()));
     }
     let lang = probe.get_str("engine.ocr_lang", "rus+eng");
@@ -2105,6 +2248,45 @@ mod tests {
         assert!(forest.is_current);
         assert_eq!(forest.seconds, 35, "20 с до города + 15 с после возврата");
         assert_eq!(forest.gold, 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_rotation_threshold_uses_size_counter() {
+        assert!(!needs_rotation(0, 10, 100));
+        assert!(!needs_rotation(90, 10, 100));
+        assert!(needs_rotation(91, 10, 100));
+        assert!(needs_rotation(u64::MAX, 1, 100));
+    }
+
+    #[test]
+    fn chat_due_respects_gap_and_force() {
+        assert!(!chat_due(0.2, 6.0, 1.0));
+        assert!(chat_due(1.0, 6.0, 1.0));
+        assert!(chat_due(0.35, 6.0, 0.35), "активный чат читается чаще");
+        assert!(chat_due(6.0, 6.0, 1.0), "force-OCR срабатывает по времени");
+    }
+
+    #[test]
+    fn failed_profile_db_falls_back_locally_without_saving_registry() {
+        let dir = temp_dir("profile_fallback");
+        let dir_text = dir.to_string_lossy().to_string();
+        let paths = Paths::new(&dir_text, Some(&dir_text));
+        paths.ensure_dirs();
+        let mut registry = ProfileRegistry::load(&paths.data_dir);
+        registry.ensure_file();
+        let profile = registry.create("Боевой").expect("профиль создан");
+        registry.active = profile.id.clone();
+        registry.save();
+        let before = std::fs::read(registry.file()).expect("profiles.json читается");
+        // Делаем путь БД каталогом — SQLite не сможет открыть файл.
+        std::fs::create_dir_all(registry.db_path(&profile.id)).expect("каталог-заглушка");
+        let (db, failed) = open_active_profile_database(&paths, &registry);
+        assert!(db.is_some(), "должна открыться базовая БД");
+        assert_eq!(failed.as_deref(), Some(profile.id.as_str()));
+        assert_eq!(registry.active, profile.id, "выбранный профиль не меняется");
+        let after = std::fs::read(registry.file()).expect("profiles.json читается");
+        assert_eq!(before, after, "profiles.json не перезаписывается при fallback");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

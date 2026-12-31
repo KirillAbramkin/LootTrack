@@ -940,7 +940,7 @@ impl Engine {
         if let Some(chat_region) = chat {
             if let Some(image) = self.grabber.grab_region(hwnd, &chat_region, origin) {
                 if let Some(ocr) = self.ocr.as_mut() {
-                    chat_lines = ocr.read_chat_lines(&image);
+                    chat_lines = ocr.read_chat_lines(&image).unwrap_or_default();
                     chat_lines.truncate(4);
                 }
             }
@@ -955,7 +955,7 @@ impl Engine {
         if let Some(exp_region) = exp {
             if let Some(image) = self.grabber.grab_region(hwnd, &exp_region, origin) {
                 if let Some(ocr) = self.ocr.as_mut() {
-                    exp_lines = ocr.read_chat_lines(&image);
+                    exp_lines = ocr.read_chat_lines(&image).unwrap_or_default();
                     exp_lines.truncate(4);
                 }
             }

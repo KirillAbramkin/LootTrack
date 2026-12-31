@@ -264,7 +264,7 @@
             "exp_hud": true
           },
           "trace": {
-            "ocr": true
+            "ocr": false
           },
           "alerts": {
             "enabled": true,
@@ -802,7 +802,7 @@
             "exp_hud": true
           },
           "trace": {
-            "ocr": true
+            "ocr": false
           },
           "alerts": {
             "enabled": true,
@@ -891,7 +891,7 @@
             "exp_hud": true
           },
           "trace": {
-            "ocr": true
+            "ocr": false
           },
           "alerts": {
             "enabled": true,
@@ -1937,7 +1937,7 @@
             "exp_hud": true
           },
           "trace": {
-            "ocr": true
+            "ocr": false
           },
           "alerts": {
             "enabled": true,
@@ -2024,7 +2024,7 @@
             "exp_hud": true
           },
           "trace": {
-            "ocr": true
+            "ocr": false
           },
           "alerts": {
             "enabled": true,

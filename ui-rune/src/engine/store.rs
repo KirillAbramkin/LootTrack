@@ -424,7 +424,7 @@ pub fn default_settings() -> Value {
             "exp_hud": true,
             "excluded_locations": LEGACY_DEFAULT_EXCLUDED_LOCATIONS
         },
-        "trace": { "ocr": true },
+        "trace": { "ocr": false },
         "alerts": { "enabled": true, "volume": 0.8, "tiers": [] },
         "fx": { "threshold": 0, "duration_seconds": 2.2, "intensity": 1.0, "monitor": 0 },
         "wizard": { "done": false },

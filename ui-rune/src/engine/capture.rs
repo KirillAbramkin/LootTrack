@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use image::{GrayImage, RgbImage};
+use image::RgbImage;
 use serde_json::{json, Value};
 
 use super::store::{read_json, value_as_int, write_json, Paths};
@@ -860,30 +860,63 @@ impl ScreenGrabber {
 // ChangeDetector (capture/grabber.py)
 // ---------------------------------------------------------------------------
 
+const DETECT_SIZE: usize = 32;
+const DETECT_LEN: usize = DETECT_SIZE * DETECT_SIZE;
+/// Порог шума по яркости (1/255): сдвиги фона игры на 1–2 единицы не считаем изменением.
+const DETECT_NOISE: u8 = 6;
+/// Сколько пикселей сетки должны измениться заметнее порога (≈3% от 1024).
+const DETECT_PIXELS_THRESHOLD: usize = 31;
+
+/// Детектор изменений области: безаллокационная сетка 32×32 из &RgbImage с порогом шума.
 pub struct ChangeDetector {
-    size: (u32, u32),
-    prev: Option<GrayImage>,
+    prev: Option<[u8; DETECT_LEN]>,
 }
 
 impl ChangeDetector {
     pub fn new() -> Self {
-        Self { size: (32, 32), prev: None }
+        Self { prev: None }
+    }
+
+    fn sample(image: &RgbImage) -> [u8; DETECT_LEN] {
+        let mut out = [0u8; DETECT_LEN];
+        let w = image.width() as usize;
+        let h = image.height() as usize;
+        if w == 0 || h == 0 {
+            return out;
+        }
+        let raw = image.as_raw();
+        for cy in 0..DETECT_SIZE {
+            let y = ((cy * h) / DETECT_SIZE).min(h - 1);
+            for cx in 0..DETECT_SIZE {
+                let x = ((cx * w) / DETECT_SIZE).min(w - 1);
+                let i = (y * w + x) * 3;
+                let r = raw[i] as u32;
+                let g = raw[i + 1] as u32;
+                let b = raw[i + 2] as u32;
+                out[cy * DETECT_SIZE + cx] = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
+            }
+        }
+        out
     }
 
     pub fn changed(&mut self, image: &RgbImage) -> bool {
-        let gray = image::DynamicImage::ImageRgb8(image.clone()).to_luma8();
-        let thumb = image::imageops::resize(&gray, self.size.0, self.size.1, image::imageops::FilterType::Triangle);
+        let cur = Self::sample(image);
         match &self.prev {
             None => {
-                self.prev = Some(thumb);
+                self.prev = Some(cur);
                 true
             }
             Some(prev) => {
-                let same = prev.as_raw() == thumb.as_raw();
-                if !same {
-                    self.prev = Some(thumb);
+                let changed = cur
+                    .iter()
+                    .zip(prev.iter())
+                    .filter(|(a, b)| a.abs_diff(**b) > DETECT_NOISE)
+                    .count()
+                    >= DETECT_PIXELS_THRESHOLD;
+                if changed {
+                    self.prev = Some(cur);
                 }
-                !same
+                changed
             }
         }
     }
@@ -985,5 +1018,34 @@ mod tests {
         let raw3 = read_json(&path, Value::Null);
         assert!(raw3["regions"]["character"].is_null());
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod change_detector_tests {
+    use super::ChangeDetector;
+    use image::{Rgb, RgbImage};
+
+    fn frame(color: [u8; 3]) -> RgbImage {
+        RgbImage::from_pixel(64, 64, Rgb(color))
+    }
+
+    #[test]
+    fn detector_ignores_small_noise_and_detects_real_change() {
+        let mut d = ChangeDetector::new();
+        let base = frame([20, 20, 20]);
+        assert!(d.changed(&base), "первый кадр — всегда изменение");
+        assert!(!d.changed(&base), "тот же кадр — не изменение");
+        let noisy = frame([23, 23, 23]);
+        assert!(!d.changed(&noisy), "малый шум фона игнорируется");
+        let mut changed = frame([20, 20, 20]);
+        for y in 0..64 {
+            for x in 0..40 {
+                changed.put_pixel(x, y, Rgb([240, 240, 240]));
+            }
+        }
+        assert!(d.changed(&changed), "реальное изменение обнаружено");
+        d.reset();
+        assert!(d.changed(&changed), "после reset — снова изменение");
     }
 }

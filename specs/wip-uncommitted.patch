@@ -1,0 +1,2002 @@
+diff --git a/docs/BUILD.md b/docs/BUILD.md
+index 994e7f7..93dae3f 100644
+--- a/docs/BUILD.md
++++ b/docs/BUILD.md
+@@ -72,3 +72,10 @@ docs/          скриншоты и эта документация
+ 
+ Подробности по Rust-части и параметрам запуска — в
+ [ui-rune/README.md](../ui-rune/README.md).
++
++## Диагностика OCR (только для разработчиков)
++
++- `trace.ocr` (`settings.json`) по умолчанию `false` — это тестовый параметр.
++- Включение: `trace.ocr: true` или переменная окружения `LOOTTRACK_TRACE_OCR=1`.
++- Файл `trace.log` пишется в папке данных, ротируется и ограничен по размеру
++  (`TRACE_MAX_BYTES`); не оставляйте включённым в обычной игре.
+diff --git a/ui-rune/README.md b/ui-rune/README.md
+index 4918b49..397acb5 100644
+--- a/ui-rune/README.md
++++ b/ui-rune/README.md
+@@ -594,3 +594,11 @@ cargo run -- --list-scenes
+ Сцены аналитики (панель, вкладка «Аналитика», подвкладки): `analytics-window`
+ («Обзор»), `analytics-sessions`, `analytics-trophies`, `analytics-monsters`,
+ `analytics-locations`, `analytics-location-picker`.
++
++## Диагностика OCR (только для разработчиков)
++
++Параметр `trace.ocr` в `settings.json` — **тестовый/диагностический**, по умолчанию `false`.
++Он включает подробный `trace.log` (ротация и лимит размера — как у основного лога; файл лежит
++рядом с `loottrack.log` в папке данных). Включить: ключ `trace.ocr: true` в `settings.json`
++или переменная окружения `LOOTTRACK_TRACE_OCR=1` (имеет приоритет). Для обычных пользователей
++трассировка не нужна и в UI не выносится.
+diff --git a/ui-rune/src/engine/capture.rs b/ui-rune/src/engine/capture.rs
+index df15b68..8ee00ae 100644
+--- a/ui-rune/src/engine/capture.rs
++++ b/ui-rune/src/engine/capture.rs
+@@ -5,7 +5,7 @@ use std::fs;
+ use std::path::PathBuf;
+ use std::time::{Duration, Instant};
+ 
+-use image::{GrayImage, RgbImage};
++use image::RgbImage;
+ use serde_json::{json, Value};
+ 
+ use super::store::{read_json, value_as_int, write_json, Paths};
+@@ -860,30 +860,63 @@ impl ScreenGrabber {
+ // ChangeDetector (capture/grabber.py)
+ // ---------------------------------------------------------------------------
+ 
++const DETECT_SIZE: usize = 32;
++const DETECT_LEN: usize = DETECT_SIZE * DETECT_SIZE;
++/// Порог шума по яркости (1/255): сдвиги фона игры на 1–2 единицы не считаем изменением.
++const DETECT_NOISE: u8 = 6;
++/// Сколько пикселей сетки должны измениться заметнее порога (≈3% от 1024).
++const DETECT_PIXELS_THRESHOLD: usize = 31;
++
++/// Детектор изменений области: безаллокационная сетка 32×32 из &RgbImage с порогом шума.
+ pub struct ChangeDetector {
+-    size: (u32, u32),
+-    prev: Option<GrayImage>,
++    prev: Option<[u8; DETECT_LEN]>,
+ }
+ 
+ impl ChangeDetector {
+     pub fn new() -> Self {
+-        Self { size: (32, 32), prev: None }
++        Self { prev: None }
++    }
++
++    fn sample(image: &RgbImage) -> [u8; DETECT_LEN] {
++        let mut out = [0u8; DETECT_LEN];
++        let w = image.width() as usize;
++        let h = image.height() as usize;
++        if w == 0 || h == 0 {
++            return out;
++        }
++        let raw = image.as_raw();
++        for cy in 0..DETECT_SIZE {
++            let y = ((cy * h) / DETECT_SIZE).min(h - 1);
++            for cx in 0..DETECT_SIZE {
++                let x = ((cx * w) / DETECT_SIZE).min(w - 1);
++                let i = (y * w + x) * 3;
++                let r = raw[i] as u32;
++                let g = raw[i + 1] as u32;
++                let b = raw[i + 2] as u32;
++                out[cy * DETECT_SIZE + cx] = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
++            }
++        }
++        out
+     }
+ 
+     pub fn changed(&mut self, image: &RgbImage) -> bool {
+-        let gray = image::DynamicImage::ImageRgb8(image.clone()).to_luma8();
+-        let thumb = image::imageops::resize(&gray, self.size.0, self.size.1, image::imageops::FilterType::Triangle);
++        let cur = Self::sample(image);
+         match &self.prev {
+             None => {
+-                self.prev = Some(thumb);
++                self.prev = Some(cur);
+                 true
+             }
+             Some(prev) => {
+-                let same = prev.as_raw() == thumb.as_raw();
+-                if !same {
+-                    self.prev = Some(thumb);
++                let changed = cur
++                    .iter()
++                    .zip(prev.iter())
++                    .filter(|(a, b)| a.abs_diff(**b) > DETECT_NOISE)
++                    .count()
++                    >= DETECT_PIXELS_THRESHOLD;
++                if changed {
++                    self.prev = Some(cur);
+                 }
+-                !same
++                changed
+             }
+         }
+     }
+@@ -987,3 +1020,32 @@ mod tests {
+         let _ = fs::remove_dir_all(path.parent().unwrap());
+     }
+ }
++
++#[cfg(test)]
++mod change_detector_tests {
++    use super::ChangeDetector;
++    use image::{Rgb, RgbImage};
++
++    fn frame(color: [u8; 3]) -> RgbImage {
++        RgbImage::from_pixel(64, 64, Rgb(color))
++    }
++
++    #[test]
++    fn detector_ignores_small_noise_and_detects_real_change() {
++        let mut d = ChangeDetector::new();
++        let base = frame([20, 20, 20]);
++        assert!(d.changed(&base), "первый кадр — всегда изменение");
++        assert!(!d.changed(&base), "тот же кадр — не изменение");
++        let noisy = frame([23, 23, 23]);
++        assert!(!d.changed(&noisy), "малый шум фона игнорируется");
++        let mut changed = frame([20, 20, 20]);
++        for y in 0..64 {
++            for x in 0..40 {
++                changed.put_pixel(x, y, Rgb([240, 240, 240]));
++            }
++        }
++        assert!(d.changed(&changed), "реальное изменение обнаружено");
++        d.reset();
++        assert!(d.changed(&changed), "после reset — снова изменение");
++    }
++}
+diff --git a/ui-rune/src/engine/commands.rs b/ui-rune/src/engine/commands.rs
+index 4fc598b..bf18a5f 100644
+--- a/ui-rune/src/engine/commands.rs
++++ b/ui-rune/src/engine/commands.rs
+@@ -940,7 +940,7 @@ impl Engine {
+         if let Some(chat_region) = chat {
+             if let Some(image) = self.grabber.grab_region(hwnd, &chat_region, origin) {
+                 if let Some(ocr) = self.ocr.as_mut() {
+-                    chat_lines = ocr.read_chat_lines(&image);
++                    chat_lines = ocr.read_chat_lines(&image).unwrap_or_default();
+                     chat_lines.truncate(4);
+                 }
+             }
+@@ -955,7 +955,7 @@ impl Engine {
+         if let Some(exp_region) = exp {
+             if let Some(image) = self.grabber.grab_region(hwnd, &exp_region, origin) {
+                 if let Some(ocr) = self.ocr.as_mut() {
+-                    exp_lines = ocr.read_chat_lines(&image);
++                    exp_lines = ocr.read_chat_lines(&image).unwrap_or_default();
+                     exp_lines.truncate(4);
+                 }
+             }
+diff --git a/ui-rune/src/engine/mod.rs b/ui-rune/src/engine/mod.rs
+index 09a9d3d..383917d 100644
+--- a/ui-rune/src/engine/mod.rs
++++ b/ui-rune/src/engine/mod.rs
+@@ -17,6 +17,7 @@ pub mod store;
+ use std::fs::{self, File, OpenOptions};
+ use std::io::Write as IoWrite;
+ use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+ use std::sync::{Arc, Mutex, OnceLock};
+ use std::time::{Duration, Instant};
+@@ -42,15 +43,36 @@ use store::{open_database, CardBook, Database, MonsterBook, Paths, PriceBook, Se
+ // Логирование и трассировка
+ // ---------------------------------------------------------------------------
+ 
++struct LogFile {
++    file: Option<File>,
++    size: u64,
++}
++
+ struct Logger {
+     path: PathBuf,
+-    file: Mutex<Option<File>>,
++    inner: Mutex<LogFile>,
+ }
+ 
+ static LOGGER: OnceLock<Logger> = OnceLock::new();
+ 
+ const LOG_MAX_BYTES: u64 = 2_000_000;
+ const LOG_BACKUPS: usize = 3;
++/// Лимит trace.log (ротация как у основного лога); трассировка — только dev/тесты.
++const TRACE_MAX_BYTES: u64 = 2_000_000;
++/// Минимальный интервал проверки чата при активном чате (новые строки идут).
++const CHAT_ACTIVE_GAP_SECONDS: f64 = 0.35;
++
++fn rotate_with_backups(path: &Path, backups: usize) {
++    for i in (1..=backups).rev() {
++        let from = if i == 1 {
++            path.to_path_buf()
++        } else {
++            PathBuf::from(format!("{}.{}", path.display(), i - 1))
++        };
++        let to = PathBuf::from(format!("{}.{}", path.display(), i));
++        let _ = fs::rename(&from, &to);
++    }
++}
+ 
+ pub fn setup_logging(paths: &Paths) {
+     let path = paths.log_file();
+@@ -58,42 +80,38 @@ pub fn setup_logging(paths: &Paths) {
+         let _ = fs::create_dir_all(parent);
+     }
+     let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+-    let _ = LOGGER.set(Logger { path, file: Mutex::new(file) });
++    let size = file.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
++    let _ = LOGGER.set(Logger { path, inner: Mutex::new(LogFile { file, size }) });
++}
++
++/// Пора ли ротировать файл: текущий размер + новая строка превышают лимит.
++fn needs_rotation(size: u64, add: u64, max: u64) -> bool {
++    size.saturating_add(add) > max
++}
++
++/// Пора ли читать чат: прошёл интервал (активный или обычный) либо наступил force-OCR.
++fn chat_due(elapsed_secs: f64, force_seconds: f64, gap_secs: f64) -> bool {
++    elapsed_secs >= force_seconds || elapsed_secs >= gap_secs
+ }
+ 
+ fn log_line(level: &str, target: &str, msg: &str) {
+     let Some(logger) = LOGGER.get() else { return };
+-    let Ok(mut guard) = logger.file.lock() else { return };
+-    if let Some(f) = guard.as_ref() {
+-        if f.metadata().map(|m| m.len() >= LOG_MAX_BYTES).unwrap_or(false) {
+-            drop(guard);
+-            for i in (1..=LOG_BACKUPS).rev() {
+-                let from = if i == 1 {
+-                    logger.path.clone()
+-                } else {
+-                    PathBuf::from(format!("{}.{}", logger.path.display(), i - 1))
+-                };
+-                let to = PathBuf::from(format!("{}.{}", logger.path.display(), i));
+-                let _ = fs::rename(&from, &to);
+-            }
+-            let reopened = OpenOptions::new().create(true).append(true).open(&logger.path).ok();
+-            if let Ok(mut g) = logger.file.lock() {
+-                *g = reopened;
+-            }
+-            let Ok(mut g) = logger.file.lock() else { return };
+-            if let Some(f) = g.as_mut() {
+-                let line = format!("{} {:<7} {:<14} {}\n", Local::now().format("%H:%M:%S"), level, target, msg);
+-                let _ = f.write_all(line.as_bytes());
+-                let _ = f.flush();
+-            }
+-            return;
+-        }
+-    }
+-    if let Some(f) = guard.as_mut() {
+-        let line = format!("{} {:<7} {:<14} {}\n", Local::now().format("%H:%M:%S"), level, target, msg);
+-        let _ = f.write_all(line.as_bytes());
++    let Ok(mut guard) = logger.inner.lock() else { return };
++    let line = format!("{} {:<7} {:<14} {}\n", Local::now().format("%Y-%m-%d %H:%M:%S"), level, target, msg);
++    if needs_rotation(guard.size, line.len() as u64, LOG_MAX_BYTES) {
++        guard.file = None;
++        rotate_with_backups(&logger.path, LOG_BACKUPS);
++        guard.file = OpenOptions::new().create(true).append(true).open(&logger.path).ok();
++        guard.size = guard.file.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
++    }
++    let mut written = false;
++    if let Some(f) = guard.file.as_mut() {
++        written = f.write_all(line.as_bytes()).is_ok();
+         let _ = f.flush();
+     }
++    if written {
++        guard.size = guard.size.saturating_add(line.len() as u64);
++    }
+ }
+ 
+ pub fn log_debug(target: &str, msg: &str) { log_line("DEBUG", target, msg); }
+@@ -103,34 +121,59 @@ pub fn log_error(target: &str, msg: &str) { log_line("ERROR", target, msg); }
+ 
+ struct TraceState {
+     file: Option<File>,
++    path: Option<PathBuf>,
+     frame: u64,
++    size: u64,
+ }
+ 
+-static TRACE: Mutex<TraceState> = Mutex::new(TraceState { file: None, frame: 0 });
++static TRACE: Mutex<TraceState> = Mutex::new(TraceState { file: None, path: None, frame: 0, size: 0 });
++/// Быстрый lock-free признак «трассировка включена» (без мьютекса в горячем цикле).
++static TRACE_ON: AtomicBool = AtomicBool::new(false);
+ 
+ pub fn trace_setup(enabled: bool, path: Option<&Path>) {
+     if !enabled {
++        TRACE_ON.store(false, Ordering::Relaxed);
+         return;
+     }
+     let Ok(mut state) = TRACE.lock() else { return };
+     if state.file.is_some() {
++        TRACE_ON.store(true, Ordering::Relaxed);
+         return;
+     }
+     if let Some(path) = path {
+         state.file = File::create(path).ok();
++        state.path = state.file.as_ref().map(|_| path.to_path_buf());
++        state.size = 0;
++        TRACE_ON.store(state.file.is_some(), Ordering::Relaxed);
+     }
+ }
+ 
+ pub fn trace_enabled() -> bool {
+-    TRACE.lock().map(|s| s.file.is_some()).unwrap_or(false)
++    TRACE_ON.load(Ordering::Relaxed)
+ }
+ 
+ pub fn trace_write(message: &str) {
++    if !trace_enabled() {
++        return;
++    }
+     let Ok(mut state) = TRACE.lock() else { return };
+-    let Some(file) = state.file.as_mut() else { return };
+     let line = format!("{} {}\n", Local::now().format("%H:%M:%S%.3f"), message);
+-    let _ = file.write_all(line.as_bytes());
+-    let _ = file.flush();
++    if needs_rotation(state.size, line.len() as u64, TRACE_MAX_BYTES) {
++        if let Some(path) = state.path.clone() {
++            state.file = None;
++            rotate_with_backups(&path, LOG_BACKUPS);
++            state.file = OpenOptions::new().create(true).append(true).open(&path).ok();
++            state.size = state.file.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
++        }
++    }
++    let mut written = false;
++    if let Some(file) = state.file.as_mut() {
++        written = file.write_all(line.as_bytes()).is_ok();
++        let _ = file.flush();
++    }
++    if written {
++        state.size = state.size.saturating_add(line.len() as u64);
++    }
+ }
+ 
+ pub fn trace_next_frame() -> u64 {
+@@ -255,6 +298,8 @@ fn stats_message(
+     snapshot: &parser::StatsSnapshot,
+     window_found: bool,
+     paused: bool,
++    town_paused: bool,
++    manual_paused: bool,
+     last_event: &str,
+     ocr: Option<Value>,
+     item_values: &std::collections::BTreeMap<String, i64>,
+@@ -269,6 +314,8 @@ fn stats_message(
+     obj.insert("v".to_string(), json!(PROTOCOL_VERSION));
+     obj.insert("window_found".to_string(), json!(window_found));
+     obj.insert("paused".to_string(), json!(paused));
++    obj.insert("town_paused".to_string(), json!(town_paused));
++    obj.insert("manual_paused".to_string(), json!(manual_paused));
+     obj.insert("last_event".to_string(), json!(last_event));
+     obj.insert("item_values".to_string(), json!(item_values));
+     obj.insert("exp_enabled".to_string(), json!(exp_enabled));
+@@ -352,6 +399,8 @@ pub struct Engine {
+     pub last_loc_scan: Option<Instant>,
+     pub last_exp_ocr: Option<Instant>,
+     pub exp_primed: bool,
++    pub chat_primed: bool,
++    pub chat_active_until: Option<Instant>,
+     pub last_char_scan: Option<Instant>,
+     /// Кандидат на смену ника (нужно два одинаковых чтения OCR подряд).
+     pub pending_character: Option<String>,
+@@ -378,9 +427,15 @@ fn open_base_database(paths: &Paths) -> Option<Arc<Mutex<Database>>> {
+     )
+ }
+ 
+-/// Открывает БД активного профиля; если база нового профиля не открылась —
+-/// возвращается к базовому профилю (данные не теряются).
+-fn open_active_profile_database(paths: &Paths, registry: &mut ProfileRegistry) -> Option<Arc<Mutex<Database>>> {
++/// Открывает БД активного профиля; если база профиля не открылась (например,
++/// временно заблокирована) — работает на базовой БД только в рамках этого запуска.
++/// Реестр (`profiles.json`) и выбранный профиль НЕ меняются: после устранения
++/// причины и перезапуска приложение снова откроет нужный профиль.
++/// Возвращает `(db, Some(идентификатор проблемного профиля))` для notice в UI.
++fn open_active_profile_database(
++    paths: &Paths,
++    registry: &ProfileRegistry,
++) -> (Option<Arc<Mutex<Database>>>, Option<String>) {
+     let id = registry.active.clone();
+     let db = if id == BASE_PROFILE_ID {
+         open_base_database(paths)
+@@ -388,15 +443,13 @@ fn open_active_profile_database(paths: &Paths, registry: &mut ProfileRegistry) -
+         open_database(&registry.db_path(&id), None, None, None, None)
+     };
+     if db.is_some() || id == BASE_PROFILE_ID {
+-        return db;
++        return (db, None);
+     }
+     log_warn(
+         "data.profiles",
+-        &format!("Не удалось открыть базу профиля {} — переключаюсь на базовый", id),
++        &format!("Не удалось открыть базу профиля {} — временно работаю на базовой (профиль не изменён)", id),
+     );
+-    registry.active = BASE_PROFILE_ID.to_string();
+-    let _ = registry.save();
+-    open_base_database(paths)
++    (open_base_database(paths), Some(id))
+ }
+ 
+ /// Обработка одного чтения OCR ника: `(новый pending, ник к применению)`.
+@@ -544,9 +597,15 @@ impl Engine {
+         // Имя профиля в HUD не показываем (решение пользователя): никаких notice
+         // с именем профиля; статус — только в ответе команды для панели.
+         let prev_location = self.stats.location.clone();
++        let prev_active = self.profiles.active.clone();
+         let saved = self.try_save()?;
+         self.activate_profile_storage(id)?;
+-        self.profiles.set_active(id)?;
++        if let Err(err) = self.profiles.set_active(id) {
++            // Откат: возвращаем и реестр, и открытую БД/цены/сессии к прежнему профилю.
++            self.profiles.active = prev_active.clone();
++            let _ = self.activate_profile_storage(&prev_active);
++            return Err(err);
++        }
+         self.stats.reset();
+         // Другой профиль — другой сервер: логическая сессия HUD начинается заново.
+         self.session.reset();
+@@ -560,6 +619,9 @@ impl Engine {
+         self.char_detector.reset();
+         self.last_char_scan = None;
+         self.pending_character = None;
++        self.parser.reset();
++        self.chat_primed = false;
++        self.chat_active_until = None;
+         self.last_save = Instant::now();
+         log_info(
+             "data.profiles",
+@@ -589,7 +651,7 @@ impl Engine {
+         let capture = CaptureConfig::load(paths.config_file());
+         let mut profiles = ProfileRegistry::load(&paths.data_dir);
+         profiles.ensure_file();
+-        let db = open_active_profile_database(&paths, &mut profiles);
++        let (db, profile_fallback) = open_active_profile_database(&paths, &profiles);
+         let active_id = profiles.active.clone();
+         let cards_db = paths.cards_db();
+         let cards = CardBook::load(&cards_db);
+@@ -623,7 +685,7 @@ impl Engine {
+         let window = GameWindow::new(&capture.window_title());
+         let grabber = ScreenGrabber::new();
+         let _ = &mut store;
+-        Ok(Self {
++        let mut engine = Self {
+             paths,
+             settings,
+             capture,
+@@ -652,6 +714,8 @@ impl Engine {
+             last_loc_scan: None,
+             last_exp_ocr: None,
+             exp_primed: false,
++            chat_primed: false,
++            chat_active_until: None,
+             last_char_scan: None,
+             pending_character: None,
+             silent_streak: 0,
+@@ -665,7 +729,14 @@ impl Engine {
+             skip_detail: String::new(),
+             last_emit: Instant::now(),
+             emit,
+-        })
++        };
++        if profile_fallback.is_some() {
++            engine.notify(
++                "Не удалось открыть базу профиля (файл занят или повреждён). Временно используется базовая база; активный профиль не изменён — перезапустите LootTrack после устранения причины.",
++                "error",
++            );
++        }
++        Ok(engine)
+     }
+ 
+     pub fn emit_json(&mut self, value: Value) {
+@@ -690,6 +761,8 @@ impl Engine {
+             &snapshot,
+             self.window_found,
+             paused,
++            self.town_paused,
++            self.paused_flag,
+             &last_event,
+             ocr,
+             &item_values,
+@@ -713,6 +786,9 @@ impl Engine {
+         self.loc_detector.reset();
+         self.exp_detector.reset();
+         self.char_detector.reset();
++        self.parser.reset();
++        self.chat_primed = false;
++        self.chat_active_until = None;
+         self.last_ocr = None;
+         self.last_loc_scan = None;
+         self.last_exp_ocr = None;
+@@ -764,20 +840,27 @@ impl Engine {
+         self.emit_json(msg);
+     }
+ 
+-    fn process_chat(&mut self, image: &image::RgbImage, prime: bool) {
++    /// Обрабатывает кадр чата; `false` — OCR не удался (кадр не считается прочитанным).
++    fn process_chat(&mut self, image: &image::RgbImage, prime: bool) -> bool {
+         let lines = match self.ocr.as_mut() {
+-            Some(ocr) => ocr.read_chat_lines_with_slots(image),
+-            None => return,
++            Some(ocr) => match ocr.read_chat_lines_with_slots(image) {
++                Ok(lines) => lines,
++                Err(_) => {
++                    self.chat_detector.reset();
++                    return false;
++                }
++            },
++            None => return false,
+         };
+         if prime {
+             let texts: Vec<String> = lines.into_iter().map(|(line, _, _)| line).collect();
+             let count = self.parser.prime(&texts, &mut self.book);
+             let _ = count;
+-            return;
++            return true;
+         }
+         let events = self.parser.parse_frame_slots(&lines, &self.stats.location, &mut self.book);
+         if events.is_empty() {
+-            return;
++            return true;
+         }
+         for event in &events {
+             self.stats.apply(event);
+@@ -789,6 +872,7 @@ impl Engine {
+             ocr.note_drops(events.len());
+         }
+         self.push_stats();
++        true
+     }
+ 
+     fn fire_alert(&mut self, event: ItemEvent) {
+@@ -1095,21 +1179,34 @@ impl Engine {
+         self.save();
+     }
+ 
+-    /// Один цикл опроса; возвращает (primed, дополнительная задержка).
+-    fn cycle(&mut self, primed: bool) -> (bool, Option<Duration>) {
++    /// Пересинхронизация чата/опыта после паузы, смены областей или профиля:
++    /// строки, накопившиеся за это время, не должны засчитываться как новый дроп.
++    fn resync_after_pause(&mut self) {
++        self.parser.reset();
++        self.chat_detector.reset();
++        self.exp_detector.reset();
++        self.chat_primed = false;
++        self.chat_active_until = None;
++        self.last_ocr = None;
++        self.exp_primed = false;
++        self.last_exp_ocr = None;
++    }
++
++    /// Один цикл опроса; возвращает дополнительную задержку до следующего цикла.
++    fn cycle(&mut self) -> Option<Duration> {
+         if self.reload_pending {
+             self.reload_pending = false;
+             self.reload_capture_now();
+         }
+         if !self.window.find(false) {
+             self.report_window(false);
+-            return (primed, Some(Duration::from_secs(1)));
++            return Some(Duration::from_secs(1));
+         }
+         self.report_window(true);
+         if self.window.is_minimized() {
+             // Не разворачиваем игру и не читаем экран, пока она свёрнута:
+             // иначе OCR может прочитать чужое окно/панель задач вместо игры.
+-            return (primed, Some(Duration::from_secs(1)));
++            return Some(Duration::from_secs(1));
+         }
+         let client_size = self.window.client_size();
+         let origin = self.window.client_origin();
+@@ -1121,100 +1218,114 @@ impl Engine {
+                     &format!("Нулевой размер клиента игры: {:?}, origin {:?}", client_size, origin),
+                 );
+             }
+-            return (primed, Some(Duration::from_secs(1)));
++            return Some(Duration::from_secs(1));
+         }
+         if self.town_paused {
+             let now = Instant::now();
+             self.scan_location(client_size, origin, now);
+             self.scan_character(client_size, origin, now);
+             self.autosave();
+-            return (primed, None);
++            return None;
+         }
+-        let Some(chat_region) = self.capture.resolve("chat", client_size) else {
++        let now = Instant::now();
++        let force_seconds = self.settings.get_f64("engine.force_ocr_seconds", 6.0);
++        let gap = self.settings.get_f64("engine.ocr_min_gap", 1.0).max(0.05);
++        let silence_limit = self.settings.get_i64("engine.force_silence", 4);
++        let mut chat_wait: Option<Duration> = None;
++        let chat_region = self.capture.resolve("chat", client_size);
++        if chat_region.is_none() {
+             if !self.warned_no_region {
+                 self.warned_no_region = true;
+                 self.notify("Область чата не задана. Меню → Настройки → Выбрать область.", "warn");
+             }
+-            return (primed, Some(Duration::from_secs(2)));
+-        };
+-        let Some(image) = self
+-            .grabber
+-            .grab_region(self.window.hwnd(), &chat_region, origin)
+-        else {
+-            if self.grabber.occluded {
+-                return (primed, Some(Duration::from_millis(250)));
+-            }
+-            if self.grabber.failed {
+-                return (primed, Some(Duration::from_secs(1)));
+-            }
+-            if !self.warned_grab {
+-                self.warned_grab = true;
+-                log_warn(
+-                    "engine",
+-                    &format!(
+-                        "Захват чата вернул пустой кадр: область {:?}, клиент {:?}, origin {:?}",
+-                        chat_region.as_list(), client_size, origin
+-                    ),
+-                );
+-            }
+-            return (primed, None);
+-        };
+-        let now = Instant::now();
+-        let mut primed = primed;
+-        if !primed {
+-            self.last_ocr = Some(now);
+-            self.process_chat(&image, true);
+-            log_info("engine", "Чат синхронизирован, слежу за новыми строками");
+-            primed = true;
+         } else {
+-            let elapsed = self
+-                .last_ocr
+-                .map(|t| now.duration_since(t).as_secs_f64())
+-                .unwrap_or(f64::MAX);
+-            let force_seconds = self.settings.get_f64("engine.force_ocr_seconds", 6.0);
+-            let gap = self.settings.get_f64("engine.ocr_min_gap", 1.0);
+-            let force_time = elapsed >= force_seconds;
+-            let settled = elapsed >= gap;
+-            let changed = if settled { self.chat_detector.changed(&image) } else { false };
+-            let silence_limit = self.settings.get_i64("engine.force_silence", 4);
+-            let mut force = force_time;
+-            let mut suppressed = false;
+-            if force && silence_limit > 0 && (self.silent_streak as i64) >= silence_limit {
+-                force = false;
+-                suppressed = true;
+-                self.trace_skip(
+-                    "force-OCR выключен: картинка стабильна",
+-                    &format!("{} циклов без изменений", self.silent_streak),
+-                );
+-            }
+-            if force || (settled && changed) {
+-                self.flush_skip_trace();
+-                self.last_ocr = Some(now);
+-                self.silent_streak = 0;
+-                self.process_chat(&image, false);
+-            } else if !settled {
+-                self.trace_skip(
+-                    "ждём паузу между чтениями",
+-                    &format!("прошло {:.2}с из {:.2}с", elapsed, gap),
+-                );
+-            } else {
+-                self.silent_streak += 1;
+-                if !suppressed {
+-                    self.trace_skip(
+-                        "картинка чата не изменилась",
+-                        &format!("{:.2}с с последнего чтения", elapsed),
+-                    );
++            let elapsed = self.last_ocr.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(f64::MAX);
++            let active = self.chat_active_until.map(|t| now < t).unwrap_or(false);
++            let due_gap = if active { CHAT_ACTIVE_GAP_SECONDS } else { gap };
++            if !self.chat_primed || chat_due(elapsed, force_seconds, due_gap) {
++                let region = chat_region.expect("chat_region checked");
++                match self.grabber.grab_region(self.window.hwnd(), &region, origin) {
++                    Some(image) => {
++                        let now = Instant::now();
++                        if !self.chat_primed {
++                            self.last_ocr = Some(now);
++                            if self.process_chat(&image, true) {
++                                log_info("engine", "Чат синхронизирован, слежу за новыми строками");
++                                self.chat_primed = true;
++                            } else {
++                                self.chat_detector.reset();
++                            }
++                        } else {
++                            let elapsed = self.last_ocr.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(f64::MAX);
++                            let active = self.chat_active_until.map(|t| now < t).unwrap_or(false);
++                            let due_gap = if active { CHAT_ACTIVE_GAP_SECONDS } else { gap };
++                            let force_time = elapsed >= force_seconds;
++                            let settled = elapsed >= due_gap;
++                            let changed = if settled { self.chat_detector.changed(&image) } else { false };
++                            let mut force = force_time;
++                            let mut suppressed = false;
++                            if force && silence_limit > 0 && (self.silent_streak as i64) >= silence_limit {
++                                force = false;
++                                suppressed = true;
++                                self.trace_skip(
++                                    "force-OCR выключен: картинка стабильна",
++                                    &format!("{} принудительных чтений без изменений", self.silent_streak),
++                                );
++                            }
++                            if force || (settled && changed) {
++                                self.flush_skip_trace();
++                                self.last_ocr = Some(now);
++                                if changed {
++                                    self.silent_streak = 0;
++                                    // На активном чате (идут новые строки) читаем чаще, чтобы пачка
++                                    // из 10–20 строк не успела уйти выше окна чата.
++                                    self.chat_active_until = Some(now + Duration::from_secs(5));
++                                } else {
++                                    self.silent_streak = self.silent_streak.saturating_add(1);
++                                }
++                                if !self.process_chat(&image, false) {
++                                    self.chat_detector.reset();
++                                }
++                            } else if !settled {
++                                self.trace_skip(
++                                    "ждём паузу между чтениями",
++                                    &format!("прошло {:.2}с из {:.2}с", elapsed, due_gap),
++                                );
++                            } else if !suppressed {
++                                self.trace_skip(
++                                    "картинка чата не изменилась",
++                                    &format!("{:.2}с с последнего чтения", elapsed),
++                                );
++                            }
++                            if force {
++                                self.push_stats();
++                            }
++                        }
++                    }
++                    None => {
++                        if self.grabber.occluded {
++                            chat_wait = Some(Duration::from_millis(250));
++                        } else if self.grabber.failed {
++                            chat_wait = Some(Duration::from_secs(1));
++                        } else if !self.warned_grab {
++                            self.warned_grab = true;
++                            log_warn(
++                                "engine",
++                                &format!(
++                                    "Захват чата вернул пустой кадр: область {:?}, клиент {:?}, origin {:?}",
++                                    region.as_list(), client_size, origin
++                                ),
++                            );
++                        }
++                    }
+                 }
+             }
+-            if force {
+-                self.push_stats();
+-            }
+         }
+         self.scan_location(client_size, origin, now);
+         self.scan_exp(client_size, origin, now);
+         self.scan_character(client_size, origin, now);
+         self.autosave();
+-        (primed, None)
++        chat_wait
+     }
+ 
+     fn scan_exp(&mut self, client_size: (i32, i32), origin: (i32, i32), now: Instant) {
+@@ -1241,11 +1352,19 @@ impl Engine {
+         else {
+             return;
+         };
++        // Время последнего снимка опыта обновляем сразу после захвата, а не только
++        // при изменении картинки: иначе статичная область снималась бы каждый цикл.
++        self.last_exp_ocr = Some(now);
+         if !self.exp_primed {
+-            self.last_exp_ocr = Some(now);
+             self.exp_detector.changed(&image);
+             let lines = match self.ocr.as_mut() {
+-                Some(ocr) => ocr.read_chat_lines(&image),
++                Some(ocr) => match ocr.read_chat_lines(&image) {
++                    Ok(lines) => lines,
++                    Err(_) => {
++                        self.exp_detector.reset();
++                        return;
++                    }
++                },
+                 None => return,
+             };
+             self.exp_parser.prime(&lines);
+@@ -1255,9 +1374,14 @@ impl Engine {
+         if !self.exp_detector.changed(&image) {
+             return;
+         }
+-        self.last_exp_ocr = Some(now);
+         let lines = match self.ocr.as_mut() {
+-            Some(ocr) => ocr.read_chat_lines(&image),
++            Some(ocr) => match ocr.read_chat_lines(&image) {
++                Ok(lines) => lines,
++                Err(_) => {
++                    self.exp_detector.reset();
++                    return;
++                }
++            },
+             None => return,
+         };
+         let events = self.exp_parser.parse_frame(&lines);
+@@ -1290,10 +1414,29 @@ impl Engine {
+             return;
+         }
+         if name == "resume" {
++            let was_paused = self.paused_flag;
+             self.paused_flag = false;
+             if !self.town_paused {
+                 self.stats.resume();
+             }
++            if was_paused {
++                self.resync_after_pause();
++            }
++            self.emit_result(id, true, None, "");
++            self.push_stats();
++            return;
++        }
++        if name == "toggle_pause" {
++            if self.paused_flag {
++                self.paused_flag = false;
++                if !self.town_paused {
++                    self.stats.resume();
++                }
++                self.resync_after_pause();
++            } else {
++                self.paused_flag = true;
++                self.stats.pause();
++            }
+             self.emit_result(id, true, None, "");
+             self.push_stats();
+             return;
+@@ -1389,7 +1532,6 @@ impl Engine {
+     pub fn run(&mut self, rx: Receiver<Vec<u8>>) {
+         log_info("engine", "Движок запущен");
+         self.window_found = false;
+-        let mut primed = false;
+         let mut stats_pushed = false;
+         let mut stopping = false;
+         let mut next_cycle = Instant::now();
+@@ -1405,8 +1547,7 @@ impl Engine {
+                 }
+                 let mut extra_wait: Option<Duration> = None;
+                 if !self.paused_flag {
+-                    let (new_primed, wait) = self.cycle(primed);
+-                    primed = new_primed;
++                    let wait = self.cycle();
+                     extra_wait = wait;
+                     if !stats_pushed {
+                         self.push_stats();
+@@ -1470,7 +1611,9 @@ pub fn run_engine(
+     setup_logging(&paths);
+     paths.ensure_dirs();
+     let probe = Settings::load(paths.settings_file());
+-    if probe.get_bool("trace.ocr", true) {
++    // Трассировка OCR — только для тестов/диагностики разработчика; по умолчанию выключена.
++    let trace_env = std::env::var("LOOTTRACK_TRACE_OCR").ok().as_deref() == Some("1");
++    if trace_env || probe.get_bool("trace.ocr", false) {
+         trace_setup(true, Some(&paths.trace_file()));
+     }
+     let lang = probe.get_str("engine.ocr_lang", "rus+eng");
+@@ -2107,4 +2250,43 @@ mod tests {
+         assert_eq!(forest.gold, 100);
+         let _ = std::fs::remove_dir_all(&dir);
+     }
++
++    #[test]
++    fn log_rotation_threshold_uses_size_counter() {
++        assert!(!needs_rotation(0, 10, 100));
++        assert!(!needs_rotation(90, 10, 100));
++        assert!(needs_rotation(91, 10, 100));
++        assert!(needs_rotation(u64::MAX, 1, 100));
++    }
++
++    #[test]
++    fn chat_due_respects_gap_and_force() {
++        assert!(!chat_due(0.2, 6.0, 1.0));
++        assert!(chat_due(1.0, 6.0, 1.0));
++        assert!(chat_due(0.35, 6.0, 0.35), "активный чат читается чаще");
++        assert!(chat_due(6.0, 6.0, 1.0), "force-OCR срабатывает по времени");
++    }
++
++    #[test]
++    fn failed_profile_db_falls_back_locally_without_saving_registry() {
++        let dir = temp_dir("profile_fallback");
++        let dir_text = dir.to_string_lossy().to_string();
++        let paths = Paths::new(&dir_text, Some(&dir_text));
++        paths.ensure_dirs();
++        let mut registry = ProfileRegistry::load(&paths.data_dir);
++        registry.ensure_file();
++        let profile = registry.create("Боевой").expect("профиль создан");
++        registry.active = profile.id.clone();
++        registry.save();
++        let before = std::fs::read(registry.file()).expect("profiles.json читается");
++        // Делаем путь БД каталогом — SQLite не сможет открыть файл.
++        std::fs::create_dir_all(registry.db_path(&profile.id)).expect("каталог-заглушка");
++        let (db, failed) = open_active_profile_database(&paths, &registry);
++        assert!(db.is_some(), "должна открыться базовая БД");
++        assert_eq!(failed.as_deref(), Some(profile.id.as_str()));
++        assert_eq!(registry.active, profile.id, "выбранный профиль не меняется");
++        let after = std::fs::read(registry.file()).expect("profiles.json читается");
++        assert_eq!(before, after, "profiles.json не перезаписывается при fallback");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
+ }
+diff --git a/ui-rune/src/engine/ocr.rs b/ui-rune/src/engine/ocr.rs
+index 1e0babf..761ff5b 100644
+--- a/ui-rune/src/engine/ocr.rs
++++ b/ui-rune/src/engine/ocr.rs
+@@ -17,9 +17,11 @@ use super::parser::{clean_character, match_character_dictionary, same_character}
+ use super::store::Paths;
+ 
+ pub const MAX_OCR_WORKERS: usize = 5;
++/// В auto-режиме пул не растёт выше двух воркеров (бережём ядра игры).
++pub const AUTO_MAX_WORKERS: usize = 2;
+ const CHAT_PSM: u32 = 6;
+ const LINE_PSM: u32 = 7;
+-const AUTO_SLOW_MS: i64 = 100;
++const AUTO_SLOW_MS: i64 = 400;
+ const AUTO_DROP_WINDOW_S: f64 = 5.0;
+ const AUTO_DROP_THRESHOLD: usize = 3;
+ const AUTO_COOLDOWN_S: f64 = 60.0;
+@@ -96,7 +98,11 @@ pub fn select_workers(
+     let WorkersSetting::Auto = setting else {
+         return (setting.fixed_workers(), String::new());
+     };
+-    let desired = bands.clamp(1, MAX_OCR_WORKERS);
++    // Без сжатия/дёрганья: пул в auto только растёт до AUTO_MAX_WORKERS.
++    let desired = bands.clamp(1, AUTO_MAX_WORKERS).max(current.min(AUTO_MAX_WORKERS));
++    if desired <= current {
++        return (current, String::new());
++    }
+     if desired > 1 && last_chat_ms > AUTO_SLOW_MS {
+         return (desired, format!("медленно {} мс", last_chat_ms));
+     }
+@@ -534,6 +540,60 @@ fn resize_rgb(image: &RgbImage, scale: i64) -> RgbImage {
+     RgbImage::from_raw(out_w as u32, out_h as u32, out).unwrap_or_else(|| image.clone())
+ }
+ 
++/// Ланцош-ресайз одного серого канала (та же математика, что у resize_rgb,
++/// но без работы с тремя RGB-каналами: сначала rgb_to_gray, потом ресайз).
++fn resize_gray(src: &[u8], in_w: i32, in_h: i32, scale: i64) -> Vec<u8> {
++    let in_w = in_w.max(1);
++    let in_h = in_h.max(1);
++    if scale <= 1 {
++        let mut out = src.to_vec();
++        out.resize((in_w * in_h) as usize, 0);
++        return out;
++    }
++    let out_w = (in_w * scale as i32).max(1);
++    let out_h = (in_h * scale as i32).max(1);
++    let hc = precompute_coeffs(in_w, out_w);
++    let vc = precompute_coeffs(in_h, out_h);
++    let ybox_first = vc.bounds[0].0;
++    let (last_ymin, last_count) = vc.bounds[(out_h - 1) as usize];
++    let ybox_last = last_ymin + last_count;
++    let temp_h = (ybox_last - ybox_first).max(0) as usize;
++    let out_w_usize = out_w as usize;
++    let in_w_usize = in_w as usize;
++    let mut temp: Vec<u8> = vec![0; out_w_usize * temp_h];
++    let half = 1i64 << (RESAMPLE_PRECISION_BITS - 1);
++    for row in 0..temp_h {
++        let src_y = ybox_first as usize + row;
++        for xx in 0..out_w_usize {
++            let (xmin, count) = hc.bounds[xx];
++            let count = count as usize;
++            let kbase = xx * hc.ksize;
++            let mut ss = half;
++            for i in 0..count {
++                let px = src[src_y * in_w_usize + (xmin as usize + i)] as i64;
++                ss += px * hc.kk[kbase + i] as i64;
++            }
++            temp[row * out_w_usize + xx] = clip8_resample(ss);
++        }
++    }
++    let mut out: Vec<u8> = vec![0; out_w_usize * out_h as usize];
++    for yy in 0..out_h as usize {
++        let (ymin, count) = vc.bounds[yy];
++        let ymin = (ymin - ybox_first) as usize;
++        let count = count as usize;
++        let kbase = yy * vc.ksize;
++        for xx in 0..out_w_usize {
++            let mut ss = half;
++            for i in 0..count {
++                let px = temp[(ymin + i) * out_w_usize + xx] as i64;
++                ss += px * vc.kk[kbase + i] as i64;
++            }
++            out[yy * out_w_usize + xx] = clip8_resample(ss);
++        }
++    }
++    out
++}
++
+ fn mean_u8(data: &[u8]) -> f64 {
+     if data.is_empty() {
+         return 0.0;
+@@ -593,8 +653,9 @@ fn binarize(data: &[u8], mean_orig: f64) -> Vec<u8> {
+ }
+ 
+ fn pipeline_rgb_gray(image: &RgbImage, scale: i64) -> (Vec<u8>, f64) {
+-    let resized = resize_rgb(image, scale);
+-    let gray = rgb_to_gray(&resized);
++    // Серый канал до ресайза: один канал вместо трёх — примерно в 3 раза меньше работы.
++    let gray0 = rgb_to_gray(image);
++    let gray = resize_gray(&gray0, image.width() as i32, image.height() as i32, scale);
+     let m = mean_u8(&gray);
+     (gray, m)
+ }
+@@ -843,11 +904,16 @@ fn crop_character_text(image: &RgbImage) -> RgbImage {
+     image::imageops::crop_imm(image, left as u32, top as u32, (right - left) as u32, (bottom - top) as u32).to_image()
+ }
+ 
+-/// Увеличивает вырезку ника до высоты ~72 px (масштаб 3–6x, LANCZOS).
+-fn upscale_character(cropped: &RgbImage) -> RgbImage {
++/// Увеличивает серую вырезку ника до высоты ~72 px (масштаб 3–6x, LANCZOS).
++/// Сначала перевод в серый, потом ресайз одного канала.
++fn upscale_character(cropped: &RgbImage) -> (Vec<u8>, u32, u32) {
+     let h = cropped.height().max(1) as i64;
+     let scale = ((72 + h - 1) / h).clamp(3, 6);
+-    resize_rgb(cropped, scale)
++    let gray0 = rgb_to_gray(cropped);
++    let out = resize_gray(&gray0, cropped.width() as i32, cropped.height() as i32, scale);
++    let w = cropped.width().max(1) * scale as u32;
++    let hh = cropped.height().max(1) * scale as u32;
++    (out, w, hh)
+ }
+ 
+ fn pad_gray(data: Vec<u8>, w: u32, h: u32, pad: u32, fill: u8) -> GrayImage {
+@@ -862,9 +928,7 @@ fn pad_gray(data: Vec<u8>, w: u32, h: u32, pad: u32, fill: u8) -> GrayImage {
+ 
+ /// Вариант 1: обрезка текста + Otsu-бинаризация (тёмный текст на белом).
+ pub fn preprocess_for_character_binary(image: &RgbImage) -> GrayImage {
+-    let up = upscale_character(&crop_character_text(image));
+-    let (w, h) = (up.width(), up.height());
+-    let gray = rgb_to_gray(&up);
++    let (gray, w, h) = upscale_character(&crop_character_text(image));
+     let mean = mean_u8(&gray);
+     let inverted: Vec<u8> = gray.iter().map(|v| 255 - *v).collect();
+     let factor = if mean < 100.0 { 2.8 } else { 3.2 };
+@@ -877,9 +941,7 @@ pub fn preprocess_for_character_binary(image: &RgbImage) -> GrayImage {
+ /// Вариант 2: обрезка текста + серый контраст без жёсткой бинаризации
+ /// (Tesseract LSTM лучше читает антиалиасинг букв вроде «ц»).
+ pub fn preprocess_for_character_gray(image: &RgbImage) -> GrayImage {
+-    let up = upscale_character(&crop_character_text(image));
+-    let (w, h) = (up.width(), up.height());
+-    let gray = rgb_to_gray(&up);
++    let (gray, w, h) = upscale_character(&crop_character_text(image));
+     let mean = mean_u8(&gray);
+     let inverted: Vec<u8> = gray.iter().map(|v| 255 - *v).collect();
+     let factor = if mean < 100.0 { 2.2 } else { 2.6 };
+@@ -994,6 +1056,13 @@ impl OcrPool {
+         let handle = std::thread::Builder::new()
+             .name("ocr-worker".to_string())
+             .spawn(move || {
++                #[cfg(windows)]
++                unsafe {
++                    use windows_sys::Win32::System::Threading::{
++                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
++                    };
++                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++                }
+                 let api = TessApi::new(lib, &tessdata, &lang);
+                 match api {
+                     Ok(api) => {
+@@ -1061,7 +1130,8 @@ impl OcrPool {
+             .tx
+             .send(Job { image: image.clone(), psm, resp: tx })
+             .map_err(|_| "OCR-воркер остановлен".to_string())?;
+-        rx.recv().map_err(|_| "OCR-воркер не ответил".to_string())?
++        rx.recv_timeout(std::time::Duration::from_secs(5))
++            .map_err(|_| "OCR-воркер не ответил (таймаут)".to_string())?
+     }
+ 
+     fn pick_worker(&mut self) -> usize {
+@@ -1098,7 +1168,9 @@ impl OcrPool {
+             }
+             self.next = (self.next + bands.len()) % self.workers.len();
+             for (rx, y0) in receivers {
+-                let chunk = rx.recv().map_err(|_| "OCR-воркер не ответил".to_string())??;
++                let chunk = rx
++                    .recv_timeout(std::time::Duration::from_secs(5))
++                    .map_err(|_| "OCR-воркер не ответил (таймаут)".to_string())??;
+                 chunks.push((chunk, y0));
+             }
+         }
+@@ -1168,6 +1240,12 @@ struct OcrePoolHolder {
+ #[cfg(windows)]
+ impl OcrEngine {
+     pub fn new(paths: &Paths, lang: &str, scale: i64, workers: &Value) -> Result<Self, String> {
++        // Внутренние потоки Tesseract (OpenMP) ограничиваем одним, чтобы OCR не
++        // забирал ядра у игры. Ставим до загрузки libtesseract.
++        #[cfg(windows)]
++        unsafe {
++            std::env::set_var("OMP_THREAD_LIMIT", "1");
++        }
+         let setting = normalize_workers(Some(workers));
+         let (tess_dir, tessdata) = find_tesseract(paths)?;
+         let started = Instant::now();
+@@ -1291,28 +1369,38 @@ impl OcrEngine {
+ 
+     /// Распознаёт строки чата (фильтр > 5 символов) и сохраняет их bbox в
+     /// координатах исходного кадра (для определения слотов).
+-    fn read_chat_lines_raw(&mut self, image: &RgbImage) -> Vec<(String, Option<OcrLineBox>)> {
++    fn read_chat_lines_raw(
++        &mut self,
++        image: &RgbImage,
++        is_chat: bool,
++    ) -> Result<Vec<(String, Option<OcrLineBox>)>, String> {
+         let started = Instant::now();
+         let now = Instant::now();
+         let prep = preprocess_for_chat(image, self.scale);
+-        if self.workers_setting.is_auto() {
++        if is_chat && self.workers_setting.is_auto() {
+             let bands = split_bands(&prep, MAX_OCR_WORKERS).len();
+             self.apply_auto_workers(bands, now);
+         }
+-        let mut recognized: Vec<(String, Option<OcrLineBox>)> = Vec::new();
+-        match self.recognize_chat_prepared(&prep) {
++        let recognized: Vec<(String, Option<OcrLineBox>)> = match self.recognize_chat_prepared(&prep) {
+             Ok(rec) => {
+                 self.runs += 1;
+                 self.last_success = Some(Instant::now());
+-                recognized = rec.lines;
++                self.last_ms = started.elapsed().as_millis() as i64;
++                if is_chat {
++                    self.last_chat_ms = self.last_ms;
++                }
++                rec.lines
+             }
+             Err(err) => {
+                 self.failures += 1;
++                self.last_ms = started.elapsed().as_millis() as i64;
++                if is_chat {
++                    self.last_chat_ms = self.last_ms;
++                }
+                 super::log_warn("ocr", &format!("Ошибка OCR: {}", err));
++                return Err(err);
+             }
+-        }
+-        self.last_ms = started.elapsed().as_millis() as i64;
+-        self.last_chat_ms = self.last_ms;
++        };
+         let index = super::trace_next_frame();
+         if super::trace_enabled() {
+             super::trace_write(&format!(
+@@ -1336,19 +1424,24 @@ impl OcrEngine {
+         if super::trace_enabled() {
+             super::trace_write(&format!("  итого строк для парсера: {}", lines.len()));
+         }
+-        lines
++        Ok(lines)
+     }
+ 
+     /// Строки чата без определения слотов (опыт/локации и совместимость).
+-    pub fn read_chat_lines(&mut self, image: &RgbImage) -> Vec<String> {
+-        self.read_chat_lines_raw(image).into_iter().map(|(line, _)| line).collect()
++    pub fn read_chat_lines(&mut self, image: &RgbImage) -> Result<Vec<String>, String> {
++        self.read_chat_lines_raw(image, false)
++            .map(|raw| raw.into_iter().map(|(line, _)| line).collect())
+     }
+ 
+     /// Строки чата с определением слотов: `(строка, слоты 0..3, неуверенно)`.
+     /// Иконки ищутся только в строках «Получен предмет» с известным bbox.
+-    pub fn read_chat_lines_with_slots(&mut self, image: &RgbImage) -> Vec<(String, i64, bool)> {
+-        let raw = self.read_chat_lines_raw(image);
+-        raw.into_iter()
++    pub fn read_chat_lines_with_slots(
++        &mut self,
++        image: &RgbImage,
++    ) -> Result<Vec<(String, i64, bool)>, String> {
++        let raw = self.read_chat_lines_raw(image, true)?;
++        Ok(raw
++            .into_iter()
+             .map(|(line, rect)| {
+                 if is_item_line(&line) {
+                     if let Some(rect) = rect {
+@@ -1358,7 +1451,7 @@ impl OcrEngine {
+                 }
+                 (line, 0, false)
+             })
+-            .collect()
++            .collect())
+     }
+ 
+     pub fn read_line(&mut self, image: &RgbImage) -> Option<String> {
+@@ -1418,17 +1511,18 @@ impl OcrEngine {
+     /// Tesseract и сопоставление со справочником ников `engine.character_nicknames`.
+     pub fn read_character(&mut self, image: &RgbImage, nicknames: &[String]) -> Option<String> {
+         let started = Instant::now();
+-        let variants = [
+-            preprocess_for_character_binary(image),
+-            preprocess_for_character_gray(image),
+-            preprocess_for_character_fallback(image, self.scale),
+-        ];
+         let mut candidates: Vec<(String, i32)> = Vec::new();
+-        for (idx, prep) in variants.iter().enumerate() {
++        for idx in 0..3usize {
+             if idx == 2 && !candidates.is_empty() {
+                 break;
+             }
+-            let chunk = match self.recognize_line_prepared(prep) {
++            // Варианты предобработки считаем лениво: следующий — только если предыдущий не подошёл.
++            let prep = match idx {
++                0 => preprocess_for_character_binary(image),
++                1 => preprocess_for_character_gray(image),
++                _ => preprocess_for_character_fallback(image, self.scale),
++            };
++            let chunk = match self.recognize_line_prepared(&prep) {
+                 Ok(chunk) => {
+                     self.runs += 1;
+                     self.last_success = Some(Instant::now());
+@@ -1512,8 +1606,8 @@ impl OcrEngine {
+     pub fn close(&mut self) {}
+     pub fn note_drops(&mut self, _count: usize) {}
+     pub fn maintain(&mut self, _now: Option<Instant>) {}
+-    pub fn read_chat_lines(&mut self, _image: &RgbImage) -> Vec<String> { Vec::new() }
+-    pub fn read_chat_lines_with_slots(&mut self, _image: &RgbImage) -> Vec<(String, i64, bool)> { Vec::new() }
++    pub fn read_chat_lines(&mut self, _image: &RgbImage) -> Result<Vec<String>, String> { Ok(Vec::new()) }
++    pub fn read_chat_lines_with_slots(&mut self, _image: &RgbImage) -> Result<Vec<(String, i64, bool)>, String> { Ok(Vec::new()) }
+     pub fn read_line(&mut self, _image: &RgbImage) -> Option<String> { None }
+     pub fn read_character(&mut self, _image: &RgbImage, _nicknames: &[String]) -> Option<String> { None }
+     pub fn lag_seconds(&self) -> i64 { 0 }
+@@ -1537,10 +1631,13 @@ mod tests {
+ 
+     #[test]
+     fn workers_select() {
+-        assert_eq!(select_workers(WorkersSetting::Auto, 1, 3, 150, 0), (3, "медленно 150 мс".to_string()));
+-        assert_eq!(select_workers(WorkersSetting::Auto, 1, 1, 150, 5), (1, String::new()));
+-        assert_eq!(select_workers(WorkersSetting::Auto, 1, 5, 50, 3), (5, "дропы 3/5 с".to_string()));
+-        assert_eq!(select_workers(WorkersSetting::Fixed(2), 1, 5, 200, 9), (2, String::new()));
++        // Auto ограничен двумя воркерами; порог медленного чтения — 400 мс.
++        assert_eq!(select_workers(WorkersSetting::Auto, 1, 5, 500, 0), (2, "медленно 500 мс".to_string()));
++        assert_eq!(select_workers(WorkersSetting::Auto, 1, 5, 150, 0), (1, String::new()));
++        assert_eq!(select_workers(WorkersSetting::Auto, 1, 1, 500, 5), (1, String::new()));
++        assert_eq!(select_workers(WorkersSetting::Auto, 1, 5, 150, 3), (2, "дропы 3/5 с".to_string()));
++        assert_eq!(select_workers(WorkersSetting::Auto, 2, 3, 100, 0), (2, String::new()), "пул не сжимается на кадре");
++        assert_eq!(select_workers(WorkersSetting::Fixed(3), 1, 5, 500, 9), (3, String::new()));
+     }
+ 
+     #[test]
+@@ -1738,7 +1835,7 @@ mod tests {
+             image::open(&path).unwrap_or_else(|e| panic!("не открыть {}: {e}", path.display())).to_rgb8()
+         };
+         // 1) Полный кадр чата: одна слотовая строка — 1 слот (Боевой велингский термоблокатор).
+-        let lines1 = ocr.read_chat_lines_with_slots(&fixture("slots_chat_096dc818.png"));
++        let lines1 = ocr.read_chat_lines_with_slots(&fixture("slots_chat_096dc818.png")).expect("OCR ok");
+         let slot_lines: Vec<(&str, i64)> = lines1
+             .iter()
+             .filter(|(_, s, _)| *s > 0)
+@@ -1752,7 +1849,7 @@ mod tests {
+         assert!(lines1.iter().filter(|(l, _, _)| l.to_lowercase().contains("термоблокатор")).all(|(_, s, _)| *s == 1),
+             "иконка именно у термоблокатора: {lines1:?}");
+         // 2) Фрагмент чата: 3 слота (Видящий истину), 1 слот (Силовая пластина), 0 (Мерцающий мох).
+-        let lines2 = ocr.read_chat_lines_with_slots(&fixture("slots_chat_4eac5cfc.png"));
++        let lines2 = ocr.read_chat_lines_with_slots(&fixture("slots_chat_4eac5cfc.png")).expect("OCR ok");
+         let slot_lines2: Vec<(&str, i64)> = lines2
+             .iter()
+             .filter(|(_, s, _)| *s > 0)
+diff --git a/ui-rune/src/engine/store.rs b/ui-rune/src/engine/store.rs
+index e550183..3b8639f 100644
+--- a/ui-rune/src/engine/store.rs
++++ b/ui-rune/src/engine/store.rs
+@@ -424,7 +424,7 @@ pub fn default_settings() -> Value {
+             "exp_hud": true,
+             "excluded_locations": LEGACY_DEFAULT_EXCLUDED_LOCATIONS
+         },
+-        "trace": { "ocr": true },
++        "trace": { "ocr": false },
+         "alerts": { "enabled": true, "volume": 0.8, "tiers": [] },
+         "fx": { "threshold": 0, "duration_seconds": 2.2, "intensity": 1.0, "monitor": 0 },
+         "wizard": { "done": false },
+diff --git a/ui-rune/src/hud.rs b/ui-rune/src/hud.rs
+index 3621019..30b8a55 100644
+--- a/ui-rune/src/hud.rs
++++ b/ui-rune/src/hud.rs
+@@ -337,7 +337,11 @@ impl State {
+                         Some(crate::panel::SessionDetail::from_stats(&self.stats));
+                 }
+                 self.status = if self.stats.paused {
+-                    "пауза".to_string()
++                    if self.stats.town_paused && !self.stats.manual_paused {
++                        "пауза: город".to_string()
++                    } else {
++                        "пауза".to_string()
++                    }
+                 } else if self.stats.window_found {
+                     "игра на связи".to_string()
+                 } else {
+@@ -742,8 +746,8 @@ fn pause_button_colors(paused: bool) -> (Color, Color, Color) {
+ }
+ 
+ /// Большая кнопка паузы Glass (48×48).
+-fn pause_button(paused: bool, _theme: Theme) -> El {
+-    let label = if paused { "Продолжить" } else { "Пауза" };
++fn pause_button(paused: bool, town_only: bool, _theme: Theme) -> El {
++    let label = if town_only { "Пауза: город" } else if paused { "Продолжить" } else { "Пауза" };
+     let (bg, border, fg) = pause_button_colors(paused);
+     let icon = if paused {
+         glyph(&ICONS.play, 20.0, fg)
+@@ -767,12 +771,12 @@ fn pause_button(paused: bool, _theme: Theme) -> El {
+             .child(icon),
+         label,
+     )
+-    .on_press(|_: &mut State| crate::toggle_pause())
++    .on_press(move |_: &mut State| { if !town_only { crate::toggle_pause(); } })
+ }
+ 
+ /// Малая круглая кнопка паузы Glass для компактного HUD (38×38).
+-fn pause_button_small(paused: bool, _theme: Theme) -> El {
+-    let label = if paused { "Продолжить" } else { "Пауза" };
++fn pause_button_small(paused: bool, town_only: bool, _theme: Theme) -> El {
++    let label = if town_only { "Пауза: город" } else if paused { "Продолжить" } else { "Пауза" };
+     let (bg, border, fg) = pause_button_colors(paused);
+     let icon = if paused {
+         glyph(&ICONS.play, 16.0, fg)
+@@ -796,7 +800,7 @@ fn pause_button_small(paused: bool, _theme: Theme) -> El {
+             .child(icon),
+         label,
+     )
+-    .on_press(|_: &mut State| crate::toggle_pause())
++    .on_press(move |_: &mut State| { if !town_only { crate::toggle_pause(); } })
+ }
+ 
+ fn dialog_btn(key: &str, label: &str, color: Color, theme: Theme) -> El {
+@@ -1364,7 +1368,7 @@ fn strip_view_vertical(s: &State) -> El {
+                         .items_center()
+                         .justify_center()
+                         .gap(6.0)
+-                        .child(pause_button_small(s.stats.paused, theme))
++                        .child(pause_button_small(s.stats.manual_paused, s.stats.town_paused && !s.stats.manual_paused, theme))
+                         .child(
+                             icon_btn("hud-info", "О программе", &ICONS.info, c_dim(theme), 14.0, theme)
+                                 .w(24.0)
+@@ -1494,9 +1498,6 @@ pub fn tip_window_view(s: &State, _cx: &mut Cx<State>) -> El {
+ 
+ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+     cx.zoom(s.scale);
+-    if !s.theme.is_royal() {
+-        crate::set_logo_state(false, 0.0);
+-    }
+     hud_view(s)
+ }
+ 
+@@ -1574,9 +1575,15 @@ fn hud_view(s: &State) -> El {
+                             col()
+                                 .items_center()
+                                 .gap(2.0)
+-                                .child(pause_button(s.stats.paused, theme))
++                                .child(pause_button(s.stats.manual_paused, s.stats.town_paused && !s.stats.manual_paused, theme))
+                                 .child(
+-                                    text(if s.stats.paused { "Продолжить" } else { "Пауза" })
++                                    text(if s.stats.town_paused && !s.stats.manual_paused {
++                                        "Пауза: город"
++                                    } else if s.stats.manual_paused {
++                                        "Продолжить"
++                                    } else {
++                                        "Пауза"
++                                    })
+                                         .font(theme::tiny(theme))
+                                         .color(c_dim(theme)),
+                                 ),
+diff --git a/ui-rune/src/main.rs b/ui-rune/src/main.rs
+index 6340f29..6bafb9d 100644
+--- a/ui-rune/src/main.rs
++++ b/ui-rune/src/main.rs
+@@ -29,7 +29,7 @@ use std::path::Path;
+ use std::process::{Child, Command, Stdio};
+ use std::sync::mpsc;
+ use std::sync::{Condvar, Mutex};
+-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+ use std::thread;
+ 
+ use loottrack_ui::engine;
+@@ -60,7 +60,6 @@ static HOTKEYS: Mutex<Option<HotkeyRuntime>> = Mutex::new(None);
+ /// Явные CLI-флаги `--pause-key`/`--toggle-key`/`--panel-key`: приоритет на время запуска.
+ static CLI_HOTKEY_OVERRIDES: Mutex<[Option<String>; 3]> = Mutex::new([None, None, None]);
+ static ENGINE: Mutex<Option<Box<dyn Write + Send>>> = Mutex::new(None);
+-static PAUSED: Mutex<bool> = Mutex::new(false);
+ static PANEL: Mutex<Option<WindowHandle>> = Mutex::new(None);
+ /// Окно «О программе» (открывается кнопкой «i» на HUD; создаётся лениво).
+ static INFO_WINDOW: Mutex<Option<WindowHandle>> = Mutex::new(None);
+@@ -76,9 +75,6 @@ static FX_DEADLINE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+ /// Индекс монитора FX для ленивого создания окна эффекта.
+ static FX_MONITOR: AtomicUsize = AtomicUsize::new(0);
+ static TIP: Mutex<Option<WindowHandle>> = Mutex::new(None);
+-static LOGO: Mutex<Option<WindowHandle>> = Mutex::new(None);
+-static LOGO_ACTIVE: AtomicBool = AtomicBool::new(false);
+-static LOGO_SIZE: AtomicU32 = AtomicU32::new(0);
+ /// Ожидание запуска эффекта без постоянных пробуждений fx_loop.
+ static FX_WAKE_LOCK: Mutex<()> = Mutex::new(());
+ static FX_WAKE: Condvar = Condvar::new();
+@@ -362,7 +358,7 @@ pub fn open_info_window() {
+ fn drag_window_by_title(title: &str) {
+     #[cfg(windows)]
+     {
+-        if let Some(hwnd) = find_hwnd(title) {
++        if let Some(hwnd) = find_own_hwnd(title) {
+             unsafe {
+                 use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+                 use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+@@ -409,6 +405,76 @@ fn find_hwnd(title: &str) -> Option<windows_sys::Win32::Foundation::HWND> {
+     if hwnd.is_null() { None } else { Some(hwnd) }
+ }
+ 
++/// Совпадает ли PID окна с PID нашего процесса (нулевой PID не считается совпадением).
++#[cfg(windows)]
++fn same_process(own_pid: u32, window_pid: u32) -> bool {
++    own_pid != 0 && own_pid == window_pid
++}
++
++#[cfg(windows)]
++#[allow(unsafe_code)]
++fn window_pid(hwnd: windows_sys::Win32::Foundation::HWND) -> u32 {
++    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
++    let mut pid = 0u32;
++    unsafe {
++        GetWindowThreadProcessId(hwnd, &mut pid);
++    }
++    pid
++}
++
++/// Ищет окно с данным заголовком только среди окон нашего процесса.
++#[cfg(windows)]
++#[allow(unsafe_code)]
++fn find_own_hwnd(title: &str) -> Option<windows_sys::Win32::Foundation::HWND> {
++    let hwnd = find_hwnd(title)?;
++    if same_process(std::process::id(), window_pid(hwnd)) {
++        Some(hwnd)
++    } else {
++        None
++    }
++}
++
++/// Ищет окно LootTrack среди окон процессов с тем же именем exe, что у нас
++/// (например, старый экземпляр без именованного мьютекса); чужие окна
++/// (Проводник с папкой «LootTrack») отбрасываются.
++#[cfg(windows)]
++#[allow(unsafe_code)]
++fn find_app_hwnd(title: &str) -> Option<windows_sys::Win32::Foundation::HWND> {
++    use windows_sys::Win32::Foundation::CloseHandle;
++    use windows_sys::Win32::System::Threading::{
++        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
++    };
++    let hwnd = find_hwnd(title)?;
++    let pid = window_pid(hwnd);
++    if same_process(std::process::id(), pid) {
++        return Some(hwnd);
++    }
++    if pid == 0 {
++        return None;
++    }
++    let own = std::env::current_exe().ok()?.file_name()?.to_string_lossy().to_lowercase();
++    unsafe {
++        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
++        if proc.is_null() {
++            return None;
++        }
++        let mut buf = [0u16; 1024];
++        let mut len = buf.len() as u32;
++        let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
++        CloseHandle(proc);
++        if ok == 0 {
++            return None;
++        }
++        let path = String::from_utf16_lossy(&buf[..len as usize]);
++        let name = std::path::Path::new(&path).file_name()?.to_string_lossy().to_lowercase();
++        if name == own {
++            Some(hwnd)
++        } else {
++            None
++        }
++    }
++}
++
+ /// Сохраняет позицию и UI-флаги HUD (закрепление, сворачивание).
+ pub fn save_hud_ui(pinned: bool, collapsed: bool) {
+     let values = match window_rect("LootTrack") {
+@@ -747,7 +813,7 @@ fn center_window_title(title: &str) {
+         GetSystemMetrics, GetWindowRect, SetWindowPos, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+         SWP_NOSIZE, SWP_NOZORDER,
+     };
+-    if let Some(hwnd) = find_hwnd(title) {
++    if let Some(hwnd) = find_own_hwnd(title) {
+         unsafe {
+             let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+             if GetWindowRect(hwnd, &mut rect) != 0 {
+@@ -781,7 +847,7 @@ fn resize_window_title(title: &str, base_w: f32, base_h: f32, scale: f32) -> boo
+     use windows_sys::Win32::UI::WindowsAndMessaging::{
+         SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+     };
+-    let Some(hwnd) = find_hwnd(title) else { return false };
++    let Some(hwnd) = find_own_hwnd(title) else { return false };
+     let dpi = window_dpi_scale(hwnd);
+     let width = (base_w * scale * dpi).round().max(1.0) as i32;
+     let height = (base_h * scale * dpi).round().max(1.0) as i32;
+@@ -1016,161 +1082,6 @@ fn tip_spec() -> SharedWindowSpec<State> {
+     )
+ }
+ 
+-/// Спека окна логотипа (создаётся только при активной теме Royal).
+-fn logo_spec() -> SharedWindowSpec<State> {
+-    SharedWindowSpec::new("logo", "LootTrackLogo", (128.0, 128.0), royal::logo_window_view)
+-        .options(
+-            WindowOptions::default()
+-                .visible(false)
+-                .borderless(true)
+-                .transparent(true)
+-                .always_on_top(true)
+-                .click_through(true)
+-                .resizable(false)
+-                .min_size((0.0, 0.0))
+-                .position((-10000, -10000))
+-                .windows(|w| w.no_activate(true)),
+-        )
+-}
+-
+-/// Включает/выключает логотип и задаёт его логический размер (px при 100%).
+-pub fn set_logo_state(active: bool, size: f32) {
+-    LOGO_ACTIVE.store(active, Ordering::Relaxed);
+-    LOGO_SIZE.store(size.to_bits(), Ordering::Relaxed);
+-}
+-
+-/// Размер логотипа для отрисовки в его окне.
+-pub fn logo_draw_size() -> f32 {
+-    f32::from_bits(LOGO_SIZE.load(Ordering::Relaxed))
+-}
+-
+-/// Ведёт отдельное окно логотипа: центр окна — в левом верхнем углу HUD
+-/// с отступом 0.15 размера лого внутрь; если HUD скрыт или тема не Royal —
+-/// окно лого не открывается/скрывается.
+-#[allow(unsafe_code)]
+-fn logo_loop() {
+-    std::thread::spawn(|| {
+-        const OFF: i32 = -10000;
+-        const LOGO_WINDOW: f32 = 128.0;
+-        // Логотип чуть заходит внутрь HUD: центр смещён от угла на 0.15 размера.
+-        const INSET: f32 = 0.15;
+-        let mut opened = false;
+-        let mut last_owner: usize = 0;
+-        let mut last_top: Option<usize> = None;
+-        loop {
+-            std::thread::sleep(std::time::Duration::from_millis(8));
+-            let active = LOGO_ACTIVE.load(Ordering::Relaxed);
+-            if !active {
+-                // В темах не-Royal окно лого уничтожаем (spec без keep_running) и
+-                // освобождаем его GPU-ресурсы; при возврате Royal окно создастся заново.
+-                let had = LOGO.lock().map(|g| g.is_some()).unwrap_or(false);
+-                if opened || had {
+-                    if let Ok(mut guard) = LOGO.lock() {
+-                        if let Some(win) = guard.take() {
+-                            win.close();
+-                        }
+-                    }
+-                    opened = false;
+-                    last_owner = 0;
+-                    last_top = None;
+-                }
+-                continue;
+-            }
+-            if !opened {
+-                let alive = LOGO
+-                    .lock()
+-                    .ok()
+-                    .and_then(|g| g.as_ref().map(|w| !w.is_closed()))
+-                    .unwrap_or(false);
+-                if !alive {
+-                    if let Ok(mut guard) = LOGO.lock() {
+-                        if let Some(stale) = guard.take() {
+-                            stale.close();
+-                        }
+-                    }
+-                    if let Some(handle) = open_shared(logo_spec()) {
+-                        if handle.is_closed() {
+-                            // Ключ "logo" ещё занят предыдущим хостом (закрывается
+-                            // асинхронно) — повторим попытку на следующем тике.
+-                            continue;
+-                        }
+-                        handle.set_position((-10000, -10000));
+-                        if let Ok(mut guard) = LOGO.lock() {
+-                            *guard = Some(handle);
+-                        }
+-                    }
+-                }
+-                if let Ok(guard) = LOGO.lock() {
+-                    if let Some(win) = guard.as_ref().filter(|w| !w.is_closed()) {
+-                        win.open();
+-                        opened = true;
+-                    }
+-                }
+-                continue;
+-            }
+-            #[cfg(windows)]
+-            if let Some(hwnd) = find_hwnd("LootTrackLogo") {
+-                unsafe {
+-                    use windows_sys::Win32::Foundation::RECT;
+-                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+-                        GetWindowRect, SetWindowLongPtrW, SetWindowPos, GWLP_HWNDPARENT,
+-                        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+-                        SWP_NOSIZE,
+-                    };
+-                    let mut style_changed = false;
+-                    // Не показывать логотип отдельным приложением в Alt+Tab/панели задач.
+-                    if last_top != Some(hwnd as usize) {
+-                        style_changed |= hide_from_alt_tab(hwnd);
+-                        last_top = Some(hwnd as usize);
+-                    }
+-                    // Владелец — окно HUD: при нативном перетаскивании Windows
+-                    // двигает дочернее окно логотипа вместе с HUD без отставания.
+-                    if window_visible("LootTrack") {
+-                        if let Some(hud) = find_hwnd("LootTrack") {
+-                            if last_owner != hud as usize {
+-                                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, hud as isize);
+-                                last_owner = hud as usize;
+-                                style_changed = true;
+-                            }
+-                        }
+-                    }
+-                    // Физический размер окна учитывает DPI (128 логических px).
+-                    let mut rect: RECT = std::mem::zeroed();
+-                    let (ww, wh) = if GetWindowRect(hwnd, &mut rect) != 0 {
+-                        ((rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1))
+-                    } else {
+-                        (128, 128)
+-                    };
+-                    let dpi = ww as f32 / LOGO_WINDOW;
+-                    let off = (logo_draw_size() * dpi * INSET).round() as i32;
+-                    let mut target = (OFF, OFF);
+-                    if window_visible("LootTrack") {
+-                        if let Some((hx, hy)) = window_rect("LootTrack") {
+-                            target = (hx + off - ww / 2, hy + off - wh / 2);
+-                        }
+-                    }
+-                    // Сверяем фактическую позицию окна: Rune может вернуть его
+-                    // к начальной позиции (-10000,-10000) при своей конфигурации.
+-                    let cur = if GetWindowRect(hwnd, &mut rect) != 0 {
+-                        (rect.left, rect.top)
+-                    } else {
+-                        (OFF, OFF)
+-                    };
+-                    if cur != target || style_changed {
+-                        let mut flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+-                        if style_changed {
+-                            flags |= SWP_FRAMECHANGED;
+-                        }
+-                        SetWindowPos(hwnd, HWND_TOPMOST, target.0, target.1, 0, 0, flags);
+-                    }
+-                }
+-            }
+-            #[cfg(not(windows))]
+-            let _ = (last_owner, last_top);
+-        }
+-    });
+-}
+-
+ #[cfg(windows)]
+ #[allow(unsafe_code)]
+ fn hide_from_alt_tab(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+@@ -1253,7 +1164,7 @@ pub fn show_tip_window(text: &str) {
+         win.open();
+         win.raise();
+         // Поверх HUD (оба окна topmost): поднимаем подсказку в верх topmost-слоя.
+-        if let Some(hwnd) = find_hwnd("LootTrackTip") {
++        if let Some(hwnd) = find_own_hwnd("LootTrackTip") {
+             style_tip_hwnd(hwnd);
+         } else if created {
+             // Первый показ: окно ещё создаётся в UI-потоке — применим стили, как
+@@ -1261,7 +1172,7 @@ pub fn show_tip_window(text: &str) {
+             std::thread::spawn(|| {
+                 for _ in 0..8 {
+                     std::thread::sleep(std::time::Duration::from_millis(40));
+-                    if let Some(hwnd) = find_hwnd("LootTrackTip") {
++                    if let Some(hwnd) = find_own_hwnd("LootTrackTip") {
+                         style_tip_hwnd(hwnd);
+                         break;
+                     }
+@@ -1440,7 +1351,7 @@ pub fn apply_fx_monitor(index: usize) {
+                 });
+             }
+         }
+-        if let Some(hwnd) = find_hwnd("LootTrack FX") {
++        if let Some(hwnd) = find_own_hwnd("LootTrack FX") {
+             unsafe {
+                 use windows_sys::Win32::UI::WindowsAndMessaging::{
+                     SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+@@ -1623,9 +1534,8 @@ pub fn toggle_panel() {
+ }
+ 
+ pub fn toggle_pause() {
+-    let Ok(mut paused) = PAUSED.lock() else { return };
+-    *paused = !*paused;
+-    send(if *paused { "pause" } else { "resume" });
++    // Единственный источник истины о паузе — движок (`paused_flag`/`town_paused`).
++    send("toggle_pause");
+ }
+ 
+ fn on_pause(_: &mut State, _: &mut Tx) {
+@@ -1665,6 +1575,8 @@ fn demo(s: &mut State) {
+         character: "Кирилл".to_string(),
+         window_found: true,
+         paused: false,
++        town_paused: false,
++        manual_paused: false,
+         last_event: "+1 500 голд".to_string(),
+         ocr_lag: 0,
+         items_map: vec![("Морион".to_string(), 5), ("Клык орка".to_string(), 2)],
+@@ -2426,8 +2338,7 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
+     // Горячие клавиши регистрируются в on_ready (register_shortcut) — их можно
+     // менять в настройках без перезапуска.
+ 
+-    // Окна панели, FX, подсказки и логотипа создаются лениво (см. open_shared).
+-    logo_loop();
++    // Окна панели, FX и подсказки создаются лениво (см. open_shared).
+     let (fx_threshold, fx_duration, fx_intensity, fx_monitor, fx_card_scale, fx_card_x, fx_card_y) =
+         load_fx_settings(&args.project, args.data_dir.as_deref());
+     let supporters_thanks = load_supporters_thanks(&args.project, args.data_dir.as_deref());
+@@ -2858,7 +2769,7 @@ fn main() {
+     }
+     // Старый экземпляр без мьютекса (например, прошлая сборка в трее): не
+     // запускаем второй движок и звук, показываем существующий HUD.
+-    if find_hwnd("LootTrack").is_some() {
++    if find_app_hwnd("LootTrack").is_some() {
+         show_existing_instance();
+         return;
+     }
+@@ -3228,4 +3139,13 @@ mod tests {
+             "PNG иконки приложения должен декодироваться Rune"
+         );
+     }
++
++    #[cfg(windows)]
++    #[test]
++    fn same_process_matches_only_same_nonzero_pid() {
++        assert!(same_process(42, 42));
++        assert!(!same_process(42, 43));
++        assert!(!same_process(0, 0));
++        assert!(!same_process(42, 0));
++    }
+ }
+diff --git a/ui-rune/src/protocol.rs b/ui-rune/src/protocol.rs
+index ec56345..b75c86d 100644
+--- a/ui-rune/src/protocol.rs
++++ b/ui-rune/src/protocol.rs
+@@ -38,6 +38,9 @@ pub struct Stats {
+     pub character: String,
+     pub window_found: bool,
+     pub paused: bool,
++    /// Автопауза в мирной локации и ручная пауза раздельно (для HUD «Пауза: город»).
++    pub town_paused: bool,
++    pub manual_paused: bool,
+     /// Разбирается для отладки; на HUD имена добычи не показываем —
+     /// они пишутся в loottrack.log и в журнал сессии.
+     #[allow(dead_code)]
+@@ -171,6 +174,8 @@ pub fn parse(line: &str) -> Option<Message> {
+                 character: text(&value, "character"),
+                 window_found: flag(&value, "window_found"),
+                 paused: flag(&value, "paused"),
++                town_paused: flag(&value, "town_paused"),
++                manual_paused: flag(&value, "manual_paused"),
+                 last_event: text(&value, "last_event"),
+                 ocr_lag: obj
+                     .get("ocr")
+diff --git a/ui-rune/src/royal.rs b/ui-rune/src/royal.rs
+index 93b5c5d..5c731d0 100644
+--- a/ui-rune/src/royal.rs
++++ b/ui-rune/src/royal.rs
+@@ -7,7 +7,7 @@
+ //! - вертикальный компакт 88×446.
+ 
+ use rune::tok::TextStyle;
+-use rune::{Color, Cx, El, Tx, col, el, row, text};
++use rune::{Color, El, Tx, col, el, row, text};
+ 
+ use crate::assets;
+ use crate::hud::{self, State};
+@@ -125,6 +125,7 @@ fn info_mini_btn() -> El {
+ /// variant: 0 = lg 172×34, 1 = sm 76×28 (компакт вертикальный).
+ fn pause_btn(s: &State, variant: u8) -> El {
+     let paused = s.stats.paused;
++    let town_only = s.stats.town_paused && !s.stats.manual_paused;
+     let (w, h, tex, label, style, glyph_sz, gap) = match variant {
+         0 => (
+             172.0,
+@@ -134,7 +135,7 @@ fn pause_btn(s: &State, variant: u8) -> El {
+             } else {
+                 assets::royal_btn_pause_red_lg()
+             },
+-            if paused { "Продолжить" } else { "Пауза" },
++            if town_only { "Пауза: город" } else if paused { "Продолжить" } else { "Пауза" },
+             theme::royal_btn(),
+             12.0,
+             4.5,
+@@ -147,7 +148,7 @@ fn pause_btn(s: &State, variant: u8) -> El {
+             } else {
+                 assets::royal_btn_pause_red_sm()
+             },
+-            if paused { "Играть" } else { "Пауза" },
++            if town_only { "Город" } else if paused { "Играть" } else { "Пауза" },
+             theme::royal_btn_sm(),
+             9.0,
+             3.5,
+@@ -175,7 +176,7 @@ fn pause_btn(s: &State, variant: u8) -> El {
+                 .child(glyph)
+                 .child(t(el2(label), style, R_BTN_TEXT)),
+         );
+-    hud::with_tip(base, label).on_press(|_: &mut State| crate::toggle_pause())
++    hud::with_tip(base, label).on_press(move |_: &mut State| { if !town_only { crate::toggle_pause(); } })
+ }
+ 
+ /// В Rune `text` принимает String/&str напрямую; хелпер для явного владения.
+@@ -669,32 +670,8 @@ fn v_compact(s: &State) -> El {
+     root
+ }
+ 
+-/// Логотип рисуется в отдельном прозрачном окне 128×128 поверх всего;
+-/// его центр выставляется в левый верхний угол HUD (см. logo_loop).
+-pub fn logo_window_view(s: &State, _cx: &mut Cx<State>) -> El {
+-    let base = crate::logo_draw_size();
+-    let k = if s.scale > 0.0 { s.scale } else { 1.0 };
+-    let sz = (base * k).clamp(0.0, 128.0);
+-    if sz <= 0.0 {
+-        return el().key("logo-win").w_full().h_full().padding(0.0);
+-    }
+-    row()
+-        .key("logo-win")
+-        .w_full()
+-        .h_full()
+-        .padding(0.0)
+-        .items_center()
+-        .justify_center()
+-        .child(el().w(sz).h(sz).pixels(assets::royal_logo()))
+-}
+-
+ pub(crate) fn view(s: &State) -> El {
+-    let (mut root, logo_sz) = if s.collapsed {
+-        (v_compact(s), 40.0)
+-    } else {
+-        (v_normal(s), 72.0)
+-    };
+-    crate::set_logo_state(true, logo_sz);
++    let mut root = if s.collapsed { v_compact(s) } else { v_normal(s) };
+     if s.confirm_reset {
+         root.push_child(hud::reset_dialog(s.theme, s.collapsed));
+     }
+diff --git a/ui-rune/tests/engine_parity.rs b/ui-rune/tests/engine_parity.rs
+index 387dbd5..e4d9bf1 100644
+--- a/ui-rune/tests/engine_parity.rs
++++ b/ui-rune/tests/engine_parity.rs
+@@ -569,7 +569,7 @@ fn portable_tesseract_ocr_works() {
+     let fixture = load_fixture("ocr_expected.json");
+     let chat = image::open(fixtures_dir().join("ocr_chat.png")).unwrap().to_rgb8();
+     let loc = image::open(fixtures_dir().join("ocr_location.png")).unwrap().to_rgb8();
+-    assert_eq!(json!(ocr.read_chat_lines(&chat)), fixture["chat_expected"]);
++    assert_eq!(json!(ocr.read_chat_lines(&chat).expect("chat OCR")), fixture["chat_expected"]);
+     assert_eq!(json!(ocr.read_line(&loc)), fixture["location_expected"]);
+     assert_eq!(ocr.failures, 0);
+     ocr.close();
+@@ -598,7 +598,7 @@ fn ocr_golden_latency_bench() {
+     let p95 = times[(times.len() * 95) / 100];
+     eprintln!("OCR golden chat: setting=auto workers={} runs={} p50={} ms p95={} ms min={} max={} all={:?}",
+         ocr.current_workers(), ocr.runs, p50, p95, times[0], times[times.len() - 1], times);
+-    assert_eq!(json!(ocr.read_chat_lines(&chat)), fixture["chat_expected"]);
++    assert_eq!(json!(ocr.read_chat_lines(&chat).expect("chat OCR")), fixture["chat_expected"]);
+     assert!(p50 <= 100, "OCR p50 {} мс > 100 мс", p50);
+     ocr.close();
+ }
+@@ -612,7 +612,7 @@ fn parity_ocr_golden_frames() {
+     let mut ocr = OcrEngine::new(&paths, "rus+eng", 2, &json!(1)).expect("OCR должен запуститься на репозиторном Tesseract-OCR");
+     let chat = image::open(fixtures_dir().join("ocr_chat.png")).unwrap().to_rgb8();
+     let loc = image::open(fixtures_dir().join("ocr_location.png")).unwrap().to_rgb8();
+-    let chat_lines = ocr.read_chat_lines(&chat);
++    let chat_lines = ocr.read_chat_lines(&chat).expect("chat OCR");
+     assert_eq!(json!(chat_lines), fixture["chat_expected"], "chat OCR");
+     let loc_line = ocr.read_line(&loc);
+     assert_eq!(json!(loc_line), fixture["location_expected"], "location OCR");
+diff --git a/ui-rune/tests/fixtures/engine/commands_cases.json b/ui-rune/tests/fixtures/engine/commands_cases.json
+index 085351c..4dfe90b 100644
+--- a/ui-rune/tests/fixtures/engine/commands_cases.json
++++ b/ui-rune/tests/fixtures/engine/commands_cases.json
+@@ -264,7 +264,7 @@
+             "exp_hud": true
+           },
+           "trace": {
+-            "ocr": true
++            "ocr": false
+           },
+           "alerts": {
+             "enabled": true,
+@@ -802,7 +802,7 @@
+             "exp_hud": true
+           },
+           "trace": {
+-            "ocr": true
++            "ocr": false
+           },
+           "alerts": {
+             "enabled": true,
+@@ -891,7 +891,7 @@
+             "exp_hud": true
+           },
+           "trace": {
+-            "ocr": true
++            "ocr": false
+           },
+           "alerts": {
+             "enabled": true,
+@@ -1937,7 +1937,7 @@
+             "exp_hud": true
+           },
+           "trace": {
+-            "ocr": true
++            "ocr": false
+           },
+           "alerts": {
+             "enabled": true,
+@@ -2024,7 +2024,7 @@
+             "exp_hud": true
+           },
+           "trace": {
+-            "ocr": true
++            "ocr": false
+           },
+           "alerts": {
+             "enabled": true,
+diff --git a/ui-rune/tests/fixtures/engine/ocr_expected.json b/ui-rune/tests/fixtures/engine/ocr_expected.json
+index 184cf35..524d3b1 100644
+--- a/ui-rune/tests/fixtures/engine/ocr_expected.json
++++ b/ui-rune/tests/fixtures/engine/ocr_expected.json
+@@ -3,7 +3,7 @@
+   "12:34:56 Получен предмет: Морион (1 шт.}",
+   "12:34:57 Поднято 1 250 золота",
+   "12:35:10 Получен предмет: Клык орка (2 шт.}",
+-  "12:35:12 Получен предмет: Неизвестный артефакт (1 wi.)"
++  "12:35:12 Получен предмет: Неизвестный артефакт (1 шт.}"
+  ],
+  "location_expected": "Пещеры голбинов",
+  "workers": {
+@@ -77,8 +77,8 @@
+     "last_chat_ms": 150,
+     "drops": 0,
+     "expected": [
+-     3,
+-     "медленно 150 мс"
++     1,
++     ""
+     ]
+    },
+    {
+@@ -99,7 +99,7 @@
+     "last_chat_ms": 50,
+     "drops": 3,
+     "expected": [
+-     5,
++     2,
+      "дропы 3/5 с"
+     ]
+    },
+@@ -121,8 +121,8 @@
+     "last_chat_ms": 150,
+     "drops": 0,
+     "expected": [
+-     5,
+-     "медленно 150 мс"
++     3,
++     ""
+     ]
+    },
+    {
+@@ -144,7 +144,7 @@
+     "drops": 9,
+     "expected": [
+      5,
+-     "медленно 200 мс"
++     ""
+     ]
+    },
+    {
+@@ -245,4 +245,4 @@
+   1400,
+   240
+  ]
+-}
+\ No newline at end of file
++}

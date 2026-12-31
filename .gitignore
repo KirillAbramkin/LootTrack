@@ -27,9 +27,8 @@ __pycache__/
 /screenshots/
 ui-rune/--scene
 
-# Внутренние материалы разработки
+# Внутренние материалы разработки (specs/ и audit_* храним в приватном репо)
 /.pipeline/
-/specs/
 /evidence/
 /progress.md
 /analysis/

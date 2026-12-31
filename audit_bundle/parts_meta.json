@@ -1,0 +1,279 @@
+[
+ {
+  "part": 1,
+  "file": "part-01.md",
+  "bytes": 148035,
+  "tokens": 39810,
+  "files": [
+   "README.md",
+   "docs/BUILD.md",
+   "requirements.txt",
+   "requirements-build.txt",
+   ".gitignore",
+   ".gitattributes",
+   "LICENSE",
+   "THIRD_PARTY_NOTICES.md",
+   "CHANGELOG.md",
+   "main.py",
+   "engine_entry.py",
+   "ui-rune/README.md",
+   "ui-rune/Cargo.toml",
+   "ui-rune/build.rs",
+   "ui-rune/.cargo/config.toml",
+   "ui-rune/src/lib.rs"
+  ]
+ },
+ {
+  "part": 2,
+  "file": "part-02.md",
+  "bytes": 249486,
+  "tokens": 66021,
+  "files": [
+   "ui-rune/src/main.rs",
+   "ui-rune/src/hud.rs",
+   "ui-rune/src/protocol.rs",
+   "ui-rune/src/hotkeys.rs",
+   "ui-rune/src/theme.rs"
+  ]
+ },
+ {
+  "part": 3,
+  "file": "part-03.md",
+  "bytes": 146485,
+  "tokens": 38602,
+  "files": [
+   "ui-rune/src/assets.rs",
+   "ui-rune/src/item_icons.rs",
+   "ui-rune/src/royal.rs",
+   "ui-rune/src/analytics_window.rs",
+   "ui-rune/src/info.rs"
+  ]
+ },
+ {
+  "part": 4,
+  "file": "part-04.md",
+  "bytes": 315575,
+  "tokens": 83728,
+  "files": [
+   "ui-rune/src/panel.rs"
+  ]
+ },
+ {
+  "part": 5,
+  "file": "part-05.md",
+  "bytes": 232760,
+  "tokens": 61368,
+  "files": [
+   "ui-rune/src/supporters.rs",
+   "ui-rune/src/fx.rs",
+   "ui-rune/src/update.rs",
+   "ui-rune/src/engine/alerts.rs",
+   "ui-rune/src/engine/audio.rs",
+   "ui-rune/src/engine/capture.rs"
+  ]
+ },
+ {
+  "part": 6,
+  "file": "part-06.md",
+  "bytes": 166059,
+  "tokens": 43875,
+  "files": [
+   "ui-rune/src/engine/commands.rs",
+   "ui-rune/src/engine/exp.rs"
+  ]
+ },
+ {
+  "part": 7,
+  "file": "part-07.md",
+  "bytes": 167740,
+  "tokens": 44372,
+  "files": [
+   "ui-rune/src/engine/mod.rs",
+   "ui-rune/src/engine/ocr.rs"
+  ]
+ },
+ {
+  "part": 8,
+  "file": "part-08.md",
+  "bytes": 242093,
+  "tokens": 64046,
+  "files": [
+   "ui-rune/src/engine/parser.rs",
+   "ui-rune/src/engine/picker.rs",
+   "ui-rune/src/engine/profiles.rs",
+   "ui-rune/src/engine/sessions.rs",
+   "ui-rune/src/engine/slots.rs"
+  ]
+ },
+ {
+  "part": 9,
+  "file": "part-09.md",
+  "bytes": 256511,
+  "tokens": 67887,
+  "files": [
+   "ui-rune/src/engine/store.rs"
+  ]
+ },
+ {
+  "part": 10,
+  "file": "part-10.md",
+  "bytes": 248326,
+  "tokens": 64819,
+  "files": [
+   ".github/ISSUE_TEMPLATE/bug_report.yml",
+   ".github/ISSUE_TEMPLATE/config.yml",
+   ".github/ISSUE_TEMPLATE/feature_request.yml",
+   "effects/card_vortex.json",
+   "effects/cards.json",
+   "effects/coin_fountain.json",
+   "effects/coins.json",
+   "effects/confetti.json",
+   "effects/fireworks.json",
+   "effects/flash.json",
+   "effects/lightning.json",
+   "effects/loot_rain.json",
+   "effects/meteors.json",
+   "effects/rings.json",
+   "effects/sparks.json",
+   "effects/stars.json",
+   "supporters.json",
+   "packaging/INSTALL.txt",
+   "packaging/LootTrack.vbs",
+   "packaging/README.txt",
+   "packaging/build_portable.py",
+   "loottrack/__init__.py",
+   "loottrack/alerts/__init__.py",
+   "loottrack/alerts/audio.py",
+   "loottrack/alerts/fx.py",
+   "loottrack/alerts/tiers.py",
+   "loottrack/capture/__init__.py",
+   "loottrack/capture/config.py",
+   "loottrack/capture/grabber.py",
+   "loottrack/capture/window.py",
+   "loottrack/commands.py",
+   "loottrack/config.py",
+   "loottrack/data/__init__.py",
+   "loottrack/data/cards.py",
+   "loottrack/data/db.py",
+   "loottrack/data/locations.py",
+   "loottrack/data/monsters.py",
+   "loottrack/data/prices.py",
+   "loottrack/data/rq_locations.json",
+   "loottrack/data/sessions.py",
+   "loottrack/data/types.py",
+   "loottrack/domain/__init__.py",
+   "loottrack/domain/exp.py"
+  ]
+ },
+ {
+  "part": 11,
+  "file": "part-11.md",
+  "bytes": 242198,
+  "tokens": 63286,
+  "files": [
+   "loottrack/domain/parser.py",
+   "loottrack/domain/stats.py",
+   "loottrack/engine.py",
+   "loottrack/headless.py",
+   "loottrack/jsonio.py",
+   "loottrack/log.py",
+   "loottrack/messages.py",
+   "loottrack/models.py",
+   "loottrack/ocr/__init__.py",
+   "loottrack/ocr/engine.py",
+   "loottrack/ocr/preprocess.py",
+   "loottrack/paths.py",
+   "loottrack/protocol.py",
+   "loottrack/tools/__init__.py",
+   "loottrack/tools/import_cards.py",
+   "loottrack/tools/import_locations.py",
+   "loottrack/tools/import_monsters.py",
+   "loottrack/tools/import_types.py",
+   "loottrack/tools/migrate.py",
+   "loottrack/tools/select_region.py",
+   "loottrack/trace.py",
+   "loottrack/ui/__init__.py",
+   "loottrack/ui/app.py",
+   "loottrack/ui/dialogs/__init__.py",
+   "loottrack/ui/dialogs/analytics.py",
+   "loottrack/ui/dialogs/base.py",
+   "loottrack/ui/dialogs/history.py",
+   "loottrack/ui/dialogs/prices.py",
+   "loottrack/ui/dialogs/settings.py",
+   "loottrack/ui/dialogs/unknown.py",
+   "loottrack/ui/overlay.py",
+   "loottrack/ui/theme.py"
+  ]
+ },
+ {
+  "part": 12,
+  "file": "part-12.md",
+  "bytes": 242005,
+  "tokens": 63766,
+  "files": [
+   "loottrack/ui/widgets.py",
+   "ui-rune/tests/engine_parity.rs",
+   "ui-rune/tests/fixtures/engine/alerts_cases.json",
+   "ui-rune/tests/fixtures/engine/commands_cases.json",
+   "ui-rune/tests/fixtures/engine/exp_cases.json",
+   "ui-rune/tests/fixtures/engine/monster_cases.json",
+   "ui-rune/tests/fixtures/engine/ocr_expected.json",
+   "ui-rune/tests/fixtures/engine/parser_cases.json",
+   "ui-rune/tests/fixtures/engine/prices_cases.json",
+   "tests/__init__.py",
+   "tests/base.py"
+  ]
+ },
+ {
+  "part": 13,
+  "file": "part-13.md",
+  "bytes": 171656,
+  "tokens": 45017,
+  "files": [
+   "tests/test_backend_fixes.py",
+   "tests/test_capture_config.py",
+   "tests/test_cards.py",
+   "tests/test_categories.py",
+   "tests/test_commands.py",
+   "tests/test_config.py",
+   "tests/test_db.py",
+   "tests/test_engine_pause.py",
+   "tests/test_exp.py",
+   "tests/test_locations.py",
+   "tests/test_monsters.py",
+   "tests/test_ocr.py",
+   "tests/test_parser.py",
+   "tests/test_prices.py",
+   "tests/test_protocol.py",
+   "tests/test_sessions.py",
+   "tests/test_stats.py",
+   "tests/test_trace.py",
+   "tools/fx-studio/README.md"
+  ]
+ },
+ {
+  "part": 14,
+  "file": "part-14.md",
+  "bytes": 244155,
+  "tokens": 64118,
+  "files": [
+   "tools/fx-studio/assets.js",
+   "tools/fx-studio/build_assets.py",
+   "tools/fx-studio/build_presets.py",
+   "tools/fx-studio/index.html",
+   "tools/fx-studio/presets.js",
+   "tools/fx-studio/renderer.js",
+   "tools/fx-studio/studio.js"
+  ]
+ },
+ {
+  "part": 15,
+  "file": "part-15.md",
+  "bytes": 204356,
+  "tokens": 54530,
+  "files": [
+   "ui-rune/Cargo.lock",
+   "prices.json"
+  ]
+ }
+]
