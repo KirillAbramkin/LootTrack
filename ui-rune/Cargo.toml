@@ -3,7 +3,8 @@ name = "loottrack-ui"
 version = "1.1.1"
 edition = "2024"
 description = "LootTrack HUD на Rune: нативное окно поверх игры"
-license = "MIT"
+license-file = "../LICENSE"
+publish = false
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "e2efa0e025397f16cf7472035d9aff8519a680c2", default-features = false, features = ["embedded-fonts", "accessibility"] }
