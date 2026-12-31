@@ -74,6 +74,10 @@ static FX_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FX_DEADLINE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// Индекс монитора FX для ленивого создания окна эффекта.
 static FX_MONITOR: AtomicUsize = AtomicUsize::new(0);
+/// Текущий режим окна FX: false — полноэкранный оверлей, true — окно по размеру карточки.
+static FX_WINDOW_CARD_ONLY: AtomicBool = AtomicBool::new(false);
+/// Геометрия карточки для окна «только карточка»: (card_scale, offset_x, offset_y).
+static FX_CARD_LAYOUT: Mutex<(f32, f32, f32)> = Mutex::new((1.0, 0.0, 0.0));
 static TIP: Mutex<Option<WindowHandle>> = Mutex::new(None);
 /// Ожидание запуска эффекта без постоянных пробуждений fx_loop.
 static FX_WAKE_LOCK: Mutex<()> = Mutex::new(());
@@ -1039,11 +1043,14 @@ fn fx_monitor_rect(index: usize) -> (i32, i32, i32, i32) {
 
 /// Спека окна эффекта: создаётся лениво при первом дропе и закрывается после
 /// окончания анимации (полноэкранная поверхность не висит в простое).
-fn fx_spec() -> SharedWindowSpec<State> {
+fn fx_spec(card_only: bool) -> SharedWindowSpec<State> {
     let index = FX_MONITOR.load(Ordering::Relaxed);
-    let (x, y, w, h) = fx_monitor_rect(index);
-    let (wu, hu) = (w.max(1) as u32, h.max(1) as u32);
-    SharedWindowSpec::new("fx", "LootTrack FX", (w.max(1) as f32, h.max(1) as f32), fx::view).options(
+    let (mx, my, mw, mh) = fx_monitor_rect(index);
+    let (scale, ox, oy) = FX_CARD_LAYOUT.lock().map(|g| *g).unwrap_or((1.0, 0.0, 0.0));
+    let (lx, ly, lw, lh) = fx::fx_window_rect(card_only, mw.max(1) as f32, mh.max(1) as f32, scale, ox, oy);
+    let (x, y) = (mx + lx, my + ly);
+    let (w, h) = (lw.max(1), lh.max(1));
+    SharedWindowSpec::new("fx", "LootTrack FX", (w as f32, h as f32), fx::view).options(
         WindowOptions::default()
             .visible(false)
             .borderless(true)
@@ -1053,10 +1060,42 @@ fn fx_spec() -> SharedWindowSpec<State> {
             .resizable(false)
             .min_size((0.0, 0.0))
             .position((x, y))
-            .physical_size((wu, hu))
+            .physical_size((w, h))
             // Не забираем фокус у игры при показе эффекта.
             .windows(|w| w.no_activate(true)),
     )
+}
+
+/// Прямоугольник окна FX в физических координатах рабочего стола:
+/// полноэкранный оверлей монитора или окно по размеру карточки (режим «только карточка»).
+fn fx_window_rect_abs(card_only: bool) -> (i32, i32, i32, i32) {
+    let index = FX_MONITOR.load(Ordering::Relaxed);
+    let (mx, my, mw, mh) = fx_monitor_rect(index);
+    let (scale, ox, oy) = FX_CARD_LAYOUT.lock().map(|g| *g).unwrap_or((1.0, 0.0, 0.0));
+    let (lx, ly, lw, lh) = fx::fx_window_rect(card_only, mw.max(1) as f32, mh.max(1) as f32, scale, ox, oy);
+    (mx + lx, my + ly, lw.max(1) as i32, lh.max(1) as i32)
+}
+
+/// Открывает/показывает окно FX в нужном режиме; при смене режима (карточка ↔
+/// полный экран) переставляет и меняет размер уже открытого окна.
+fn prepare_fx_window(card_only: bool) {
+    let (x, y, w, h) = fx_window_rect_abs(card_only);
+    if let Ok(mut fx) = FX.lock() {
+        let alive = fx.as_ref().is_some_and(|w| !w.is_closed());
+        if !alive {
+            *fx = open_shared(fx_spec(card_only));
+            FX_WINDOW_CARD_ONLY.store(card_only, Ordering::Relaxed);
+        } else if FX_WINDOW_CARD_ONLY.load(Ordering::Relaxed) != card_only {
+            if let Some(window) = fx.as_ref() {
+                window.set_position((x, y));
+                window.resize_instant((w as f32, h as f32));
+                FX_WINDOW_CARD_ONLY.store(card_only, Ordering::Relaxed);
+            }
+        }
+        if let Some(window) = fx.as_ref() {
+            window.show();
+        }
+    }
 }
 
 /// Спека окна подсказки (создаётся при первом наведении, дальше скрывается).
@@ -1264,16 +1303,22 @@ fn open_explorer(path: &str, select: bool) {
 }
 
 fn show_fx(duration_ms: u64) {
-    show_fx_impl(duration_ms, false);
+    show_fx_impl(duration_ms, false, false);
 }
 
 /// Запускает эффект дропа немедленно, перебивая текущую анимацию: дедлайн
 /// заменяется новым (используется при переполнении очереди анимаций).
 pub fn show_fx_replace(duration_ms: u64) {
-    show_fx_impl(duration_ms, true);
+    show_fx_impl(duration_ms, true, false);
 }
 
-fn show_fx_impl(duration_ms: u64, replace: bool) {
+/// Запуск FX в нужном режиме окна: `card_only` — окно по размеру карточки
+/// (без полноэкранных частиц), иначе — полноэкранный оверлей монитора.
+pub fn show_fx_mode(duration_ms: u64, card_only: bool, replace: bool) {
+    show_fx_impl(duration_ms, replace, card_only);
+}
+
+fn show_fx_impl(duration_ms: u64, replace: bool, card_only: bool) {
     let deadline = std::time::Instant::now()
         + std::time::Duration::from_millis(duration_ms.max(500));
     let mut guard = FX_DEADLINE.lock().unwrap_or_else(|err| err.into_inner());
@@ -1286,19 +1331,12 @@ fn show_fx_impl(duration_ms: u64, replace: bool) {
             _ => deadline,
         })
     };
-    if !was_active || replace {
+    drop(guard);
+    if !was_active || replace || FX_WINDOW_CARD_ONLY.load(Ordering::Relaxed) != card_only {
         FX_ACTIVE.store(true, Ordering::Relaxed);
-        // Окно эффекта создаётся лениво при первом дропе: в простое полноэкранная
-        // поверхность (3440×1440) не держит GPU-память.
-        if let Ok(mut fx) = FX.lock() {
-            let alive = fx.as_ref().is_some_and(|w| !w.is_closed());
-            if !alive {
-                *fx = open_shared(fx_spec());
-            }
-            if let Some(window) = fx.as_ref() {
-                window.show();
-            }
-        }
+        // Окно эффекта создаётся лениво при первом дропе: в простое поверхность
+        // не держит GPU-память; в режиме «только карточка» окно = размер карточки.
+        prepare_fx_window(card_only);
         FX_WAKE.notify_all();
     }
 }
@@ -1318,17 +1356,33 @@ pub fn apply_fx_settings(
     card_scale: f32,
     card_offset_x: f32,
     card_offset_y: f32,
+    card_enabled: bool,
+    card_show_price: bool,
 ) {
+    if let Ok(mut layout) = FX_CARD_LAYOUT.lock() {
+        *layout = (
+            if card_scale.is_finite() { card_scale.clamp(0.5, 1.5) } else { 1.0 },
+            if card_offset_x.is_finite() { card_offset_x.clamp(-2000.0, 2000.0) } else { 0.0 },
+            if card_offset_y.is_finite() { card_offset_y.clamp(-2000.0, 2000.0) } else { 0.0 },
+        );
+    }
     if let Ok(guard) = HANDLE.lock() {
         if let Some(handle) = guard.as_ref() {
             handle.update(move |s: &mut State, _| {
                 s.fx.configure(threshold, duration_seconds, intensity);
                 s.fx.set_thanks_enabled(thanks_enabled);
                 s.fx.set_card_transform(card_scale, card_offset_x, card_offset_y);
+                s.fx.set_card_enabled(card_enabled);
+                s.fx.set_card_show_price(card_show_price);
             });
         }
     }
     apply_fx_monitor(monitor);
+    // Если окно FX уже открыто, пересчитываем его прямоугольник под новые
+    // масштаб/смещение карточки (важно для режима «только карточка»).
+    if FX_ACTIVE.load(Ordering::Relaxed) {
+        prepare_fx_window(FX_WINDOW_CARD_ONLY.load(Ordering::Relaxed));
+    }
 }
 
 /// Перемещает окно эффекта на выбранный монитор (0 — основной).
@@ -1352,6 +1406,7 @@ pub fn apply_fx_monitor(index: usize) {
             }
         }
         if let Some(hwnd) = find_own_hwnd("LootTrack FX") {
+            let (rx, ry, rw, rh) = fx_window_rect_abs(FX_WINDOW_CARD_ONLY.load(Ordering::Relaxed));
             unsafe {
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
                     SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
@@ -1359,10 +1414,10 @@ pub fn apply_fx_monitor(index: usize) {
                 SetWindowPos(
                     hwnd,
                     std::ptr::null_mut(),
-                    x,
-                    y,
-                    w.max(1),
-                    h.max(1),
+                    rx,
+                    ry,
+                    rw.max(1),
+                    rh.max(1),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -1477,14 +1532,9 @@ fn fx_loop(handle: AppHandle<State>) {
                 // дедлайн), очередь не трогаем.
                 let next_ms = if fx_deadline_set() { None } else { s.start_next_queued_fx() };
                 if let Some(ms) = next_ms {
-                    // Дедлайн ставим прямо в UI-потоке (не полагаемся на таймаут
-                    // цикла): следующая анимация не потеряется при задержке кадра.
-                    let mut guard = FX_DEADLINE.lock().unwrap_or_else(|err| err.into_inner());
-                    if guard.is_none() {
-                        *guard = Some(std::time::Instant::now() + std::time::Duration::from_millis(ms));
-                    }
-                    FX_ACTIVE.store(true, Ordering::Relaxed);
-                    FX_WAKE.notify_all();
+                    // Дедлайн, окно и режим (полный экран / только карточка) ставим
+                    // прямо в UI-потоке: следующая анимация не потеряется при задержке кадра.
+                    show_fx_mode(ms, s.fx.card_only, false);
                 }
                 let _ = tx.send(next_ms.is_some());
             });
@@ -2082,21 +2132,28 @@ fn virtual_screen_bounds() -> (i32, i32, u32, u32) {
     (0, 0, 1920, 1080)
 }
 
-/// Настройки эффекта из settings.json: порог, секунды, интенсивность, монитор.
-fn load_fx_settings(project: &str, data_dir: Option<&str>) -> (i64, f32, f32, usize, f32, f32, f32) {
+/// Настройки эффекта из settings.json: порог, секунды, интенсивность, монитор,
+/// геометрия карточки и тумблеры карточки (fx.card_enabled, fx.card_show_price).
+fn load_fx_settings(project: &str, data_dir: Option<&str>) -> (i64, f32, f32, usize, f32, f32, f32, bool, bool) {
+    let defaults = (0, 2.2, 1.0, 0, 1.0, 0.0, 0.0, true, true);
     let dir = data_dir.unwrap_or(project);
     let path = std::path::Path::new(dir).join("settings.json");
     let Ok(bytes) = std::fs::read(path) else {
-        return (0, 2.2, 1.0, 0, 1.0, 0.0, 0.0);
+        return defaults;
     };
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return (0, 2.2, 1.0, 0, 1.0, 0.0, 0.0);
+        return defaults;
     };
     let fx = value.get("fx");
     let num = |key: &str, default: f64| {
         fx.and_then(|v| v.get(key))
             .and_then(|v| v.as_f64())
+            .unwrap_or(default)
+    };
+    let flag = |key: &str, default: bool| {
+        fx.and_then(|v| v.get(key))
+            .and_then(|v| v.as_bool())
             .unwrap_or(default)
     };
     (
@@ -2109,6 +2166,8 @@ fn load_fx_settings(project: &str, data_dir: Option<&str>) -> (i64, f32, f32, us
         num("card_scale", 1.0) as f32,
         num("card_offset_x", 0.0) as f32,
         num("card_offset_y", 0.0) as f32,
+        flag("card_enabled", true),
+        flag("card_show_price", true),
     )
 }
 
@@ -2339,10 +2398,22 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
     // менять в настройках без перезапуска.
 
     // Окна панели, FX и подсказки создаются лениво (см. open_shared).
-    let (fx_threshold, fx_duration, fx_intensity, fx_monitor, fx_card_scale, fx_card_x, fx_card_y) =
-        load_fx_settings(&args.project, args.data_dir.as_deref());
+    let (
+        fx_threshold,
+        fx_duration,
+        fx_intensity,
+        fx_monitor,
+        fx_card_scale,
+        fx_card_x,
+        fx_card_y,
+        fx_card_enabled,
+        fx_card_show_price,
+    ) = load_fx_settings(&args.project, args.data_dir.as_deref());
     let supporters_thanks = load_supporters_thanks(&args.project, args.data_dir.as_deref());
     FX_MONITOR.store(fx_monitor, Ordering::Relaxed);
+    if let Ok(mut layout) = FX_CARD_LAYOUT.lock() {
+        *layout = (fx_card_scale, fx_card_x, fx_card_y);
+    }
     let (_, _, fx_w, fx_h) = fx_monitor_rect(fx_monitor);
     let fx_w = fx_w.max(1) as u32;
     let fx_h = fx_h.max(1) as u32;
@@ -2355,6 +2426,8 @@ fn build_app(args: &Args, with_tray: bool, restore_focus: Option<isize>) -> App<
         s.fx.configure(fx_threshold, fx_duration, fx_intensity);
         s.fx.set_thanks_enabled(supporters_thanks);
         s.fx.set_card_transform(fx_card_scale, fx_card_x, fx_card_y);
+        s.fx.set_card_enabled(fx_card_enabled);
+        s.fx.set_card_show_price(fx_card_show_price);
     });
     app.handle().update(move |s: &mut State, _| {
         s.pinned = pinned;

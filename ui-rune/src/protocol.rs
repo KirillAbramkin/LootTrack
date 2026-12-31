@@ -81,6 +81,8 @@ pub enum Message {
     Drop {
         name: String,
         total: i64,
+        /// Количество предмета в дропе (старые отправители без поля → 1).
+        quantity: i64,
         /// Порог сработавшего алерта; UI его не показывает.
         #[allow(dead_code)]
         threshold: i64,
@@ -197,6 +199,11 @@ pub fn parse(line: &str) -> Option<Message> {
         "drop" => Some(Message::Drop {
             name: text(&value, "name"),
             total: int(&value, "total"),
+            quantity: value
+                .get("quantity")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|q| *q > 0)
+                .unwrap_or(1),
             threshold: int(&value, "threshold"),
             animation: text(&value, "animation"),
             category: text(&value, "category"),
@@ -274,9 +281,20 @@ mod tests {
         let Message::Window { found, title } = parse(r#"{"t":"window","found":true,"title":"Royal Quest"}"#).unwrap() else { panic!() };
         assert!(found);
         assert_eq!(title, "Royal Quest");
-        let Message::Drop { threshold, animation, .. } = parse(r#"{"t":"drop","name":"Морион","total":9900,"threshold":5000,"animation":"cards"}"#).unwrap() else { panic!() };
+        let Message::Drop { threshold, animation, quantity, .. } = parse(r#"{"t":"drop","name":"Морион","total":9900,"threshold":5000,"animation":"cards"}"#).unwrap() else { panic!() };
         assert_eq!(threshold, 5000);
         assert_eq!(animation, "cards");
+        assert_eq!(quantity, 1, "старый формат без quantity → 1");
+        let Message::Drop { quantity, .. } = parse(
+            r#"{"t":"drop","name":"Морион","total":19800,"quantity":3,"threshold":5000,"animation":"cards"}"#,
+        )
+        .unwrap() else { panic!() };
+        assert_eq!(quantity, 3);
+        let Message::Drop { quantity, .. } = parse(
+            r#"{"t":"drop","name":"Морион","total":9900,"quantity":0,"threshold":5000,"animation":"cards"}"#,
+        )
+        .unwrap() else { panic!() };
+        assert_eq!(quantity, 1, "нулевое/битое quantity → 1");
     }
 
     #[test]

@@ -1115,6 +1115,8 @@ pub struct FxBurst {
     pub active_ms: u64,
     pub name: String,
     pub total: i64,
+    /// Количество предмета в дропе (для «Название ×N» в карточке).
+    pub quantity: i64,
     pub seed: u64,
     pub intensity: f32,
     pub effects: Vec<Effect>,
@@ -1161,6 +1163,12 @@ pub struct FxState {
     /// Смещение карточки дропа от центра/верха, px.
     pub card_offset_x: f32,
     pub card_offset_y: f32,
+    /// Показывать ли карточку уведомления о дропе (`fx.card_enabled`).
+    pub card_enabled: bool,
+    /// Показывать ли цену в карточке (`fx.card_show_price`).
+    pub card_show_price: bool,
+    /// Режим «только карточка»: окно FX размером с карточку, без полноэкранных частиц.
+    pub card_only: bool,
     /// Активные вспышки.
     pub bursts: Vec<FxBurst>,
 }
@@ -1183,6 +1191,9 @@ impl Default for FxState {
             card_scale: 1.0,
             card_offset_x: 0.0,
             card_offset_y: 0.0,
+            card_enabled: true,
+            card_show_price: true,
+            card_only: false,
             bursts: Vec::new(),
         }
     }
@@ -1210,6 +1221,16 @@ impl FxState {
         self.card_offset_y = if offset_y.is_finite() { offset_y.clamp(-2000.0, 2000.0) } else { 0.0 };
     }
 
+    /// Включает/выключает карточку уведомления о дропе (`fx.card_enabled`).
+    pub fn set_card_enabled(&mut self, enabled: bool) {
+        self.card_enabled = enabled;
+    }
+
+    /// Показывать ли цену в карточке (`fx.card_show_price`).
+    pub fn set_card_show_price(&mut self, show: bool) {
+        self.card_show_price = show;
+    }
+
     /// Запускает эффект(ы) по строке `kind` (id через запятую); `false` — сумма ниже порога.
     /// Новый дроп добавляется к текущим, а не сбрасывает их.
     pub fn trigger(&mut self, name: &str, total: i64, kind: &str) -> bool {
@@ -1226,6 +1247,20 @@ impl FxState {
         &mut self,
         name: &str,
         total: i64,
+        kind: &str,
+        category: Option<&str>,
+        thanks: &[String],
+    ) -> bool {
+        self.trigger_full(name, total, 1, kind, category, thanks)
+    }
+
+    /// Полный запуск с количеством предмета (`×N` в карточке). `kind = "none"`/пусто —
+    /// бёрст без полноэкранных частиц (только карточка/плашки).
+    pub fn trigger_full(
+        &mut self,
+        name: &str,
+        total: i64,
+        quantity: i64,
         kind: &str,
         category: Option<&str>,
         thanks: &[String],
@@ -1260,6 +1295,7 @@ impl FxState {
             active_ms,
             name: name.to_string(),
             total,
+            quantity: quantity.max(1),
             seed,
             intensity: self.intensity,
             effects,
@@ -1983,6 +2019,13 @@ pub fn view(s: &crate::hud::State, _: &mut Cx<crate::hud::State>) -> El {
         2 => 0.75,
         _ => 0.5,
     };
+    if s.fx.card_only {
+        let mut root = col().key("fx-root").w_full().h_full();
+        if let Some(card) = drop_card_local(latest, &s.fx) {
+            root.push_child(card);
+        }
+        return root;
+    }
     let (w, h) = screen();
     // Источник фонтана монет — карточка дропа (центр по X, нижний край), с учётом
     // её масштаба и смещения из настроек.
@@ -2125,8 +2168,8 @@ fn banner_pixels(icon: BannerIcon) -> &'static Pixels {
 }
 
 const BANNER_SERIF: &str = "Palatino Linotype, Georgia, Times New Roman, serif";
-const BANNER_W: f32 = 700.0;
-const BANNER_H: f32 = 120.0;
+const BANNER_W: f32 = 460.0;
+const BANNER_H: f32 = 72.0;
 
 /// Геометрия карточки дропа на экране w×h с учётом масштаба и смещения из настроек
 /// (без анимации входа): левый верх, ширина и высота видимой карточки.
@@ -2176,8 +2219,129 @@ fn card_geometry(layout: &BannerLayout, e: f32, user_scale: f32) -> (f32, f32, f
     (cx, cy, scale)
 }
 
-/// Карточка дропа в стиле Royal Quest (верхняя часть экрана, центр свободен).
+/// `kind` без полноэкранных частиц (`none`/пусто) — режим «только карточка».
+pub fn kind_has_no_effects(kind: &str) -> bool {
+    let k = kind.trim();
+    k.is_empty() || k.eq_ignore_ascii_case("none")
+}
+
+/// Прямоугольник окна FX в координатах монитора `(x, y, w, h)`:
+/// в режиме «только карточка» — размер/позиция карточки (по `banner_layout`),
+/// в обычном режиме — весь монитор.
+pub fn fx_window_rect(
+    card_only: bool,
+    mon_w: f32,
+    mon_h: f32,
+    scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> (i32, i32, u32, u32) {
+    let mw = mon_w.max(1.0);
+    let mh = mon_h.max(1.0);
+    if !card_only {
+        return (0, 0, mw.round() as u32, mh.round() as u32);
+    }
+    let mut fx = FxState::default();
+    fx.set_card_transform(scale, offset_x, offset_y);
+    let l = banner_layout(mw, mh, &fx);
+    (
+        l.x.round() as i32,
+        l.y.round() as i32,
+        l.w.ceil().max(1.0) as u32,
+        l.h.ceil().max(1.0) as u32,
+    )
+}
+
+/// Подпись количества в карточке дропа: «×N» (всегда, даже для 1).
+pub fn drop_qty_label(quantity: i64) -> String {
+    format!("×{}", quantity.max(1))
+}
+
+/// Подпись цены в карточке дропа: «19 800 зол.».
+pub fn drop_price_label(total: i64) -> String {
+    format!("{} зол.", crate::hud::money(total))
+}
+
+/// Содержимое компактной карточки дропа: `[сундук-мимик] [иконка] [название ×N]`,
+/// под названием — цена (если включена настройкой `fx.card_show_price`).
+fn drop_card_body(latest: &FxBurst, fx: &FxState, scale: f32, alpha: f32) -> El {
+    let icon = banner_icon(latest.category.as_deref(), &latest.effects);
+    let item_px = crate::item_icons::icon_for(&latest.name);
+    let px = item_px.unwrap_or_else(|| banner_pixels(icon));
+    let (iw, ih) = px.size();
+    let ratio = iw as f32 / ih.max(1) as f32;
+    let (bw, bh) = if ratio >= 1.0 { (34.0, 34.0 / ratio) } else { (34.0 * ratio, 34.0) };
+
+    let panel = Color { r: 0.006, g: 0.008, b: 0.014, a: 0.92 };
+    let gold_top = Color { r: 0.72, g: 0.50, b: 0.15, a: 0.85 };
+    let gold_bottom = Color { r: 0.33, g: 0.23, b: 0.06, a: 0.85 };
+    let name_color = Color { r: 0.88, g: 0.84, b: 0.70, a: 1.0 };
+    let gold_text = Color { r: 0.8879, g: 0.5776, b: 0.1070, a: 1.0 };
+    let price_color = Color { r: 0.46, g: 0.40, b: 0.24, a: 1.0 };
+
+    let mut info = col()
+        .key("drop-info")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(1.0)
+        .justify_center()
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    text(latest.name.clone())
+                        .key("drop-name")
+                        .font(TextStyle::new(19.0, 700.0))
+                        .color(name_color)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(drop_qty_label(latest.quantity))
+                        .key("drop-qty")
+                        .font(TextStyle::new(19.0, 700.0))
+                        .color(gold_text),
+                ),
+        );
+    if fx.card_show_price {
+        info = info.child(
+            text(drop_price_label(latest.total))
+                .key("drop-price")
+                .font(TextStyle::new(12.0, 600.0))
+                .color(price_color),
+        );
+    }
+    row()
+        .key("fx-drop-card")
+        .w(BANNER_W)
+        .h(BANNER_H)
+        .padding(10.0)
+        .gap(10.0)
+        .items_center()
+        .radius(12.0)
+        .fill(panel)
+        .border_gradient(1.0, gold_top, gold_bottom)
+        .scale(scale)
+        .opacity(alpha)
+        .child(
+            el()
+                .key("drop-mimic")
+                .w(44.0)
+                .h(44.0)
+                .pixels(crate::assets::royal_logo()),
+        )
+        .child(el().key("drop-icon").w(bw).h(bh).pixels(px))
+        .child(info)
+}
+
+/// Карточка дропа в полноэкранном окне FX (верхняя часть экрана, центр свободен).
 fn drop_card(latest: &FxBurst, w: f32, h: f32, fx: &FxState) -> Option<El> {
+    if !fx.card_enabled {
+        return None;
+    }
     let active_ms = latest.active_ms.max(1);
     let elapsed_ms = latest.started.elapsed().as_millis() as u64;
     let p = (elapsed_ms as f32 / active_ms as f32).clamp(0.0, 1.0);
@@ -2188,105 +2352,10 @@ fn drop_card(latest: &FxBurst, w: f32, h: f32, fx: &FxState) -> Option<El> {
     let e = ease_out_cubic(t_in);
     let layout = banner_layout(w, h, fx);
     let (cx, cy, scale) = card_geometry(&layout, e, fx.card_scale);
-    // Центр layout-бокса 700×120 ставим в `cy`; `.scale(scale)` сохраняет центр,
-    // поэтому видимый бокс совпадает с [layout.y, layout.y + layout.h].
+    // Центр layout-бокса BANNER_W×BANNER_H ставим в `cy`; `.scale(scale)` сохраняет центр.
     let y_top = cy - BANNER_H / 2.0;
     let alpha = ((1.0 - p) * 2.4).clamp(0.0, 1.0);
-    let icon = banner_icon(latest.category.as_deref(), &latest.effects);
-    let accent = match icon {
-        BannerIcon::Gold => Rgb { r: 1.0, g: 0.82, b: 0.4 },
-        BannerIcon::Card => Rgb { r: 0.663, g: 0.863, b: 1.0 },
-        BannerIcon::Gear => Rgb { r: 0.65, g: 0.78, b: 0.95 },
-        BannerIcon::Consumable => Rgb { r: 0.95, g: 0.48, b: 0.42 },
-        BannerIcon::Resource => Rgb { r: 0.62, g: 0.86, b: 0.55 },
-        _ => GOLD,
-    };
-    let pulse = 0.55 + 0.45 * ((elapsed_ms as f32) * 0.008).sin();
-    // Иконка предмета из item_icons.db, если она есть; иначе — стандартная иконка типа.
-    let item_px = crate::item_icons::icon_for(&latest.name);
-    let px = item_px.unwrap_or_else(|| banner_pixels(icon));
-    let (iw, ih) = px.size();
-    let ratio = iw as f32 / ih.max(1) as f32;
-    let (bw, bh) = if ratio >= 1.0 { (62.0, 62.0 / ratio) } else { (62.0 * ratio, 62.0) };
-
-    let gold_top = Color { r: 0.957, g: 0.839, b: 0.518, a: 1.0 };
-    let gold_bottom = Color { r: 0.525, g: 0.376, b: 0.122, a: 1.0 };
-    let panel = Color { r: 0.084, g: 0.092, b: 0.122, a: 0.95 };
-    let glow_r = 80.0f32;
-    let glow_a = (0.55 * pulse * 0.75).clamp(0.0, 1.0);
-
-    let slot = col()
-        .key("drop-slot")
-        .w(88.0)
-        .h(88.0)
-        .items_center()
-        .justify_center()
-        .child(
-            el().absolute(-(glow_r - 44.0), -(glow_r - 44.0))
-                .w(glow_r * 2.0)
-                .h(glow_r * 2.0)
-                .pixels(spr_glow())
-                .pixels_tint(rgba(accent, glow_a)),
-        )
-        .child(
-            col()
-                .key("drop-slot-frame")
-                .w(88.0)
-                .h(88.0)
-                .items_center()
-                .justify_center()
-                .radius(12.0)
-                .fill(Color { r: 0.06, g: 0.07, b: 0.10, a: 0.96 })
-                .border_gradient(2.0, gold_top, gold_bottom)
-                .child(el().key("drop-icon").w(bw).h(bh).pixels(px)),
-        );
-
-    let info = col()
-        .key("drop-info")
-        .grow(1.0)
-        .gap(3.0)
-        .justify_center()
-        .child(
-            text("ДОРОГОЙ ДРОП")
-                .font(TextStyle::new(15.0, 700.0).family(Family::Named(BANNER_SERIF)).tracking(2.4))
-                .color(rgba(GOLD, 1.0)),
-        )
-        .child(el().w(544.0).h(1.0).fill(rgba(GOLD, 0.32)))
-        .child(
-            text(latest.name.clone())
-                .font(TextStyle::new(34.0, 700.0).family(Family::Named(BANNER_SERIF)))
-                .color(Color { r: 1.0, g: 0.965, b: 0.863, a: 1.0 })
-                .truncate(),
-        );
-
-    let inner_line = Color { r: 1.0, g: 0.922, b: 0.667, a: 0.18 };
-    let content = row()
-        .w_full()
-        .padding(16.0)
-        .gap(16.0)
-        .items_center()
-        .child(slot)
-        .child(info);
-    let card = col()
-        .key("fx-drop-card")
-        .w(700.0)
-        .h(120.0)
-        .radius(14.0)
-        .fill(panel)
-        .border_gradient(2.5, gold_top, gold_bottom)
-        .scale(scale)
-        .opacity(alpha)
-        .child(
-            el().key("drop-inner-line")
-                .absolute(6.0, 6.0)
-                .w(688.0)
-                .h(108.0)
-                .radius(10.0)
-                .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
-                .border_gradient(1.0, inner_line, inner_line),
-        )
-        .child(content);
-
+    let card = drop_card_body(latest, fx, scale, alpha);
     Some(
         col().key("fx-banner")
             .absolute(cx - w / 2.0, y_top)
@@ -2294,6 +2363,28 @@ fn drop_card(latest: &FxBurst, w: f32, h: f32, fx: &FxState) -> Option<El> {
             .items_center()
             .child(card),
     )
+}
+
+/// Карточка в режиме «только карточка»: окно FX уже размером с карточку,
+/// рисуем её в локальных координатах окна (без полноэкранных координат).
+fn drop_card_local(latest: &FxBurst, fx: &FxState) -> Option<El> {
+    if !fx.card_enabled {
+        return None;
+    }
+    let active_ms = latest.active_ms.max(1);
+    let elapsed_ms = latest.started.elapsed().as_millis() as u64;
+    let p = (elapsed_ms as f32 / active_ms as f32).clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return None;
+    }
+    let alpha = ((1.0 - p) * 2.4).clamp(0.0, 1.0);
+    let scale = fx.card_scale;
+    let card = drop_card_body(latest, fx, scale, alpha);
+    // `.scale(scale)` масштабирует вокруг центра бокса: сдвигаем бокс так, чтобы
+    // видимая карточка ровно занимала окно BANNER_W*scale × BANNER_H*scale.
+    let ox = BANNER_W * (scale - 1.0) / 2.0;
+    let oy = BANNER_H * (scale - 1.0) / 2.0;
+    Some(el().key("fx-banner").absolute(ox, oy).child(card))
 }
 
 #[cfg(test)]
@@ -2562,23 +2653,24 @@ mod tests {
     fn banner_layout_applies_scale_offset_and_clamps_to_screen() {
         let mut fx = FxState::default();
         let base = banner_layout(1920.0, 1080.0, &fx);
-        assert_eq!((base.w, base.h), (700.0, 120.0));
-        assert_eq!(base.x, (1920.0 - 700.0) / 2.0);
+        assert_eq!((base.w, base.h), (BANNER_W, BANNER_H));
+        assert_eq!((base.w, base.h), (460.0, 72.0));
+        assert_eq!(base.x, (1920.0 - 460.0) / 2.0);
         assert_eq!(base.y, 108.0);
-        // Масштаб 50% — видимая карточка 350×60, центрируется по X.
+        // Масштаб 50% — видимая карточка 230×36, центрируется по X.
         fx.set_card_transform(0.5, 0.0, 0.0);
         let small = banner_layout(1920.0, 1080.0, &fx);
-        assert_eq!((small.w, small.h), (350.0, 60.0));
-        assert_eq!(small.x, (1920.0 - 350.0) / 2.0);
+        assert_eq!((small.w, small.h), (230.0, 36.0));
+        assert_eq!(small.x, (1920.0 - 230.0) / 2.0);
         // Смещение сдвигает карточку, но не выпускает за экран.
         fx.set_card_transform(1.0, 200.0, -40.0);
         let moved = banner_layout(1920.0, 1080.0, &fx);
-        assert_eq!(moved.x, (1920.0 - 700.0) / 2.0 + 200.0);
+        assert_eq!(moved.x, (1920.0 - 460.0) / 2.0 + 200.0);
         assert_eq!(moved.y, 108.0 - 40.0);
         fx.set_card_transform(1.0, -5000.0, 5000.0);
         let clamped = banner_layout(1920.0, 1080.0, &fx);
         assert_eq!(clamped.x, 8.0);
-        assert_eq!(clamped.y, 1080.0 - 120.0 - 8.0);
+        assert_eq!(clamped.y, 1080.0 - 72.0 - 8.0);
         // Экстремальные значения настроек ограничиваются.
         fx.set_card_transform(9.0, f32::NAN, -100000.0);
         assert_eq!(fx.card_scale, 1.5);
@@ -2593,7 +2685,7 @@ mod tests {
             fx.set_card_transform(us, 0.0, 0.0);
             let layout = banner_layout(1920.0, 1080.0, &fx);
             let (cx, cy, scale) = card_geometry(&layout, 1.0, us);
-            let half_h = 60.0 * scale;
+            let half_h = BANNER_H / 2.0 * scale;
             assert!((cx - (layout.x + layout.w / 2.0)).abs() < 1e-3);
             assert!((cy - half_h - layout.y).abs() < 1e-3, "верх видимой = layout.y при {us}");
             assert!((cy + half_h - (layout.y + layout.h)).abs() < 1e-3, "низ видимой = layout.y+h при {us}");
@@ -2612,7 +2704,7 @@ mod tests {
         fx.set_card_transform(0.5, 0.0, 5000.0);
         let layout = banner_layout(1920.0, 1080.0, &fx);
         let (_, cy, scale) = card_geometry(&layout, 1.0, 0.5);
-        let half_h = 60.0 * scale;
+        let half_h = BANNER_H / 2.0 * scale;
         assert!(cy - half_h >= 8.0 - 1e-3, "верх в экране");
         assert!(cy + half_h <= 1080.0 - 8.0 + 1e-3, "низ в экране");
     }
@@ -2638,8 +2730,8 @@ mod tests {
         // Точка старта фонтана = центр X и нижний край карточки (с учётом масштаба/смещения).
         let fo = fountain_origin(&layout);
         assert_eq!(fo, (layout.x + layout.w / 2.0, layout.y + layout.h));
-        assert_eq!(layout.w, 350.0);
-        assert!((fo.1 - (layout.y + 60.0)).abs() < 1e-3);
+        assert_eq!(layout.w, 230.0);
+        assert!((fo.1 - (layout.y + 36.0)).abs() < 1e-3);
         // Рендер с origin и без него не падает и не пуст (smoke).
         let eff = embedded_effects()
             .into_iter()
@@ -2648,5 +2740,48 @@ mod tests {
         let with_origin = effect_elements(&eff, 400, 1920.0, 1080.0, 3, 1.0, 1.0, "b0", Some(fo));
         let centered = effect_elements(&eff, 400, 1920.0, 1080.0, 3, 1.0, 1.0, "b0", None);
         assert!(!with_origin.is_empty() && !centered.is_empty());
+    }
+
+    #[test]
+    fn drop_quantity_and_card_toggles() {
+        let mut fx = FxState::default();
+        fx.configure(0, 2.2, 1.0);
+        assert!(fx.trigger_full("Морион", 19_800, 3, "cards", Some("Трофей"), &[]));
+        assert_eq!(fx.bursts.last().unwrap().quantity, 3);
+        assert_eq!(drop_qty_label(3), "×3");
+        assert_eq!(drop_qty_label(0), "×1");
+        assert_eq!(drop_price_label(19_800), "19 800 зол.");
+        let card = drop_card(fx.bursts.last().unwrap(), 1920.0, 1080.0, &fx).expect("карточка");
+        assert_eq!(card.key_ref(), Some("fx-banner"));
+        let body = drop_card_body(fx.bursts.last().unwrap(), &fx, 1.0, 1.0);
+        assert_eq!(body.key_ref(), Some("fx-drop-card"));
+        // Выключенная карточка не рисуется (ни в полном, ни в карточном режиме).
+        fx.set_card_enabled(false);
+        assert!(drop_card(fx.bursts.last().unwrap(), 1920.0, 1080.0, &fx).is_none());
+        assert!(drop_card_local(fx.bursts.last().unwrap(), &fx).is_none());
+        fx.set_card_enabled(true);
+        assert!(drop_card_local(fx.bursts.last().unwrap(), &fx).is_some());
+        // Только карточка: kind none/пусто — без полноэкранных эффектов.
+        assert!(kind_has_no_effects("none") && kind_has_no_effects(" ") && !kind_has_no_effects("cards"));
+        assert!(fx.trigger_full("Жареная крыса", 200, 8, "none", None, &[]));
+        let b = fx.bursts.last().unwrap();
+        assert!(b.effects.is_empty());
+        assert_eq!(b.quantity, 8);
+        // Цена опциональна.
+        fx.set_card_show_price(false);
+        assert!(!fx.card_show_price);
+    }
+
+    #[test]
+    fn fx_window_rect_card_only_uses_card_size() {
+        let (x, y, w, h) = fx_window_rect(false, 1920.0, 1080.0, 1.0, 0.0, 0.0);
+        assert_eq!((x, y, w, h), (0, 0, 1920, 1080));
+        let (x, y, w, h) = fx_window_rect(true, 1920.0, 1080.0, 1.0, 0.0, 0.0);
+        assert_eq!((x, y, w, h), (730, 108, 460, 72));
+        let (x, y, w, h) = fx_window_rect(true, 1920.0, 1080.0, 0.5, 0.0, 0.0);
+        assert_eq!((x, y, w, h), (845, 108, 230, 36));
+        // Смещение учитывается и не выпускает окно за монитор.
+        let (x, _, w, _) = fx_window_rect(true, 1920.0, 1080.0, 1.0, -5000.0, 0.0);
+        assert_eq!((x, w), (8, 460));
     }
 }

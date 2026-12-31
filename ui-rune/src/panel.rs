@@ -543,6 +543,10 @@ pub struct PanelState {
     pub cfg_fx_card_y: TextEdit,
     /// Показывать ники поддержки при ценном дропе (`supporters.thanks`, по умолчанию да).
     pub cfg_supporters_thanks: bool,
+    /// Скрыть карточку уведомления о дропе (`fx.card_enabled = false`).
+    pub cfg_fx_card_hidden: bool,
+    /// Скрыть цену в карточке уведомления (`fx.card_show_price = false`).
+    pub cfg_fx_price_hidden: bool,
     pub fx_monitor: usize,
     pub fx_monitors: Vec<String>,
     pub alert_tiers: Vec<(i64, String, String)>,
@@ -1238,6 +1242,13 @@ fn apply_settings_fields(p: &mut PanelState, settings: &Value) {
     p.cfg_fx_card_scale.text = format!("{:.0}", fx_num("card_scale", 1.0) * 100.0);
     p.cfg_fx_card_x.text = format!("{:.0}", fx_num("card_offset_x", 0.0));
     p.cfg_fx_card_y.text = format!("{:.0}", fx_num("card_offset_y", 0.0));
+    let fx_bool = |key: &str, default: bool| {
+        fx.and_then(|value| value.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(default)
+    };
+    p.cfg_fx_card_hidden = !fx_bool("card_enabled", true);
+    p.cfg_fx_price_hidden = !fx_bool("card_show_price", true);
     p.cfg_supporters_thanks = settings
         .get("supporters")
         .and_then(|v| v.get("thanks"))
@@ -1638,6 +1649,8 @@ impl PanelState {
                     card_scale,
                     card_x,
                     card_y,
+                    !self.cfg_fx_card_hidden,
+                    !self.cfg_fx_price_hidden,
                 );
                 if !self.wizard_done && self.wizard_step == 0 {
                     request_state(self, "get_regions");
@@ -3037,6 +3050,7 @@ fn anim_label(kind: &str) -> String {
 
 fn preview_fx(s: &mut State, kind: &str) {
     let kind = if kind.is_empty() || kind == "none" { "rings" } else { kind };
+    s.fx.card_only = false;
     let duration = s.fx.trigger_preview("Предпросмотр", 1_600_000, kind);
     if duration > 0 {
         crate::show_fx(duration);
@@ -3977,6 +3991,8 @@ fn settings_save_values(p: &PanelState) -> Value {
                 "card_scale": card_scale,
                 "card_offset_x": card_x,
                 "card_offset_y": card_y,
+                "card_enabled": !p.cfg_fx_card_hidden,
+                "card_show_price": !p.cfg_fx_price_hidden,
             },
             "supporters": {
                 "thanks": p.cfg_supporters_thanks,
@@ -4537,7 +4553,7 @@ fn settings_view(s: &State) -> El {
             "cfg-fx-card-scale",
             &p.cfg_fx_card_scale,
             90.0,
-            "50–150%: размер карточки дропа (100% — базовый 700×120)",
+            "50–150%: размер карточки дропа (100% — базовый 460×72)",
         ),
         setting_line(
             "Сдвиг уведомления по X, px",
@@ -4584,6 +4600,59 @@ fn settings_view(s: &State) -> El {
     } else {
         fx_rows.push(text("Монитор: основной (других нет)").font(SECTION).color(DIM));
     }
+    let card_on = !p.cfg_fx_card_hidden;
+    fx_rows.push(
+        row()
+            .key("fx-card-enabled-row")
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(
+                btn(
+                    "fx-card-enabled-toggle",
+                    if card_on { "☑" } else { "☐" },
+                    if card_on { GOLD } else { DIM },
+                )
+                .help("Показывать всплывающую карточку о дропе")
+                .on_press(|s: &mut State| {
+                    s.panel.cfg_fx_card_hidden = !s.panel.cfg_fx_card_hidden;
+                }),
+            )
+            .child(
+                text("Показывать уведомление о дропе (карточку)")
+                    .font(SECTION)
+                    .color(if card_on { TEXT } else { DIM }),
+            )
+            .child(
+                text("(если выключить — звук и пороги остаются, карточка не показывается)")
+                    .font(SECTION)
+                    .color(DIM),
+            ),
+    );
+    let price_on = !p.cfg_fx_price_hidden;
+    fx_rows.push(
+        row()
+            .key("fx-card-price-row")
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(
+                btn(
+                    "fx-card-price-toggle",
+                    if price_on { "☑" } else { "☐" },
+                    if price_on { GOLD } else { DIM },
+                )
+                .help("Показывать цену в карточке дропа")
+                .on_press(|s: &mut State| {
+                    s.panel.cfg_fx_price_hidden = !s.panel.cfg_fx_price_hidden;
+                }),
+            )
+            .child(
+                text("Показывать цену в уведомлении")
+                    .font(SECTION)
+                    .color(if price_on { TEXT } else { DIM }),
+            ),
+    );
     let thanks_on = p.cfg_supporters_thanks;
     fx_rows.push(
         row()
@@ -5038,6 +5107,8 @@ fn settings_view(s: &State) -> El {
                             card_scale as f32,
                             card_x as f32,
                             card_y as f32,
+                            !s.panel.cfg_fx_card_hidden,
+                            !s.panel.cfg_fx_price_hidden,
                         );
                     }),
             )
@@ -6647,6 +6718,26 @@ mod tests {
         select(&mut s, Section::Settings);
         assert_eq!(s.panel.settings_tab, SettingsTab::General);
         assert_eq!(s.panel.section, Section::Settings);
+    }
+
+    #[test]
+    fn fx_card_toggles_default_on_and_save_flags() {
+        let mut p = PanelState::default();
+        apply_settings_fields(&mut p, &json!({"fx": {}}));
+        assert!(!p.cfg_fx_card_hidden, "карточка включена по умолчанию");
+        assert!(!p.cfg_fx_price_hidden, "цена в карточке включена по умолчанию");
+        let saved = settings_save_values(&p);
+        assert_eq!(saved["values"]["fx"]["card_enabled"], true);
+        assert_eq!(saved["values"]["fx"]["card_show_price"], true);
+        apply_settings_fields(
+            &mut p,
+            &json!({"fx": {"card_enabled": false, "card_show_price": false}}),
+        );
+        assert!(p.cfg_fx_card_hidden);
+        assert!(p.cfg_fx_price_hidden);
+        let saved = settings_save_values(&p);
+        assert_eq!(saved["values"]["fx"]["card_enabled"], false);
+        assert_eq!(saved["values"]["fx"]["card_show_price"], false);
     }
 
     #[test]

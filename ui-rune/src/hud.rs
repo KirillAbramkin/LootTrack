@@ -131,6 +131,8 @@ pub const FX_QUEUE_LIMIT: usize = 20;
 pub struct DropFx {
     pub name: String,
     pub total: i64,
+    /// Количество предмета в дропе (для «×N» в карточке).
+    pub quantity: i64,
     pub kind: String,
     /// Категория предмета из движка (Карта/Трофей/Экипировка/…); пусто — неизвестна.
     pub category: String,
@@ -254,7 +256,7 @@ impl State {
         out
     }
 
-    fn enqueue_drop_fx(&mut self, name: &str, total: i64, kind: &str, category: &str, thanks: Vec<String>) {
+    fn enqueue_drop_fx(&mut self, name: &str, total: i64, quantity: i64, kind: &str, category: &str, thanks: Vec<String>) {
         if total < self.fx.threshold {
             return;
         }
@@ -268,33 +270,32 @@ impl State {
                 for b in self.fx.bursts.iter_mut() {
                     b.thanks.clear();
                 }
-                self.start_drop_fx(name, total, kind, category, &thanks, true);
+                self.start_drop_fx(name, total, quantity, kind, category, &thanks, true);
             } else {
                 self.fx_queue.push_back(DropFx {
                     name: name.to_string(),
                     total,
+                    quantity: quantity.max(1),
                     kind: kind.to_string(),
                     category: category.to_string(),
                     thanks,
                 });
             }
         } else {
-            self.start_drop_fx(name, total, kind, category, &thanks, false);
+            self.start_drop_fx(name, total, quantity, kind, category, &thanks, false);
         }
     }
 
-    fn start_drop_fx(&mut self, name: &str, total: i64, kind: &str, category: &str, thanks: &[String], replace: bool) {
+    fn start_drop_fx(&mut self, name: &str, total: i64, quantity: i64, kind: &str, category: &str, thanks: &[String], replace: bool) {
+        let card_only = crate::fx::kind_has_no_effects(kind);
         let cat = if category.trim().is_empty() { None } else { Some(category) };
         let empty: Vec<String> = Vec::new();
-        let thanks = if self.fx.thanks_enabled { thanks } else { empty.as_slice() };
-        if self.fx.trigger_with_category_thanks(name, total, kind, cat, thanks) {
+        let thanks = if self.fx.thanks_enabled && !card_only { thanks } else { empty.as_slice() };
+        self.fx.card_only = card_only;
+        if self.fx.trigger_full(name, total, quantity, kind, cat, thanks) {
             let ms = self.fx.active_ms.max(500);
             self.fx_until = Some(Instant::now() + Duration::from_millis(ms));
-            if replace {
-                crate::show_fx_replace(ms);
-            } else {
-                crate::show_fx(ms);
-            }
+            crate::show_fx_mode(ms, card_only, replace);
         }
     }
 
@@ -302,10 +303,12 @@ impl State {
     /// окончании текущей). Возвращает её длительность в мс, если запустилась.
     pub fn start_next_queued_fx(&mut self) -> Option<u64> {
         while let Some(next) = self.fx_queue.pop_front() {
+            let card_only = crate::fx::kind_has_no_effects(&next.kind);
             let cat = if next.category.trim().is_empty() { None } else { Some(next.category.as_str()) };
             let empty: Vec<String> = Vec::new();
-            let thanks = if self.fx.thanks_enabled { next.thanks.as_slice() } else { empty.as_slice() };
-            if self.fx.trigger_with_category_thanks(&next.name, next.total, &next.kind, cat, thanks) {
+            let thanks = if self.fx.thanks_enabled && !card_only { next.thanks.as_slice() } else { empty.as_slice() };
+            self.fx.card_only = card_only;
+            if self.fx.trigger_full(&next.name, next.total, next.quantity, &next.kind, cat, thanks) {
                 let ms = self.fx.active_ms.max(500);
                 self.fx_until = Some(Instant::now() + Duration::from_millis(ms));
                 return Some(ms);
@@ -374,15 +377,22 @@ impl State {
                 };
                 self.notice = text;
             }
-            Message::Drop { name, total, animation, category, .. } => {
+            Message::Drop { name, total, quantity, animation, category, .. } => {
                 self.drops.push((name.clone(), total));
                 if self.drops.len() > 3 {
                     self.drops.remove(0);
                 }
                 let kind = animation.to_ascii_lowercase();
-                if total >= self.fx.threshold && !kind.is_empty() && kind != "none" {
-                    let thanks = if self.fx.thanks_enabled { self.next_supporters(3) } else { Vec::new() };
-                    self.enqueue_drop_fx(&name, total, &kind, &category, thanks);
+                let has_effects = !crate::fx::kind_has_no_effects(&kind);
+                // «Только карточка» (animation = none/пусто) тоже показывает уведомление,
+                // если карточка включена; при выключенной карточке — ничего.
+                if total >= self.fx.threshold && (has_effects || self.fx.card_enabled) {
+                    let thanks = if self.fx.thanks_enabled && has_effects {
+                        self.next_supporters(3)
+                    } else {
+                        Vec::new()
+                    };
+                    self.enqueue_drop_fx(&name, total, quantity, &kind, &category, thanks);
                 }
             }
             Message::SessionSaved(file) => {
@@ -1689,6 +1699,7 @@ mod tests {
             st.apply(Message::Drop {
                 name: name.to_string(),
                 total,
+                quantity: 1,
                 threshold: 0,
                 animation: anim.to_string(),
                 category: "Карта".to_string(),
@@ -1702,15 +1713,16 @@ mod tests {
         drop_item(&mut st, "second", "coins", 1000);
         drop_item(&mut st, "second", "coins", 1000);
         drop_item(&mut st, "third", "rings", 1000);
+        // «none» без анимации — режим «только карточка» (карточка включена по умолчанию).
         drop_item(&mut st, "noanim", "none", 1000);
         let names: Vec<&str> = st.fx_queue.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, vec!["second", "second", "third"]);
+        assert_eq!(names, vec!["second", "second", "third", "noanim"]);
         // Дропы ниже «Порога эффекта» не занимают очередь и не сбрасывают её.
         st.fx.configure(500, 2.2, 1.0);
         for _ in 0..25 {
             drop_item(&mut st, "low", "coins", 499);
         }
-        assert_eq!(st.fx_queue.len(), 3, "подпороговые дропы игнорируются");
+        assert_eq!(st.fx_queue.len(), 4, "подпороговые дропы игнорируются");
         st.fx.configure(0, 2.2, 1.0);
         // Добираем очередь до лимита 20.
         for i in st.fx_queue.len()..FX_QUEUE_LIMIT {
@@ -1745,6 +1757,7 @@ mod tests {
             st.apply(Message::Drop {
                 name: name.to_string(),
                 total: 1000,
+                quantity: 1,
                 threshold: 0,
                 animation: "cards".to_string(),
                 category: "Карта".to_string(),
@@ -1794,6 +1807,7 @@ mod tests {
             state.apply(Message::Drop {
                 name: format!("i{i}"),
                 total: i,
+                quantity: 1,
                 threshold: 0,
                 animation: "cards".to_string(),
                 category: String::new(),
@@ -1801,6 +1815,48 @@ mod tests {
         }
         assert_eq!(state.drops.len(), 3);
         assert_eq!(state.drops[2].0, "i4");
+    }
+
+    #[test]
+    fn drop_card_only_mode_and_toggles() {
+        let mut st = State::default();
+        st.fx.configure(0, 2.2, 1.0);
+        // animation = none → только карточка (без полноэкранных эффектов).
+        st.apply(Message::Drop {
+            name: "Морион".to_string(),
+            total: 19_800,
+            quantity: 3,
+            threshold: 0,
+            animation: "none".to_string(),
+            category: "Трофей".to_string(),
+        });
+        let b = st.fx.bursts.last().expect("burst");
+        assert!(b.effects.is_empty());
+        assert_eq!(b.quantity, 3);
+        assert!(st.fx.card_only);
+        // Карточка выключена → «none»-дроп не создаёт бёрст/окно, анимации работают.
+        st.fx.clear();
+        st.fx_until = None;
+        st.fx.set_card_enabled(false);
+        st.apply(Message::Drop {
+            name: "Тишина".to_string(),
+            total: 1000,
+            quantity: 1,
+            threshold: 0,
+            animation: "none".to_string(),
+            category: String::new(),
+        });
+        assert!(st.fx.bursts.is_empty());
+        st.apply(Message::Drop {
+            name: "Карта".to_string(),
+            total: 1000,
+            quantity: 2,
+            threshold: 0,
+            animation: "cards".to_string(),
+            category: "Карта".to_string(),
+        });
+        assert_eq!(st.fx.bursts.last().unwrap().quantity, 2);
+        assert!(!st.fx.card_only);
     }
 
     #[test]
