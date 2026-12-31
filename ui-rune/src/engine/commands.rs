@@ -575,6 +575,48 @@ impl Engine {
         };
         self.settings.patch(&values, true);
         if let Some(engine) = values.get("engine").and_then(Value::as_object) {
+            // LT-011: защитный clamp числовых настроек движка (в т.ч. для старых/чужих clients).
+            for (key, min, max, integer) in [
+                ("interval", 0.05, 5.0, false),
+                ("ocr_min_gap", 0.1, 60.0, false),
+                ("force_ocr_seconds", 1.0, 120.0, false),
+                ("force_silence", 1.0, 100.0, true),
+                ("location_scan_seconds", 1.0, 300.0, false),
+                ("location_scan_fast", 1.0, 60.0, false),
+                ("autosave_seconds", 30.0, 3600.0, true),
+                ("fuzzy_threshold", 0.5, 1.0, false),
+                ("fuzzy_max_distance", 0.0, 5.0, true),
+                ("ocr_scale", 1.0, 4.0, true),
+            ] {
+                if engine.contains_key(key) {
+                    let full = format!("engine.{key}");
+                    let v = self.settings.get_f64(&full, min).clamp(min, max);
+                    let value = if integer { json!(v.round() as i64) } else { json!(v) };
+                    self.settings.set(&full, value, true);
+                }
+            }
+            if engine.contains_key("excluded_locations") {
+                // Текущая локация могла стать мирной (или перестать быть) — сразу
+                // пересчитываем автопаузу, не дожидаясь следующего скана локации.
+                let excluded = self.settings.excluded_locations();
+                let location = self.stats.location.clone();
+                let now_excluded = location != super::parser::UNKNOWN_LOCATION
+                    && excluded.contains(&super::store::excluded_key(&location));
+                if now_excluded && !self.town_paused {
+                    self.town_paused = true;
+                    if !self.paused_flag {
+                        self.stats.pause();
+                    }
+                    self.notify(&format!("пауза: {}", location), "info");
+                } else if !now_excluded && self.town_paused {
+                    self.town_paused = false;
+                    if !self.paused_flag {
+                        self.stats.resume();
+                    }
+                    self.notify("фарм продолжен", "ok");
+                }
+                self.push_stats();
+            }
             if engine.contains_key("excluded_locations") {
                 // Пользователь сохранил свой список мирных локаций: фиксируем это,
                 // чтобы список, совпавший со старым дефолтом, не раскрывался снова.
@@ -3048,6 +3090,42 @@ mod tests {
         ));
         let regions = engine.router_apply("get_regions", &json!({})).unwrap();
         assert_eq!(regions["character"], json!([10, 20, 210, 50]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_settings_clamps_engine_values_and_updates_town_pause() {
+        let dir = temp_dir("set_settings_clamp");
+        let mut engine = engine_in(&dir);
+        engine
+            .router_apply(
+                "set_settings",
+                &json!({"values": {"engine": {
+                    "interval": 99.0,
+                    "fuzzy_threshold": 0.1,
+                    "fuzzy_max_distance": 50,
+                    "force_ocr_seconds": -5.0,
+                    "excluded_locations": ["Лес Теней"]
+                }}}),
+            )
+            .unwrap();
+        assert_eq!(engine.settings.get_f64("engine.interval", 0.0), 5.0);
+        assert_eq!(engine.settings.get_f64("engine.fuzzy_threshold", 0.0), 0.5);
+        assert_eq!(engine.settings.get_i64("engine.fuzzy_max_distance", -1), 5);
+        assert_eq!(engine.settings.get_f64("engine.force_ocr_seconds", 0.0), 1.0);
+        // Текущая локация стала мирной — автопауза включается сразу.
+        engine.stats.set_location("Лес Теней");
+        engine
+            .router_apply("set_settings", &json!({"values": {"engine": {"excluded_locations": ["Лес Теней"]}}}))
+            .unwrap();
+        assert!(engine.town_paused);
+        assert!(engine.stats.is_paused());
+        // Убрали из мирных — пауза снимается.
+        engine
+            .router_apply("set_settings", &json!({"values": {"engine": {"excluded_locations": []}}}))
+            .unwrap();
+        assert!(!engine.town_paused);
+        assert!(!engine.stats.is_paused());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

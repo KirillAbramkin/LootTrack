@@ -462,6 +462,13 @@ pub struct PanelState {
     pub error: String,
     /// id команд, ожидающих ответа `result` (имя нужно для разбора ответа).
     pub pending: Vec<(i64, String)>,
+    /// Есть несохранённые правки формы настроек (черновик).
+    pub dirty_settings: bool,
+    /// Текущий `set_settings` отправлен кнопкой «Сохранить настройки» (ответу
+    /// можно применять поля формы и сбрасывать черновик).
+    pub saving_settings: bool,
+    /// Последние сохранённые values для «Отменить» и определения dirty.
+    pub saved_snapshot: Option<Value>,
     pub confirm: Option<Confirm>,
 
     // Профили серверов.
@@ -589,8 +596,51 @@ fn num(v: &str) -> i64 {
     digits.parse().unwrap_or(0)
 }
 
+/// Число из поля формы: поддерживает русскую запятую (`0,82`), пустое/мусор → None.
+fn parse_number(raw: &str) -> Option<f64> {
+    let text = raw.trim().replace(',', ".");
+    if text.is_empty() {
+        return None;
+    }
+    text.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 fn float_num(v: &str) -> f64 {
-    v.trim().parse().unwrap_or(0.0)
+    parse_number(v).unwrap_or(0.0)
+}
+
+/// Черновик формы отличается от последних сохранённых values.
+fn settings_dirty(p: &PanelState) -> bool {
+    p.saved_snapshot
+        .as_ref()
+        .map(|saved| saved != &settings_save_values(p))
+        .unwrap_or(false)
+}
+
+/// Валидация формы настроек перед сохранением: пустые/нечисловые/вне диапазона
+/// значения блокируют отправку `set_settings` (в движок не уходит 0.0/0).
+fn validate_settings(p: &PanelState) -> Result<(), String> {
+    let num_fields: [(&str, &TextEdit, f64, f64); 10] = [
+        ("Интервал, с", &p.cfg_interval, 0.05, 5.0),
+        ("Принудительный OCR, с", &p.cfg_force_ocr, 1.0, 120.0),
+        ("Автосохранение, с", &p.cfg_autosave, 30.0, 3600.0),
+        ("Скан локации, с", &p.cfg_loc_scan, 1.0, 300.0),
+        ("Порог нечёткого поиска", &p.cfg_fuzzy, 0.5, 1.0),
+        ("Макс. расстояние поиска", &p.cfg_fuzzy_distance, 0.0, 5.0),
+        ("Громкость, %", &p.cfg_volume, 0.0, 100.0),
+        ("Длительность эффекта, с", &p.cfg_fx_duration, 0.5, 10.0),
+        ("Интенсивность, %", &p.cfg_fx_intensity, 50.0, 200.0),
+        ("Масштаб уведомления, %", &p.cfg_fx_card_scale, 50.0, 150.0),
+    ];
+    for (label, edit, min, max) in num_fields {
+        let Some(v) = parse_number(&edit.text) else {
+            return Err(format!("{label}: введите число от {min} до {max}"));
+        };
+        if v < min || v > max {
+            return Err(format!("{label}: значение {v} вне диапазона {min}–{max}"));
+        }
+    }
+    Ok(())
 }
 
 /// Форма слова для числа: 1 сессия, 2 сессии, 5 сессий.
@@ -967,7 +1017,10 @@ pub fn select(s: &mut crate::hud::State, section: Section) {
     s.panel.profiles_open = false;
     s.panel.profile_rename = None;
     if section == Section::Settings {
-        s.panel.settings_tab = SettingsTab::General;
+        // Несохранённый черновик и выбранную вкладку не сбрасываем (LT-011).
+        if !s.panel.dirty_settings && !settings_dirty(&s.panel) {
+            s.panel.settings_tab = SettingsTab::General;
+        }
     }
     match section {
         Section::Prices => {
@@ -1291,6 +1344,8 @@ fn apply_settings_fields(p: &mut PanelState, settings: &Value) {
                 .collect()
         })
         .unwrap_or_default();
+    p.saved_snapshot = Some(settings_save_values(p));
+    p.dirty_settings = false;
 }
 
 /// Пора ли автоматически открыть мастер первого запуска (нет чата/локации, мастер ещё не пройден).
@@ -1500,7 +1555,10 @@ impl PanelState {
                         .collect();
                 }
                 if let Some(settings) = data.get("settings") {
-                    apply_settings_fields(self, settings);
+                    // Черновик важнее: get_settings не затирает несохранённые правки.
+                    if !self.dirty_settings && !settings_dirty(self) {
+                        apply_settings_fields(self, settings);
+                    }
                 }
             }
             "get_regions" => apply_regions(self, data),
@@ -1631,9 +1689,18 @@ impl PanelState {
                 self.check_character = character;
             }
             "set_settings" | "reset_settings" => {
+                let is_save = self.saving_settings || cmd == "reset_settings";
+                let dirty = self.dirty_settings || settings_dirty(self);
                 if let Some(settings) = data.get("settings") {
-                    apply_settings_fields(self, settings);
+                    // Ответ на «Сохранить настройки» (или сброс) применяем всегда;
+                    // ответ на мгновенный частичный контрол не затирает черновик.
+                    if is_save || !dirty {
+                        apply_settings_fields(self, settings);
+                        self.saved_snapshot = Some(settings_save_values(self));
+                        self.dirty_settings = false;
+                    }
                 }
+                self.saving_settings = false;
                 let threshold = num(&self.cfg_fx_threshold.text);
                 let duration = float_num(&self.cfg_fx_duration.text) as f32;
                 let intensity = (float_num(&self.cfg_fx_intensity.text) / 100.0) as f32;
@@ -4378,6 +4445,95 @@ fn character_nicknames_card(p: &PanelState) -> El {
     )
 }
 
+/// Кнопка «Сохранить настройки» (sticky-футер раздела «Настройки»): валидирует
+/// форму, блокирует сохранение при ошибках и помечает `saving_settings`.
+fn settings_save_button() -> El {
+    btn("settings-save", "Сохранить настройки", BG)
+        .help("Отправить движку все изменения настроек (со всех вкладок)")
+        .h(40.0)
+        .padding(14.0)
+        .fill(GOLD)
+        .border_gradient(1.0, GOLD, GOLD)
+        .on_press(|s: &mut State| {
+            if let Err(err) = validate_settings(&s.panel) {
+                s.panel.error = err;
+                s.panel.status.clear();
+                return;
+            }
+            let hk = match crate::hotkeys::validate(
+                &s.panel.cfg_pause_key.text,
+                &s.panel.cfg_toggle_key.text,
+                &s.panel.cfg_panel_key.text,
+            ) {
+                Ok(hk) => hk,
+                Err(err) => {
+                    s.panel.error = format!("горячие клавиши: {err}");
+                    s.panel.status.clear();
+                    return;
+                }
+            };
+            s.panel.cfg_pause_key.text = crate::hotkeys::display_hotkey(&hk.pause);
+            s.panel.cfg_toggle_key.text = crate::hotkeys::display_hotkey(&hk.toggle);
+            s.panel.cfg_panel_key.text = crate::hotkeys::display_hotkey(&hk.panel);
+            let threshold = num(&s.panel.cfg_fx_threshold.text);
+            let duration = float_num(&s.panel.cfg_fx_duration.text).clamp(0.5, 10.0);
+            let intensity = (float_num(&s.panel.cfg_fx_intensity.text) / 100.0).clamp(0.5, 2.0);
+            let monitor = s.panel.fx_monitor;
+            let payload = settings_save_values(&s.panel);
+            let thanks = s.panel.cfg_supporters_thanks;
+            let card_scale = (float_num(&s.panel.cfg_fx_card_scale.text) / 100.0).clamp(0.5, 1.5);
+            let card_x = float_num(&s.panel.cfg_fx_card_x.text).round().clamp(-2000.0, 2000.0);
+            let card_y = float_num(&s.panel.cfg_fx_card_y.text).round().clamp(-2000.0, 2000.0);
+            s.panel.saving_settings = true;
+            request(s, "set_settings", Some(payload));
+            crate::apply_fx_settings(
+                threshold,
+                duration as f32,
+                intensity as f32,
+                monitor,
+                thanks,
+                card_scale as f32,
+                card_x as f32,
+                card_y as f32,
+                !s.panel.cfg_fx_card_hidden,
+                !s.panel.cfg_fx_price_hidden,
+            );
+        })
+}
+
+/// Sticky-футер настроек: индикатор несохранённых изменений, «Отменить» и «Сохранить».
+fn settings_footer(p: &PanelState) -> El {
+    let dirty = p.dirty_settings || settings_dirty(p);
+    let mut foot = row()
+        .key("settings-footer")
+        .w_full()
+        .padding(16.0)
+        .gap(10.0)
+        .items_center()
+        .child(
+            text(if dirty {
+                "Есть несохранённые изменения"
+            } else {
+                "Изменения применяются целиком — со всех вкладок"
+            })
+            .font(SMALL)
+            .color(if dirty { WARN } else { FAINT }),
+        )
+        .child(el().grow(1.0));
+    if dirty {
+        foot = foot.child(
+            btn("settings-cancel", "Отменить", DIM)
+                .help("Вернуть последние сохранённые значения")
+                .on_press(|s: &mut State| {
+                    s.panel.dirty_settings = false;
+                    s.panel.saving_settings = false;
+                    request(s, "get_settings", None);
+                }),
+        );
+    }
+    foot.child(settings_save_button())
+}
+
 fn settings_view(s: &State) -> El {
     let p = &s.panel;
     let mut tier_rows: Vec<El> = Vec::new();
@@ -5059,65 +5215,6 @@ fn settings_view(s: &State) -> El {
         );
     }
     root.push_child(tabs);
-    root.push_child(
-        row()
-            .key("settings-actions")
-            .w_full()
-            .gap(10.0)
-            .items_center()
-            .child(
-                btn("settings-save", "Сохранить настройки", BG)
-                    .help("Отправить движку все изменения настроек (с любой вкладки)")
-                    .h(42.0)
-                    .padding(14.0)
-                    .fill(GOLD)
-                    .border_gradient(1.0, GOLD, GOLD)
-                    .on_press(|s: &mut State| {
-                        let hk = match crate::hotkeys::validate(
-                            &s.panel.cfg_pause_key.text,
-                            &s.panel.cfg_toggle_key.text,
-                            &s.panel.cfg_panel_key.text,
-                        ) {
-                            Ok(hk) => hk,
-                            Err(err) => {
-                                s.panel.error = format!("горячие клавиши: {err}");
-                                s.panel.status.clear();
-                                return;
-                            }
-                        };
-                        s.panel.cfg_pause_key.text = crate::hotkeys::display_hotkey(&hk.pause);
-                        s.panel.cfg_toggle_key.text = crate::hotkeys::display_hotkey(&hk.toggle);
-                        s.panel.cfg_panel_key.text = crate::hotkeys::display_hotkey(&hk.panel);
-                        let threshold = num(&s.panel.cfg_fx_threshold.text);
-                        let duration = float_num(&s.panel.cfg_fx_duration.text).clamp(0.5, 10.0);
-                        let intensity = (float_num(&s.panel.cfg_fx_intensity.text) / 100.0).clamp(0.5, 2.0);
-                        let monitor = s.panel.fx_monitor;
-                        let payload = settings_save_values(&s.panel);
-                        let thanks = s.panel.cfg_supporters_thanks;
-                        let card_scale = (float_num(&s.panel.cfg_fx_card_scale.text) / 100.0).clamp(0.5, 1.5);
-                        let card_x = float_num(&s.panel.cfg_fx_card_x.text).round().clamp(-2000.0, 2000.0);
-                        let card_y = float_num(&s.panel.cfg_fx_card_y.text).round().clamp(-2000.0, 2000.0);
-                        request(s, "set_settings", Some(payload));
-                        crate::apply_fx_settings(
-                            threshold,
-                            duration as f32,
-                            intensity as f32,
-                            monitor,
-                            thanks,
-                            card_scale as f32,
-                            card_x as f32,
-                            card_y as f32,
-                            !s.panel.cfg_fx_card_hidden,
-                            !s.panel.cfg_fx_price_hidden,
-                        );
-                    }),
-            )
-            .child(
-                text("Изменения применяются целиком — со всех вкладок")
-                    .font(SMALL)
-                    .color(FAINT),
-            ),
-    );
     let factory_reset_card = panel_card(
         "card-factory-reset",
         "СБРОС",
@@ -5353,7 +5450,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h(72.0)
         .padding(20.0)
         .items_center()
-        .gap(12.0);
+        .gap(12.0)
+        .on_drag(|_: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::drag_panel(*d));
     if wizard_active {
         header = header
             .child(text("LOOTTRACK").font(TITLE).color(GOLD))
@@ -5409,7 +5507,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     body.push_child(content);
 
-    let content_col = col()
+    let mut content_col = col()
         .key("panel-content")
         .w_full()
         .grow(1.0)
@@ -5418,6 +5516,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(header)
         .child(row().w_full().h(1.0).fill(BORDER))
         .child(body);
+    if !wizard_active && p.section == Section::Settings {
+        content_col = content_col
+            .child(row().w_full().h(1.0).fill(BORDER))
+            .child(settings_footer(p));
+    }
 
     let mut root = row()
         .key("panel-root")
@@ -5425,8 +5528,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .radius(14.0)
         .fill(BG)
-        .border_gradient(1.0, BORDER, BORDER)
-        .on_drag(|_: &mut State, d: &mut rune::Drag, _: &mut Tx| crate::drag_panel(*d));
+        .border_gradient(1.0, BORDER, BORDER);
     if !wizard_active {
         root = root
             .child(panel_sidebar(s, false))
@@ -5436,6 +5538,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Подтверждение — фиксированное внизу, а не в прокручиваемом списке.
     if let Some(confirm) = &p.confirm {
         root.push_child(
+            col()
+                .key("confirm-overlay")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+                .child(
             col()
                 .key("confirm-card")
                 .gap(8.0)
@@ -5457,6 +5568,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 s.panel.confirm = None;
                             }),
                         ),
+                ),
                 ),
         );
     }
@@ -6645,7 +6757,10 @@ mod tests {
             json!({ "pause": "ctrl+alt+p", "toggle": "ctrl+shift+h", "panel": "f12" })
         );
 
-        // get_settings с settings.hotkeys: значения показываются в полях.
+        // get_settings с settings.hotkeys: значения показываются в полях
+        // (черновик сброшен — saved_snapshot пуст).
+        s.panel.saved_snapshot = None;
+        s.panel.dirty_settings = false;
         s.panel.pending.push((2, "get_settings".to_string()));
         s.panel.apply_result(
             2,
@@ -6657,6 +6772,7 @@ mod tests {
         assert_eq!(s.panel.cfg_toggle_key.text, "F8");
         assert_eq!(s.panel.cfg_panel_key.text, "ctrl+shift+h");
         // Битые/частичные значения → дефолты по действиям.
+        s.panel.saved_snapshot = None;
         s.panel.pending.push((3, "get_settings".to_string()));
         s.panel.apply_result(
             3,
@@ -6738,6 +6854,66 @@ mod tests {
         let saved = settings_save_values(&p);
         assert_eq!(saved["values"]["fx"]["card_enabled"], false);
         assert_eq!(saved["values"]["fx"]["card_show_price"], false);
+    }
+
+    #[test]
+    fn settings_draft_validation_and_dirty_protection() {
+        // Запятая в числе и пустое/нечисловое значение.
+        assert_eq!(parse_number("0,82"), Some(0.82));
+        assert_eq!(float_num(" 0.5 "), 0.5);
+        assert_eq!(parse_number(""), None);
+        assert_eq!(parse_number("abc"), None);
+
+        let mut s = state();
+        s.panel.section = Section::Settings;
+        s.panel.pending.push((1, "get_settings".to_string()));
+        s.panel.apply_result(1, true, &json!({"settings": {}}), "");
+        s.panel.cfg_interval.text = "0.25".into();
+        s.panel.cfg_autosave.text = "300".into();
+        s.panel.cfg_force_ocr.text = "6".into();
+        s.panel.cfg_loc_scan.text = "15".into();
+        s.panel.cfg_fuzzy.text = "0.82".into();
+        s.panel.saved_snapshot = Some(settings_save_values(&s.panel));
+        s.panel.dirty_settings = false;
+        assert!(!settings_dirty(&s.panel));
+        // Пустое/вне диапазона поле блокирует сохранение.
+        s.panel.cfg_interval.text = String::new();
+        assert!(validate_settings(&s.panel).is_err());
+        s.panel.cfg_interval.text = "0,3".into();
+        assert!(validate_settings(&s.panel).is_ok());
+        s.panel.cfg_interval.text = "99".into();
+        assert!(validate_settings(&s.panel).unwrap_err().contains("вне диапазона"));
+        s.panel.cfg_interval.text = "0,3".into();
+        assert!(settings_dirty(&s.panel), "черновик отличается от сохранённого");
+        // get_settings не затирает черновик и не сбрасывает вкладку.
+        s.panel.settings_tab = SettingsTab::Capture;
+        s.panel.pending.push((2, "get_settings".to_string()));
+        s.panel.apply_result(2, true, &json!({"settings": {"engine": {"interval": 0.5}}}), "");
+        assert_eq!(s.panel.cfg_interval.text, "0,3", "черновик сохранён");
+        select(&mut s, Section::Settings);
+        assert_eq!(s.panel.settings_tab, SettingsTab::Capture, "вкладка не сброшена при черновике");
+        // Без черновика вкладка по-прежнему сбрасывается на «Общее».
+        s.panel.saved_snapshot = Some(settings_save_values(&s.panel));
+        s.panel.dirty_settings = false;
+        select(&mut s, Section::Settings);
+        assert_eq!(s.panel.settings_tab, SettingsTab::General);
+        // Ответ на мгновенный частичный set_settings не затирает черновик.
+        s.panel.cfg_interval.text = "0,25".into();
+        s.panel.pending.push((3, "set_settings".to_string()));
+        s.panel.apply_result(
+            3,
+            true,
+            &json!({"settings": {"engine": {"interval": 0.5, "exp_enabled": false}}}),
+            "",
+        );
+        assert_eq!(s.panel.cfg_interval.text, "0,25");
+        // Ответ на «Сохранить настройки» применяет поля и сбрасывает черновик.
+        s.panel.saving_settings = true;
+        s.panel.pending.push((4, "set_settings".to_string()));
+        s.panel.apply_result(4, true, &json!({"settings": {"engine": {"interval": 0.25}}}), "");
+        assert_eq!(s.panel.cfg_interval.text, "0.25");
+        assert!(!s.panel.saving_settings);
+        assert!(!settings_dirty(&s.panel));
     }
 
     #[test]

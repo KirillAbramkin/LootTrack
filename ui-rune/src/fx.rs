@@ -2262,15 +2262,16 @@ pub fn drop_price_label(total: i64) -> String {
     format!("{} зол.", crate::hud::money(total))
 }
 
-/// Содержимое компактной карточки дропа: `[сундук-мимик] [иконка] [название ×N]`,
+/// Содержимое компактной карточки дропа: `[иконка предмета] [название ×N]`,
 /// под названием — цена (если включена настройкой `fx.card_show_price`).
+/// Логотип-мимик в уведомлении не показывается (он остался в панели/«О программе»).
 fn drop_card_body(latest: &FxBurst, fx: &FxState, scale: f32, alpha: f32) -> El {
     let icon = banner_icon(latest.category.as_deref(), &latest.effects);
     let item_px = crate::item_icons::icon_for(&latest.name);
     let px = item_px.unwrap_or_else(|| banner_pixels(icon));
     let (iw, ih) = px.size();
     let ratio = iw as f32 / ih.max(1) as f32;
-    let (bw, bh) = if ratio >= 1.0 { (34.0, 34.0 / ratio) } else { (34.0 * ratio, 34.0) };
+    let (bw, bh) = if ratio >= 1.0 { (38.0, 38.0 / ratio) } else { (38.0 * ratio, 38.0) };
 
     let panel = Color { r: 0.006, g: 0.008, b: 0.014, a: 0.92 };
     let gold_top = Color { r: 0.72, g: 0.50, b: 0.15, a: 0.85 };
@@ -2326,13 +2327,6 @@ fn drop_card_body(latest: &FxBurst, fx: &FxState, scale: f32, alpha: f32) -> El 
         .border_gradient(1.0, gold_top, gold_bottom)
         .scale(scale)
         .opacity(alpha)
-        .child(
-            el()
-                .key("drop-mimic")
-                .w(44.0)
-                .h(44.0)
-                .pixels(crate::assets::royal_logo()),
-        )
         .child(el().key("drop-icon").w(bw).h(bh).pixels(px))
         .child(info)
 }
