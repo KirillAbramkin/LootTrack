@@ -577,10 +577,41 @@ pub struct ScreenGrabber {
     bitmap: *mut std::ffi::c_void,
     old_obj: *mut std::ffi::c_void,
     bits: *mut u8,
+    /// Размер DIB-буфера (максимальный из запрошенных), а не размер кадра.
     size: (i32, i32),
+    /// Размеры виртуального экрана, для которых получен `screen_dc`.
+    screen_metrics: (i32, i32, i32, i32),
     pub failed: bool,
     /// Последний захват пропущен, потому что область перекрыта/окно свёрнуто.
     pub occluded: bool,
+}
+
+/// Хватает ли текущего DIB-буфера `cap` для области `need`.
+pub fn dib_fits(cap: (i32, i32), need: (i32, i32)) -> bool {
+    need.0 > 0 && need.1 > 0 && need.0 <= cap.0 && need.1 <= cap.1
+}
+
+/// Новый размер DIB-буфера: не уменьшается, растёт до максимума из старого и запрошенного.
+pub fn grown_dib_size(cap: (i32, i32), need: (i32, i32)) -> (i32, i32) {
+    (cap.0.max(need.0).max(0), cap.1.max(need.1).max(0))
+}
+
+/// Преобразует BGRA-строки DIB (ширина буфера `stride_px` пикселей) в RGB
+/// для области `width`×`height` в левом верхнем углу буфера.
+pub fn bgra_to_rgb(bits: &[u8], stride_px: usize, width: usize, height: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(width * height * 3);
+    let stride = stride_px.max(width);
+    for y in 0..height {
+        let start = y * stride * 4;
+        let end = start + width * 4;
+        let Some(row) = bits.get(start..end) else { break };
+        for px in row.chunks_exact(4) {
+            out.push(px[2]);
+            out.push(px[1]);
+            out.push(px[0]);
+        }
+    }
+    out
 }
 
 /// Точки 3×3 внутри прямоугольника (включительно по правому/нижнему краю)
@@ -670,6 +701,7 @@ impl ScreenGrabber {
             old_obj: std::ptr::null_mut(),
             bits: std::ptr::null_mut(),
             size: (0, 0),
+            screen_metrics: (0, 0, 0, 0),
             failed: false,
             occluded: false,
         }
@@ -727,6 +759,12 @@ impl ScreenGrabber {
     }
 
     fn ensure_dc(&mut self) -> bool {
+        let metrics = Self::virtual_screen();
+        // Сменилось разрешение/режим экрана — старые DC и DIB могли устареть:
+        // освобождаем и переоткрываем (GetDC(null) не висит вечно).
+        if !self.screen_dc.is_null() && self.screen_metrics != metrics {
+            self.close();
+        }
         if !self.mem_dc.is_null() && !self.screen_dc.is_null() {
             return true;
         }
@@ -744,6 +782,7 @@ impl ScreenGrabber {
             }
             self.screen_dc = screen;
             self.mem_dc = mem;
+            self.screen_metrics = metrics;
         }
         true
     }
@@ -763,13 +802,19 @@ impl ScreenGrabber {
         self.size = (0, 0);
     }
 
+    /// DIB пересоздаётся только когда запрошенная область не помещается в текущий
+    /// буфер; для меньших/равных областей используется существующий буфер (по stride).
     fn ensure_bitmap(&mut self, width: i32, height: i32) -> bool {
+        if !self.bits.is_null() && dib_fits(self.size, (width, height)) {
+            return true;
+        }
+        let (cap_w, cap_h) = grown_dib_size(self.size, (width, height));
         self.drop_bitmap();
         let bmi = BitmapInfo {
             header: BitmapInfoHeader {
                 bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                bi_width: width,
-                bi_height: -height,
+                bi_width: cap_w,
+                bi_height: -cap_h,
                 bi_planes: 1,
                 bi_bit_count: 32,
                 bi_compression: 0, // BI_RGB
@@ -791,7 +836,7 @@ impl ScreenGrabber {
             self.bitmap = bmp;
             self.old_obj = old;
             self.bits = bits;
-            self.size = (width, height);
+            self.size = (cap_w, cap_h);
         }
         true
     }
@@ -803,7 +848,7 @@ impl ScreenGrabber {
         if !self.ensure_dc() {
             return None;
         }
-        if self.size != (width, height) && !self.ensure_bitmap(width, height) {
+        if !self.ensure_bitmap(width, height) {
             return None;
         }
         let (vs_x, vs_y, vs_w, vs_h) = Self::virtual_screen();
@@ -817,9 +862,15 @@ impl ScreenGrabber {
         let vis_w = vx2 - vx1;
         let vis_h = vy2 - vy1;
         let partial = (vis_w, vis_h) != (width, height);
+        let cap_w = self.size.0.max(0) as usize;
+        let cap_h = self.size.1.max(0) as usize;
         unsafe {
             if partial {
-                std::ptr::write_bytes(self.bits, 0, (width * height * 4) as usize);
+                // Чистим только запрошенную область (в буфере может быть больше строк/колонок).
+                for row in 0..height as usize {
+                    let start = row * cap_w * 4;
+                    std::ptr::write_bytes(self.bits.add(start), 0, width as usize * 4);
+                }
             }
             let ok = BitBlt(self.mem_dc, vx1 - x, vy1 - y, vis_w, vis_h, self.screen_dc, vx1, vy1, 0x00CC0020);
             if ok == 0 {
@@ -827,17 +878,8 @@ impl ScreenGrabber {
                 self.failed = true;
                 return None;
             }
-            let count = (width * height) as usize;
-            let mut rgb = Vec::with_capacity(count * 3);
-            let src = std::slice::from_raw_parts(self.bits, count * 4);
-            for i in 0..count {
-                let b = src[i * 4];
-                let g = src[i * 4 + 1];
-                let r = src[i * 4 + 2];
-                rgb.push(r);
-                rgb.push(g);
-                rgb.push(b);
-            }
+            let slice = std::slice::from_raw_parts(self.bits, cap_w * cap_h * 4);
+            let rgb = bgra_to_rgb(slice, cap_w, width as usize, height as usize);
             self.failed = false;
             RgbImage::from_raw(width as u32, height as u32, rgb)
         }
@@ -873,6 +915,7 @@ impl ScreenGrabber {
         }
         self.mem_dc = std::ptr::null_mut();
         self.screen_dc = std::ptr::null_mut();
+        self.screen_metrics = (0, 0, 0, 0);
     }
 }
 
@@ -1015,6 +1058,74 @@ mod tests {
         assert_eq!(pts[8], (29, 29));
         let single = region_sample_points(5, 5, 1, 1);
         assert!(single.iter().all(|p| *p == (5, 5)));
+    }
+
+    #[test]
+    fn dib_buffer_grows_and_is_reused_for_smaller_regions() {
+        assert!(!dib_fits((0, 0), (10, 10)));
+        assert!(dib_fits((100, 100), (10, 10)));
+        assert!(dib_fits((100, 100), (100, 100)));
+        assert!(!dib_fits((100, 100), (101, 10)));
+        assert!(!dib_fits((100, 100), (0, 10)));
+        let mut cap = (0, 0);
+        cap = grown_dib_size(cap, (400, 200));
+        assert_eq!(cap, (400, 200));
+        assert!(dib_fits(cap, (320, 120)), "меньшая область — тот же буфер");
+        assert_eq!(grown_dib_size(cap, (320, 120)), cap, "буфер не уменьшается и не пересоздаётся");
+        cap = grown_dib_size(cap, (600, 150));
+        assert_eq!(cap, (600, 200), "растёт до максимума по каждой оси");
+        cap = grown_dib_size(cap, (500, 300));
+        assert_eq!(cap, (600, 300));
+    }
+
+    #[test]
+    fn bgra_to_rgb_reads_subregion_with_stride() {
+        let (cap_w, cap_h) = (4usize, 3usize);
+        let mut buf = vec![0u8; cap_w * cap_h * 4];
+        for y in 0..cap_h {
+            for x in 0..cap_w {
+                let i = (y * cap_w + x) * 4;
+                buf[i] = (10 + x) as u8;
+                buf[i + 1] = (20 + y) as u8;
+                buf[i + 2] = (30 + x + y) as u8;
+                buf[i + 3] = 255;
+            }
+        }
+        let out = bgra_to_rgb(&buf, cap_w, 2, 2);
+        assert_eq!(out.len(), 2 * 2 * 3);
+        let px = |i: usize| (out[i * 3], out[i * 3 + 1], out[i * 3 + 2]);
+        assert_eq!(px(0), (30, 20, 10));
+        assert_eq!(px(1), (31, 20, 11));
+        // Вторая строка читается со stride 4, а не 2 — без «съезда» картинки.
+        assert_eq!(px(2), (31, 21, 10));
+        assert_eq!(px(3), (32, 21, 11));
+        // Битый/короткий буфер не паникует.
+        assert!(bgra_to_rgb(&buf[..8], cap_w, 2, 2).len() <= 6);
+    }
+
+    #[test]
+    fn screen_grabber_reuses_dib_across_sizes_and_releases_dc() {
+        let mut g = ScreenGrabber::new();
+        let a = g.grab(0, 0, 64, 32).expect("первый захват");
+        assert_eq!((a.width(), a.height()), (64, 32));
+        assert_eq!(g.size, (64, 32));
+        // Меньшая область — тот же DIB (не пересоздаётся, размер буфера не уменьшается).
+        let b = g.grab(0, 0, 32, 16).expect("меньший захват");
+        assert_eq!((b.width(), b.height()), (32, 16));
+        assert_eq!(g.size, (64, 32), "меньшая область использует тот же буфер");
+        // Большая область — буфер растёт.
+        let c = g.grab(10, 10, 80, 40).expect("больший захват");
+        assert_eq!((c.width(), c.height()), (80, 40));
+        assert_eq!(g.size, (80, 40));
+        let d = g.grab(0, 0, 40, 40).expect("снова меньший");
+        assert_eq!((d.width(), d.height()), (40, 40));
+        assert_eq!(g.size, (80, 40));
+        g.close();
+        assert!(g.screen_dc.is_null() && g.mem_dc.is_null() && g.bits.is_null());
+        assert_eq!(g.size, (0, 0));
+        // После close можно снова захватывать (DC переоткрывается).
+        let e = g.grab(0, 0, 16, 16).expect("после close");
+        assert_eq!((e.width(), e.height()), (16, 16));
     }
 
     fn temp_config(name: &str) -> PathBuf {
