@@ -3,16 +3,56 @@
 
 use super::capture::CaptureConfig;
 
-/// Возвращает Ok(()) после сохранения обеих областей в config.json,
+/// Сколько шагов выделения: «опыт вместе с лутом» — 3 (чат, локация, ник),
+/// «опыт в отдельном чате» — 4 (чат, локация, опыт, ник).
+pub fn steps_count(exp_same_as_chat: bool) -> usize {
+    if exp_same_as_chat { 3 } else { 4 }
+}
+
+/// Следующий шаг после успешного выделения области `mode`
+/// (0 — чат, 1 — локация, 2 — опыт, 3 — ник, 4 — готово).
+pub fn next_mode(mode: u8, exp_same_as_chat: bool) -> u8 {
+    match mode {
+        0 => 1,
+        1 if exp_same_as_chat => 3,
+        1 => 2,
+        2 => 3,
+        3 => 4,
+        _ => 4,
+    }
+}
+
+/// Подсказка для шага `mode` с учётом режима опыта (3 или 4 шага).
+pub fn hint_for_mode(mode: u8, exp_same_as_chat: bool) -> &'static str {
+    match mode {
+        0 if exp_same_as_chat => {
+            "Шаг 1 из 3: выделите мышью область ЧАТА (в нём же опыт) · Esc или × — отмена · R — заново"
+        }
+        0 => "Шаг 1 из 4: выделите мышью область ЧАТА · Esc или × — отмена · R — заново",
+        1 if exp_same_as_chat => "Шаг 2 из 3: выделите область ЛОКАЦИИ (строка с названием)",
+        1 => "Шаг 2 из 4: выделите область ЛОКАЦИИ (строка с названием)",
+        2 if !exp_same_as_chat => {
+            "Шаг 3 из 4: выделите область ОПЫТА (лог боя) или Enter — пропустить"
+        }
+        3 if exp_same_as_chat => {
+            "Шаг 3 из 3: выделите область НИКА ПЕРСОНАЖА или Enter — пропустить"
+        }
+        3 => "Шаг 4 из 4: выделите область НИКА ПЕРСОНАЖА или Enter — пропустить",
+        _ => "Готово. Enter — сохранить, R — заново",
+    }
+}
+
+/// Возвращает Ok(()) после сохранения областей в config.json,
 /// Err("выбор областей отменён") при отмене/ошибке.
-pub fn pick_regions(capture: &mut CaptureConfig) -> Result<(), String> {
+/// `exp_same_as_chat = true` — 3 шага (опыт читается из области чата).
+pub fn pick_regions(capture: &mut CaptureConfig, exp_same_as_chat: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
-        imp::pick(capture)
+        imp::pick(capture, exp_same_as_chat)
     }
     #[cfg(not(windows))]
     {
-        let _ = capture;
+        let _ = (capture, exp_same_as_chat);
         Err("выбор областей поддерживается только на Windows".to_string())
     }
 }
@@ -20,7 +60,7 @@ pub fn pick_regions(capture: &mut CaptureConfig) -> Result<(), String> {
 #[cfg(windows)]
 mod imp {
     use super::super::capture::{GameWindow, Region, ScreenGrabber};
-    use super::CaptureConfig;
+    use super::{hint_for_mode, next_mode, CaptureConfig};
     use std::cell::RefCell;
     use std::ffi::c_void;
 
@@ -180,6 +220,8 @@ mod imp {
         client_h: i32,
         shot_bgr: Vec<u8>,
         mode: u8, // 0 = chat, 1 = location, 2 = exp, 3 = character, 4 = done
+        /// Опыт в общем чате: шаг опыта (mode 2) пропускается, всего 3 шага.
+        exp_same_as_chat: bool,
         start: Option<(i32, i32)>,
         drag: Option<(i32, i32)>,
         rects: [Option<Region>; 4],
@@ -202,16 +244,6 @@ mod imp {
     fn in_close(st: &State, x: i32, y: i32) -> bool {
         let r = close_rect(st);
         x >= r.left && x < r.right && y >= r.top && y < r.bottom
-    }
-
-    fn hint_for_mode(mode: u8) -> &'static str {
-        match mode {
-            0 => "Шаг 1 из 4: выделите мышью область ЧАТА · Esc или × — отмена · R — заново",
-            1 => "Шаг 2 из 4: выделите область ЛОКАЦИИ (строка с названием)",
-            2 => "Шаг 3 из 4: выделите область ОПЫТА (лог боя) или Enter — пропустить",
-            3 => "Шаг 4 из 4: выделите область НИКА ПЕРСОНАЖА или Enter — пропустить",
-            _ => "Готово. Enter — сохранить, R — заново",
-        }
     }
 
     /// Показать подсказку заново (после шага или по Enter). Она остаётся видимой
@@ -239,7 +271,7 @@ mod imp {
         st.start = None;
         st.drag = None;
         st.rects = [None, None, None, None];
-        st.hint = hint_for_mode(0).to_string();
+        st.hint = hint_for_mode(0, st.exp_same_as_chat).to_string();
         st.info.clear();
         show_hint(st);
     }
@@ -267,16 +299,24 @@ mod imp {
                     return;
                 }
                 // Область опыта необязательна: Enter на шаге опыта переходит к нику.
-                if st.mode == 2 {
+                // В режиме «опыт вместе с лутом» шага опыта нет.
+                if st.mode == 2 && !st.exp_same_as_chat {
                     st.mode = 3;
-                    st.hint = hint_for_mode(3).to_string();
+                    st.hint = hint_for_mode(3, st.exp_same_as_chat).to_string();
                     show_hint(st);
                     unsafe { InvalidateRect(st.hwnd, std::ptr::null(), 1) };
                     return;
                 }
                 // Область ника персонажа необязательна: Enter на шаге ника сохраняет без неё.
                 DECISION.with(|d| {
-                    *d.borrow_mut() = Some((st.rects[0], st.rects[1], st.rects[2], st.rects[3], (st.client_w, st.client_h)))
+                    *d.borrow_mut() = Some((
+                        st.rects[0],
+                        st.rects[1],
+                        st.rects[2],
+                        st.rects[3],
+                        (st.client_w, st.client_h),
+                        st.exp_same_as_chat,
+                    ))
                 });
                 unsafe { DestroyWindow(st.hwnd) };
             }
@@ -285,8 +325,17 @@ mod imp {
     }
 
     thread_local! {
-        // (chat, location, exp, character, client_size): что сохранить при Enter (решает внешний код).
-        static DECISION: RefCell<Option<(Option<Region>, Option<Region>, Option<Region>, Option<Region>, (i32, i32))>> = RefCell::new(None);
+        // (chat, location, exp, character, client_size, exp_same_as_chat): что сохранить при Enter.
+        static DECISION: RefCell<
+            Option<(
+                Option<Region>,
+                Option<Region>,
+                Option<Region>,
+                Option<Region>,
+                (i32, i32),
+                bool,
+            )>,
+        > = RefCell::new(None);
         static SAVED: RefCell<bool> = RefCell::new(false);
     }
 
@@ -506,8 +555,8 @@ mod imp {
                                 st.rects[st.mode as usize] = Some(region);
                                 let name = ["chat", "location", "exp", "character"][st.mode as usize];
                                 st.info = format!("{}: {}×{}", name, region.width(), region.height());
-                                st.mode += 1;
-                                st.hint = hint_for_mode(st.mode).to_string();
+                                st.mode = next_mode(st.mode, st.exp_same_as_chat);
+                                st.hint = hint_for_mode(st.mode, st.exp_same_as_chat).to_string();
                                 show_hint(st);
                             }
                         }
@@ -532,7 +581,7 @@ mod imp {
         }
     }
 
-    pub fn pick(capture: &mut CaptureConfig) -> Result<(), String> {
+    pub fn pick(capture: &mut CaptureConfig, exp_same_as_chat: bool) -> Result<(), String> {
         let title = capture.window_title();
         let mut window = GameWindow::new(&title);
         if !window.find(true) {
@@ -582,7 +631,7 @@ mod imp {
             STATE.with(|s| {
                 *s.borrow_mut() = Some(Box::new(State {
                     w: vis_w, h: vis_h, off_x, off_y, client_w, client_h, shot_bgr,
-                    mode: 0, start: None, drag: None, rects: [None, None, None, None],
+                    mode: 0, exp_same_as_chat, start: None, drag: None, rects: [None, None, None, None],
                     hint: String::new(), info: String::new(),
                     hint_visible: false,
                     close_hover: false,
@@ -625,8 +674,8 @@ mod imp {
         }
         STATE.with(|s| { *s.borrow_mut() = None; });
         let decision = DECISION.with(|d| d.borrow_mut().take());
-        if let Some((chat, location, exp, character, (cw, ch))) = decision {
-            if capture.set_regions(chat, location, exp, character, (cw, ch)) {
+        if let Some((chat, location, exp, character, (cw, ch), same)) = decision {
+            if capture.set_regions_mode(chat, location, exp, character, (cw, ch), same) {
                 Ok(())
             } else {
                 Err("не удалось записать config.json — проверьте права на папку".to_string())
@@ -639,27 +688,53 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use super::super::steps_count;
 
         #[test]
         fn hints_describe_every_step() {
-            let chat = hint_for_mode(0);
+            let chat = hint_for_mode(0, false);
             assert!(chat.contains("Шаг 1 из 4"), "на первом шаге нужна подсказка: {}", chat);
             assert!(chat.contains("ЧАТА") && chat.contains("Esc") && chat.contains("×") && chat.contains("R"));
-            let location = hint_for_mode(1);
+            let location = hint_for_mode(1, false);
             assert!(location.contains("Шаг 2 из 4") && location.contains("ЛОКАЦИИ"));
-            let exp = hint_for_mode(2);
+            let exp = hint_for_mode(2, false);
             assert!(exp.contains("Шаг 3 из 4") && exp.contains("ОПЫТА") && exp.contains("Enter"));
-            let character = hint_for_mode(3);
+            let character = hint_for_mode(3, false);
             assert!(character.contains("Шаг 4 из 4") && character.contains("НИКА") && character.contains("Enter"));
-            let done = hint_for_mode(4);
+            let done = hint_for_mode(4, false);
             assert!(done.contains("Enter") && done.contains("сохранить"));
+        }
+
+        #[test]
+        fn shared_exp_mode_has_three_steps_without_exp() {
+            assert_eq!(steps_count(true), 3);
+            assert_eq!(steps_count(false), 4);
+            // «Опыт вместе с лутом»: чат → локация → ник → готово (шаг опыта пропущен).
+            assert_eq!(next_mode(0, true), 1);
+            assert_eq!(next_mode(1, true), 3);
+            assert_eq!(next_mode(3, true), 4);
+            let chat = hint_for_mode(0, true);
+            assert!(chat.contains("Шаг 1 из 3") && chat.contains("ЧАТА"));
+            let location = hint_for_mode(1, true);
+            assert!(location.contains("Шаг 2 из 3") && location.contains("ЛОКАЦИИ"));
+            let character = hint_for_mode(3, true);
+            assert!(character.contains("Шаг 3 из 3") && character.contains("НИКА") && character.contains("Enter"));
+            // Подсказок «из 4» и шага опыта в общем режиме нет.
+            for mode in [0u8, 1, 3, 4] {
+                assert!(!hint_for_mode(mode, true).contains("из 4"));
+            }
+            // Отдельный чат опыта: чат → локация → опыт → ник → готово.
+            assert_eq!(next_mode(0, false), 1);
+            assert_eq!(next_mode(1, false), 2);
+            assert_eq!(next_mode(2, false), 3);
+            assert_eq!(next_mode(3, false), 4);
         }
 
         #[test]
         fn close_button_is_in_top_right_corner() {
             let st = State {
                 w: 800, h: 400, off_x: 0, off_y: 0, client_w: 800, client_h: 400,
-                shot_bgr: Vec::new(), mode: 0, start: None, drag: None, rects: [None, None, None, None],
+                shot_bgr: Vec::new(), mode: 0, exp_same_as_chat: false, start: None, drag: None, rects: [None, None, None, None],
                 hint: String::new(), info: String::new(), hint_visible: true,
                 close_hover: false, hwnd: std::ptr::null_mut(),
             };

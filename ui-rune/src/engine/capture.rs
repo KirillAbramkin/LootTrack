@@ -69,7 +69,10 @@ impl Region {
 pub fn default_capture_config() -> Value {
     json!({
         "game": {"window_title": "Royal Quest", "client_size": [0, 0]},
-        "regions": {"chat": null, "location": null, "exp": null, "character": null}
+        "regions": {"chat": null, "location": null, "exp": null, "character": null},
+        // Опыт в том же чате, что и лут: область опыта = область чата (3 области).
+        // Старые конфиги без поля читаются как false (отдельный чат опыта, 4 области).
+        "exp_same_as_chat": false
     })
 }
 
@@ -127,9 +130,18 @@ impl CaptureConfig {
                 game.insert("window_title".to_string(), json!("Royal Quest"));
             }
         }
+        let exp_same_as_chat = raw
+            .get("exp_same_as_chat")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut regions = serde_json::Map::new();
         for name in ["chat", "location", "exp", "character"] {
-            let region = parse_region(raw.get("regions").and_then(|r| r.get(name)));
+            // При «опыт = чат» отдельная область опыта не хранится.
+            let region = if name == "exp" && exp_same_as_chat {
+                None
+            } else {
+                parse_region(raw.get("regions").and_then(|r| r.get(name)))
+            };
             regions.insert(
                 name.to_string(),
                 match region {
@@ -139,6 +151,7 @@ impl CaptureConfig {
             );
         }
         base["regions"] = Value::Object(regions);
+        base["exp_same_as_chat"] = json!(exp_same_as_chat);
         self.data = base;
     }
 
@@ -180,7 +193,19 @@ impl CaptureConfig {
     pub fn character(&self) -> Option<Region> { self.region("character") }
     pub fn has_chat(&self) -> bool { self.chat().is_some() }
 
+    /// Опыт читается из того же чата, что и лут (режим «вместе с лутом», 3 области).
+    pub fn exp_same_as_chat(&self) -> bool {
+        self.data
+            .get("exp_same_as_chat")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     pub fn resolve(&self, name: &str, client_size: (i32, i32)) -> Option<Region> {
+        // Опыт в общем чате: следуем за областью чата (включая масштабирование).
+        if name == "exp" && self.exp_same_as_chat() {
+            return self.resolve("chat", client_size);
+        }
         let region = self.region(name)?;
         let base = self.calibrated_size();
         if base.0 <= 0 || base.1 <= 0 {
@@ -215,7 +240,8 @@ impl CaptureConfig {
         written
     }
 
-    /// Записывает области одним сохранением config.json (без частичного состояния).
+    /// Записывает области одним сохранением config.json (без частичного состояния),
+    /// сохраняя текущий режим «опыт вместе с чатом / отдельно».
     pub fn set_regions(
         &mut self,
         chat: Option<Region>,
@@ -224,6 +250,23 @@ impl CaptureConfig {
         character: Option<Region>,
         client_size: (i32, i32),
     ) -> bool {
+        let same = self.exp_same_as_chat();
+        self.set_regions_mode(chat, location, exp, character, client_size, same)
+    }
+
+    /// Записывает области и выбранный режим опыта:
+    /// `exp_same_as_chat = true` → `regions.exp = null`, опыт читается из области чата;
+    /// `false` → отдельная область опыта (или null, если её пропустили).
+    pub fn set_regions_mode(
+        &mut self,
+        chat: Option<Region>,
+        location: Option<Region>,
+        exp: Option<Region>,
+        character: Option<Region>,
+        client_size: (i32, i32),
+        exp_same_as_chat: bool,
+    ) -> bool {
+        let exp = if exp_same_as_chat { None } else { exp };
         let make = |region: Option<Region>| match region {
             Some(r) => json!({"rect": r.as_list(), "client_size": [client_size.0, client_size.1]}),
             None => Value::Null,
@@ -234,6 +277,9 @@ impl CaptureConfig {
             regions.insert("exp".to_string(), make(exp));
             regions.insert("character".to_string(), make(character));
         }
+        if let Some(obj) = self.data.as_object_mut() {
+            obj.insert("exp_same_as_chat".to_string(), json!(exp_same_as_chat));
+        }
         if let Some(game) = self.data.get_mut("game").and_then(Value::as_object_mut) {
             game.insert("client_size".to_string(), json!([client_size.0, client_size.1]));
         }
@@ -241,11 +287,12 @@ impl CaptureConfig {
         super::log_info(
             "capture.config",
             &format!(
-                "Области: chat={:?}, location={:?}, exp={:?}, character={:?} (окно {}x{}){}",
+                "Области: chat={:?}, location={:?}, exp={:?}, character={:?}, опыт={} (окно {}x{}){}",
                 chat.map(|r| r.as_list()),
                 location.map(|r| r.as_list()),
                 exp.map(|r| r.as_list()),
                 character.map(|r| r.as_list()),
+                if exp_same_as_chat { "вместе с чатом" } else { "отдельно" },
                 client_size.0,
                 client_size.1,
                 if written { "" } else { " — НЕ УДАЛОСЬ ЗАПИСАТЬ config.json" }
@@ -1017,6 +1064,65 @@ mod tests {
         assert!(cfg3.set_regions(cfg3.chat(), cfg3.location(), cfg3.exp(), None, (1920, 1080)));
         let raw3 = read_json(&path, Value::Null);
         assert!(raw3["regions"]["character"].is_null());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn exp_same_as_chat_resolves_to_chat_and_follows_moves() {
+        let path = temp_config("exp_same");
+        // Старый конфиг без поля exp_same_as_chat — отдельный опыт (как раньше).
+        fs::write(
+            &path,
+            r#"{"game":{"window_title":"Royal Quest","client_size":[1920,1080]},
+                "regions":{"chat":[10,20,300,200],"location":[4,5,160,40],"exp":[6,7,400,200]}}"#,
+        )
+        .unwrap();
+        let mut cfg = CaptureConfig::load(path.clone());
+        assert!(!cfg.exp_same_as_chat());
+        assert_eq!(cfg.resolve("exp", (1920, 1080)), Some(Region::new(6, 7, 400, 200)));
+
+        // Режим «опыт вместе с лутом»: область опыта = область чата, exp в конфиге null.
+        let chat = Region::new(10, 20, 300, 200);
+        let loc = Region::new(4, 5, 160, 40);
+        assert!(cfg.set_regions_mode(Some(chat), Some(loc), None, None, (1920, 1080), true));
+        let cfg2 = CaptureConfig::load(path.clone());
+        assert!(cfg2.exp_same_as_chat());
+        assert_eq!(cfg2.exp(), None, "отдельная область опыта не хранится");
+        assert_eq!(cfg2.resolve("exp", (1920, 1080)), cfg2.resolve("chat", (1920, 1080)));
+        let raw = read_json(&path, Value::Null);
+        assert_eq!(raw["exp_same_as_chat"], json!(true));
+        assert!(raw["regions"]["exp"].is_null());
+        // Смена области чата меняет и «опыт» (включая масштабирование под размер клиента).
+        let moved = Region::new(30, 40, 330, 260);
+        let mut cfg3 = cfg2;
+        assert!(cfg3.set_regions_mode(Some(moved), Some(loc), None, None, (1920, 1080), true));
+        assert_eq!(cfg3.resolve("chat", (1920, 1080)), Some(moved));
+        assert_eq!(cfg3.resolve("exp", (1920, 1080)), Some(moved));
+        assert_eq!(
+            cfg3.resolve("exp", (960, 540)),
+            Some(Region::new(15, 20, 165, 130)),
+            "опыт масштабируется вместе с чатом"
+        );
+        assert_eq!(cfg3.resolve("exp", (960, 540)), cfg3.resolve("chat", (960, 540)));
+        // Обратный выбор: отдельный чат опыта снова сохраняет свою область.
+        let exp_sep = Region::new(6, 7, 400, 200);
+        assert!(cfg3.set_regions_mode(Some(moved), Some(loc), Some(exp_sep), None, (1920, 1080), false));
+        let cfg4 = CaptureConfig::load(path.clone());
+        assert!(!cfg4.exp_same_as_chat());
+        assert_eq!(cfg4.resolve("exp", (1920, 1080)), Some(exp_sep));
+        let raw4 = read_json(&path, Value::Null);
+        assert_eq!(raw4["exp_same_as_chat"], json!(false));
+        assert_eq!(raw4["regions"]["exp"]["rect"], json!([6, 7, 400, 200]));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn exp_same_as_chat_without_chat_resolves_to_none() {
+        let path = temp_config("exp_same_no_chat");
+        let mut cfg = CaptureConfig::load(path.clone());
+        assert!(cfg.set_regions_mode(None, None, None, None, (1920, 1080), true));
+        assert_eq!(cfg.resolve("exp", (1920, 1080)), None);
+        assert_eq!(cfg.resolve("exp", (1920, 1080)), cfg.resolve("chat", (1920, 1080)));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

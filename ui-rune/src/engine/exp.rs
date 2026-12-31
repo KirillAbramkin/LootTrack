@@ -560,6 +560,29 @@ mod tests {
     }
 
     #[test]
+    fn shared_chat_lines_ignore_loot_and_do_not_double_count() {
+        // Один и тот же кадр общего чата: строки лута EXP-парсер игнорирует,
+        // опыт/убийства считаются один раз; повторный OCR того же кадра — дубль.
+        let mut parser = ExpParser::new().with_monsters(test_book(0.82));
+        parser.clock_override = Some((20, 40, 0));
+        let frame = lines(&[
+            "20:39:28 Луковая Жужа погибает. Получено опыта: 14.",
+            "20:39:29 Получен предмет: Сердце стужи",
+            "20:39:30 Жук погибает. Получено опыта: 3.",
+            "20:39:31 Поднято 1987 золота",
+        ]);
+        let events = parser.parse_frame(&frame);
+        assert_eq!(events.len(), 2, "только строки опыта: {:?}", events);
+        assert_eq!(events[0].monster, "Луговая Жужа");
+        assert_eq!(events[0].exp, 14);
+        assert_eq!(events[1].monster, "Жук");
+        assert_eq!(events[1].exp, 3);
+        assert!(parser.unknown_monsters().is_empty(), "строки лута не дают неопознанных монстров");
+        let again = parser.parse_frame(&frame);
+        assert!(again.is_empty(), "повторный кадр не задваивает опыт/убийства");
+    }
+
+    #[test]
     fn set_monster_threshold_affects_parser() {
         let mut parser = ExpParser::new().with_monsters(test_book(0.95));
         let events = parser.parse_frame(&lines(&[

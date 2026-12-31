@@ -969,6 +969,13 @@ impl Engine {
         if let (Some(obj), Some(character)) = (out.as_object_mut(), character) {
             obj.insert("character".to_string(), character);
         }
+        // Режим «опыт вместе с лутом»: ключ только при включённом режиме,
+        // чтобы старые ответы (и парити-фикстуры) не менялись.
+        if self.capture.exp_same_as_chat() {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("exp_same_as_chat".to_string(), json!(true));
+            }
+        }
         out
     }
 
@@ -1008,7 +1015,11 @@ impl Engine {
                 }
             }
         }
-        if let Some(exp_region) = exp {
+        // Опыт в общем чате: второй снимок и второй OCR не нужны — те же строки.
+        let exp_is_chat = exp.is_some() && exp == chat;
+        if exp_is_chat {
+            exp_lines = chat_lines.clone();
+        } else if let Some(exp_region) = exp {
             if let Some(image) = self.grabber.grab_region(hwnd, &exp_region, origin) {
                 if let Some(ocr) = self.ocr.as_mut() {
                     exp_lines = ocr.read_chat_lines(&image).unwrap_or_default();
@@ -3104,6 +3115,24 @@ mod tests {
         ));
         let regions = engine.router_apply("get_regions", &json!({})).unwrap();
         assert_eq!(regions["character"], json!([10, 20, 210, 50]));
+        // Старый режим (4 области): поля exp_same_as_chat в ответе нет.
+        assert!(regions.get("exp_same_as_chat").is_none());
+        // «Опыт вместе с лутом»: флаг в ответе, отдельной области опыта нет.
+        assert!(engine.capture.set_regions_mode(
+            Some(Region::new(1, 2, 300, 200)),
+            Some(Region::new(4, 5, 160, 40)),
+            None,
+            None,
+            (1920, 1080),
+            true,
+        ));
+        let shared = engine.router_apply("get_regions", &json!({})).unwrap();
+        assert_eq!(shared["exp_same_as_chat"], json!(true));
+        assert!(shared["exp"].is_null());
+        assert_eq!(
+            engine.capture.resolve("exp", (1920, 1080)),
+            engine.capture.resolve("chat", (1920, 1080)),
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

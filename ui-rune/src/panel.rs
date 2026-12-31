@@ -573,6 +573,10 @@ pub struct PanelState {
     pub has_location: bool,
     pub has_exp: bool,
     pub has_character: bool,
+    /// Выбранный режим опыта: true — вместе с лутом (3 области), false — отдельный чат (4).
+    pub exp_same_as_chat: bool,
+    /// Режим опыта, реально сохранённый в config.json (для подсказки «переразметь»).
+    pub saved_exp_same_as_chat: bool,
     /// «Окно · размер» из `get_regions` (подпись в мастере первого запуска).
     pub window_label: String,
     /// Результат последней проверки OCR по областям (мастер, шаг 3).
@@ -1376,17 +1380,27 @@ fn apply_regions(p: &mut PanelState, data: &Value) {
             })
             .unwrap_or_else(|| "не задана".to_string())
     };
+    let exp_same = data
+        .get("exp_same_as_chat")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    p.exp_same_as_chat = exp_same;
+    p.saved_exp_same_as_chat = exp_same;
+    let exp_text = if exp_same {
+        "как область чата".to_string()
+    } else {
+        rect("exp")
+    };
     p.regions_text = format!(
-        "окно: {title}\nразмер: {size}\nчат: {}\nлокация: {}\nопыт: {}\nник: {}",
+        "окно: {title}\nразмер: {size}\nчат: {}\nлокация: {}\nопыт: {exp_text}\nник: {}",
         rect("chat"),
         rect("location"),
-        rect("exp"),
         rect("character")
     );
     let has = |key: &str| data.get(key).map(|value| !value.is_null()).unwrap_or(false);
     p.has_chat = has("chat");
     p.has_location = has("location");
-    p.has_exp = has("exp");
+    p.has_exp = has("exp") || (exp_same && has("chat"));
     p.has_character = has("character");
     p.window_label = if title.trim().is_empty() {
         String::new()
@@ -1423,6 +1437,10 @@ impl PanelState {
         if !ok {
             self.status.clear();
             self.error = format!("{}: {error}", display_cmd(&cmd));
+            // Отмена выбора областей возвращает сохранённый режим опыта.
+            if cmd == "pick_regions" {
+                request_state(self, "get_regions");
+            }
             return;
         }
         self.error.clear();
@@ -1675,8 +1693,9 @@ impl PanelState {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                let exp_label = if self.exp_same_as_chat { "опыт (как чат)" } else { "опыт" };
                 self.regions_check = format!(
-                    "чат: {}\nлокация: {}\nопыт: {}\nник: {}",
+                    "чат: {}\nлокация: {}\n{exp_label}: {}\nник: {}",
                     if chat.is_empty() { "пусто" } else { &chat },
                     if location.is_empty() { "пусто" } else { &location },
                     if exp.is_empty() { "пусто" } else { &exp },
@@ -3632,6 +3651,55 @@ fn wizard_check_row(key: &str, title: &str, has_region: bool, check_done: bool, 
         .child(text(status).font(SECTION).color(color).grow(1.0).wrap())
 }
 
+/// Выбор режима опыта перед выделением областей: две кнопки-сегмента.
+/// `prefix` — префикс ключей (`wizard` для мастера, `regions` для настроек).
+fn exp_mode_selector(p: &PanelState, prefix: &str) -> El {
+    let shared = p.exp_same_as_chat;
+    let key_shared = format!("{prefix}-exp-shared");
+    let key_separate = format!("{prefix}-exp-separate");
+    row()
+        .key(format!("{prefix}-exp-mode"))
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            btn(
+                &key_shared,
+                "Опыт вместе с лутом (3 области)",
+                if shared { GOLD } else { DIM },
+            )
+            .help("Опыт и лут идут в одном чате: выделяются 3 области — чат, локация, ник")
+            .on_press(|s: &mut State| {
+                s.panel.exp_same_as_chat = true;
+                s.panel.error.clear();
+            }),
+        )
+        .child(
+            btn(
+                &key_separate,
+                "Опыт в отдельном чате (4 области)",
+                if !shared { GOLD } else { DIM },
+            )
+            .help("Отдельный чат опыта: выделяются 4 области — чат, локация, опыт, ник")
+            .on_press(|s: &mut State| {
+                s.panel.exp_same_as_chat = false;
+                s.panel.error.clear();
+            }),
+        )
+}
+
+/// Подсказка под выбором режима: если режим изменён, области нужно переразметить.
+fn exp_mode_note(p: &PanelState) -> Option<String> {
+    if p.exp_same_as_chat != p.saved_exp_same_as_chat {
+        Some(
+            "Режим опыта изменён — нажми «Выделить области», чтобы сохранить его и заново разметить области."
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
 fn wizard_skip_button(key: &str) -> El {
     btn(key, "Пропустить пока", DIM).on_press(|s: &mut State| {
         finish_wizard(s);
@@ -3705,7 +3773,7 @@ fn wizard_screen(s: &State) -> El {
             }
             rows.push(actions);
             rows.push(
-                text("Без областей LootTrack не сможет считать добычу — их можно задать позже в «Настройки → Основные → Области захвата».")
+                text("Без областей LootTrack не сможет считать добычу — их можно задать позже в «Настройки → Захват и OCR → Области захвата».")
                     .font(SECTION)
                     .color(DIM)
                     .wrap(),
@@ -3715,15 +3783,27 @@ fn wizard_screen(s: &State) -> El {
         2 => {
             rows.push(text("Выдели области на экране игры").font(TITLE).color(TEXT));
             rows.push(
-                text("Нажми «Выделить области» — экран игры замрёт, и нужно обвести 4 области по порядку.")
-                    .font(BODY)
-                    .color(DIM)
-                    .wrap(),
+                text(if p.exp_same_as_chat {
+                    "Опыт идёт в том же чате, что и лут? Тогда нужно обвести 3 области: чат, локацию и ник. Экран игры замрёт после кнопки «Выделить области»."
+                } else {
+                    "Нажми «Выделить области» — экран игры замрёт, и нужно обвести 4 области по порядку: чат, локацию, опыт и ник."
+                })
+                .font(BODY)
+                .color(DIM)
+                .wrap(),
             );
+            rows.push(exp_mode_selector(p, "wizard"));
+            if let Some(note) = exp_mode_note(p) {
+                rows.push(text(note).font(SECTION).color(WARN).wrap());
+            }
             rows.push(wizard_area_row(
                 "wizard-area-chat",
                 "1. Чат",
-                "строки добычи в игровом чате",
+                if p.exp_same_as_chat {
+                    "строки добычи и опыта в игровом чате"
+                } else {
+                    "строки добычи в игровом чате"
+                },
                 "обязательно",
                 p.has_chat,
                 true,
@@ -3736,17 +3816,19 @@ fn wizard_screen(s: &State) -> El {
                 p.has_location,
                 true,
             ));
-            rows.push(wizard_area_row(
-                "wizard-area-exp",
-                "3. Опыт",
-                "строки получения опыта",
-                "можно пропустить (Enter)",
-                p.has_exp,
-                false,
-            ));
+            if !p.exp_same_as_chat {
+                rows.push(wizard_area_row(
+                    "wizard-area-exp",
+                    "3. Опыт",
+                    "строки получения опыта",
+                    "можно пропустить (Enter)",
+                    p.has_exp,
+                    false,
+                ));
+            }
             rows.push(wizard_area_row(
                 "wizard-area-character",
-                "4. Ник персонажа",
+                if p.exp_same_as_chat { "3. Ник персонажа" } else { "4. Ник персонажа" },
                 "ник в интерфейсе",
                 "можно пропустить (Enter)",
                 p.has_character,
@@ -3762,8 +3844,9 @@ fn wizard_screen(s: &State) -> El {
             let mut actions = row().w_full().gap(10.0).items_center();
             actions = actions.child(
                 btn("wizard-pick", "Выделить области", GOLD).on_press(|s: &mut State| {
+                    let same = s.panel.exp_same_as_chat;
                     s.panel.status = "открываю окно выбора…".to_string();
-                    request(s, "pick_regions", None);
+                    request(s, "pick_regions", Some(json!({ "exp_same_as_chat": same })));
                 }),
             );
             if ready {
@@ -3789,7 +3872,11 @@ fn wizard_screen(s: &State) -> El {
                 );
             } else {
                 rows.push(
-                    text("Чат и локация обязательны — выдели их, чтобы продолжить (опыт и ник можно пропустить).")
+                    text(if p.exp_same_as_chat {
+                        "Чат и локация обязательны — выдели их, чтобы продолжить (ник можно пропустить)."
+                    } else {
+                        "Чат и локация обязательны — выдели их, чтобы продолжить (опыт и ник можно пропустить)."
+                    })
                         .font(SECTION)
                         .color(WARN)
                         .wrap(),
@@ -3821,7 +3908,7 @@ fn wizard_screen(s: &State) -> El {
             ));
             rows.push(wizard_check_row(
                 "wizard-check-exp",
-                "Опыт",
+                if p.exp_same_as_chat { "Опыт (из чата)" } else { "Опыт" },
                 p.has_exp,
                 p.check_done,
                 &p.check_exp,
@@ -3859,10 +3946,11 @@ fn wizard_screen(s: &State) -> El {
             if ready {
                 actions = actions.child(
                     btn("wizard-repick-3", "Выделить заново", DIM).on_press(|s: &mut State| {
+                        let same = s.panel.exp_same_as_chat;
                         s.panel.wizard_step = 2;
                         s.panel.check_done = false;
                         s.panel.status = "открываю окно выбора…".to_string();
-                        request(s, "pick_regions", None);
+                        request(s, "pick_regions", Some(json!({ "exp_same_as_chat": same })));
                     }),
                 );
                 actions = actions.child(
@@ -3892,7 +3980,7 @@ fn wizard_screen(s: &State) -> El {
         _ => {
             rows.push(text("Готово! LootTrack уже считает добычу").font(TITLE).color(TEXT));
             rows.push(
-                text("HUD можно перетащить; тему, масштаб и горячие клавиши можно поменять в Настройках. Чтобы изменить области — «Настройки → Основные → Области захвата».")
+                text("HUD можно перетащить; тему, масштаб и горячие клавиши можно поменять в Настройках. Чтобы изменить области — «Настройки → Захват и OCR → Области захвата».")
                     .font(BODY)
                     .color(DIM)
                     .wrap(),
@@ -3902,7 +3990,13 @@ fn wizard_screen(s: &State) -> El {
                     "Чат: {} · Локация: {} · Опыт: {} · Ник: {}",
                     if p.has_chat { "есть" } else { "нет" },
                     if p.has_location { "есть" } else { "нет" },
-                    if p.has_exp { "есть" } else { "нет" },
+                    if p.exp_same_as_chat {
+                        "как чат".to_string()
+                    } else if p.has_exp {
+                        "есть".to_string()
+                    } else {
+                        "нет".to_string()
+                    },
                     if p.has_character { "есть" } else { "нет" }
                 ))
                 .font(SECTION)
@@ -5016,37 +5110,41 @@ fn settings_view(s: &State) -> El {
         ],
     );
 
-    let regions_card = settings_card(
-        "regions-card",
-        "ОБЛАСТИ ЗАХВАТА",
-        vec![
-            if p.regions_text.is_empty() {
-                text("данные не запрошены").font(SECTION).color(DIM)
-            } else {
-                text(p.regions_text.clone()).font(SECTION).color(TEXT)
-            },
-            row()
-                .gap(8.0)
-                .child(
-                    btn("regions-pick", "Выбрать области", GOLD)
-                        .help("Выделить чат, локацию, опыт и ник персонажа (опыт и ник можно пропустить)")
-                        .on_press(|s: &mut State| {
-                            s.panel.status = "открываю окно выбора…".to_string();
-                            request(s, "pick_regions", None);
-                        }),
-                )
-                .child(
-                    btn("regions-check", "Проверить OCR", DIM)
-                        .help("Прочитать области и показать, что видит OCR")
-                        .on_press(|s: &mut State| request(s, "check_regions", None)),
-                ),
-            if p.regions_check.is_empty() {
-                text("").h(0.0)
-            } else {
-                text(p.regions_check.clone()).font(SECTION).color(TEXT)
-            },
-        ],
+    let mut regions_rows: Vec<El> = Vec::new();
+    regions_rows.push(text("Режим опыта").font(SECTION).color(DIM));
+    regions_rows.push(exp_mode_selector(p, "regions"));
+    if let Some(note) = exp_mode_note(p) {
+        regions_rows.push(text(note).font(SECTION).color(WARN).wrap());
+    }
+    regions_rows.push(if p.regions_text.is_empty() {
+        text("данные не запрошены").font(SECTION).color(DIM)
+    } else {
+        text(p.regions_text.clone()).font(SECTION).color(TEXT)
+    });
+    regions_rows.push(
+        row()
+            .gap(8.0)
+            .child(
+                btn("regions-pick", "Выбрать области", GOLD)
+                    .help("Выделить области по выбранному режиму: 3 (чат, локация, ник) или 4 (чат, локация, опыт, ник)")
+                    .on_press(|s: &mut State| {
+                        let same = s.panel.exp_same_as_chat;
+                        s.panel.status = "открываю окно выбора…".to_string();
+                        request(s, "pick_regions", Some(json!({ "exp_same_as_chat": same })));
+                    }),
+            )
+            .child(
+                btn("regions-check", "Проверить OCR", DIM)
+                    .help("Прочитать области и показать, что видит OCR")
+                    .on_press(|s: &mut State| request(s, "check_regions", None)),
+            ),
     );
+    regions_rows.push(if p.regions_check.is_empty() {
+        text("").h(0.0)
+    } else {
+        text(p.regions_check.clone()).font(SECTION).color(TEXT)
+    });
+    let regions_card = settings_card("regions-card", "ОБЛАСТИ ЗАХВАТА", regions_rows);
 
     let cards_card = settings_card(
         "card-cards",
@@ -7406,6 +7504,74 @@ mod tests {
         assert!(!s.panel.has_chat && !s.panel.has_location && !s.panel.has_character);
         assert!(!s.panel.check_done);
         assert!(s.panel.check_chat.is_empty());
+    }
+
+    #[test]
+    fn wizard_and_settings_support_shared_exp_mode() {
+        let mut s = state();
+        s.panel.wizard_done = true;
+        // Старый конфиг без поля exp_same_as_chat — отдельный опыт (4 области).
+        s.panel.pending.push((1, "get_regions".to_string()));
+        s.panel.apply_result(
+            1,
+            true,
+            &json!({
+                "window_title": "Royal Quest",
+                "client_size": [1920, 1080],
+                "chat": [10, 20, 300, 200],
+                "location": [40, 20, 160, 40],
+                "exp": null,
+                "character": null
+            }),
+            "",
+        );
+        assert!(!s.panel.exp_same_as_chat);
+        assert!(!s.panel.has_exp);
+        assert!(s.panel.regions_text.contains("опыт: не задана"));
+        // «Опыт вместе с лутом»: область опыта = чат, отдельная не нужна.
+        s.panel.pending.push((2, "get_regions".to_string()));
+        s.panel.apply_result(
+            2,
+            true,
+            &json!({
+                "window_title": "Royal Quest",
+                "client_size": [1920, 1080],
+                "chat": [10, 20, 300, 200],
+                "location": [40, 20, 160, 40],
+                "exp": null,
+                "character": null,
+                "exp_same_as_chat": true
+            }),
+            "",
+        );
+        assert!(s.panel.exp_same_as_chat && s.panel.saved_exp_same_as_chat);
+        assert!(s.panel.has_exp, "опыт доступен через область чата");
+        assert!(s.panel.regions_text.contains("опыт: как область чата"));
+        assert!(exp_mode_note(&s.panel).is_none());
+        // Переключение режима без переразметки — подсказка «выдели области заново».
+        s.panel.exp_same_as_chat = false;
+        assert!(exp_mode_note(&s.panel).is_some());
+        // Экран мастера и карточка настроек собираются в обоих режимах.
+        for shared in [true, false] {
+            s.panel.exp_same_as_chat = shared;
+            for step in 1..=4u8 {
+                s.panel.wizard_step = step;
+                assert_eq!(wizard_screen(&s).key_ref(), Some("wizard-screen"), "shared={shared} step={step}");
+            }
+            s.panel.wizard_step = 0;
+            assert_eq!(settings_view(&s).key_ref(), Some("settings-section"), "shared={shared}");
+        }
+        // Отмена пикера возвращает сохранённый режим из get_regions.
+        s.panel.exp_same_as_chat = true;
+        s.panel.pending.push((3, "pick_regions".to_string()));
+        s.panel.apply_result(3, false, &json!(null), "выбор областей отменён");
+        // В тесте движок не запущен: request_state пытается перезапросить
+        // get_regions и пишет «движок не запущен» — значит, отмена вернула режим.
+        assert!(
+            s.panel.error.contains("движок не запущен"),
+            "после отмены запрашиваем актуальные области: {}",
+            s.panel.error
+        );
     }
 }
 

@@ -27,7 +27,7 @@ use serde_json::{json, Map, Value};
 
 use alerts::AlertBook;
 use audio::{AudioSink, MciAudio};
-use capture::{CaptureConfig, ChangeDetector, GameWindow, ScreenGrabber};
+use capture::{CaptureConfig, ChangeDetector, GameWindow, Region, ScreenGrabber};
 use commands::{is_mutation, CommandError};
 use exp::ExpParser;
 pub use ocr::OcrEngine;
@@ -292,6 +292,23 @@ pub fn parse_command_line(line: &str) -> Result<Option<EngineCommand>, (Option<i
         return Ok(Some(EngineCommand { name: name.clone(), data: json!({}), id }));
     }
     invalid(obj.get("name"))
+}
+
+/// Нужно ли читать опыт из общего снимка чата: учёт опыта включён и область
+/// опыта совпадает с областью чата (режим «вместе с лутом» или равные прямоугольники).
+fn exp_shares_chat(
+    exp_enabled: bool,
+    exp_same_as_chat: bool,
+    chat: Option<Region>,
+    exp: Option<Region>,
+) -> bool {
+    if !exp_enabled {
+        return false;
+    }
+    match (chat, exp) {
+        (Some(c), Some(e)) => exp_same_as_chat || c == e,
+        _ => false,
+    }
 }
 
 fn stats_message(
@@ -854,8 +871,53 @@ impl Engine {
         self.emit_json(msg);
     }
 
+    /// Опыт читается из того же снимка, что и чат (один захват и один OCR на двоих):
+    /// включён учёт опыта и область опыта совпадает с областью чата (флаг или равные Region).
+    fn exp_shares_chat(&self, client_size: (i32, i32)) -> bool {
+        exp_shares_chat(
+            self.settings.get_bool("engine.exp_enabled", true),
+            self.capture.exp_same_as_chat(),
+            self.capture.resolve("chat", client_size),
+            self.capture.resolve("exp", client_size),
+        )
+    }
+
+    /// Применяет строки (после OCR) к парсеру опыта: `prime` — только запомнить
+    /// старые строки; иначе — убийства/опыт и неопознанные монстры.
+    fn process_exp_lines(&mut self, texts: &[String], prime: bool) {
+        if prime {
+            self.exp_parser.prime(texts);
+            self.exp_primed = true;
+            return;
+        }
+        let events = self.exp_parser.parse_frame(texts);
+        let unknown = self.exp_parser.take_unknown_monsters();
+        if !unknown.is_empty() {
+            for (name, qty) in unknown {
+                log_info(
+                    "domain.exp",
+                    &format!("Неизвестный монстр пропущен (нет в справочнике): {} x{}", name, qty),
+                );
+                *self.unknown_monsters.entry(name).or_insert(0) += qty;
+            }
+            self.push_stats();
+        }
+        if events.is_empty() {
+            return;
+        }
+        for event in &events {
+            self.stats.apply_kill(&event.monster, event.exp);
+            log_info(
+                "domain.stats",
+                &format!("Добыча: опыт +{} за {} ({})", event.exp, event.monster, self.stats.location),
+            );
+        }
+        self.push_stats();
+    }
+
     /// Обрабатывает кадр чата; `false` — OCR не удался (кадр не считается прочитанным).
-    fn process_chat(&mut self, image: &image::RgbImage, prime: bool) -> bool {
+    /// При `exp_shared` те же строки (один проход OCR) разбираются и парсером опыта.
+    fn process_chat(&mut self, image: &image::RgbImage, prime: bool, exp_shared: bool) -> bool {
         let lines = match self.ocr.as_mut() {
             Some(ocr) => match ocr.read_chat_lines_with_slots(image) {
                 Ok(lines) => lines,
@@ -870,22 +932,36 @@ impl Engine {
             let texts: Vec<String> = lines.into_iter().map(|(line, _, _)| line).collect();
             let count = self.parser.prime(&texts, &mut self.book);
             let _ = count;
+            if exp_shared {
+                self.exp_parser.prime(&texts);
+                self.exp_primed = true;
+                self.last_exp_ocr = Some(Instant::now());
+            }
             return true;
         }
         let events = self.parser.parse_frame_slots(&lines, &self.stats.location, &mut self.book);
-        if events.is_empty() {
-            return true;
+        if !events.is_empty() {
+            for event in &events {
+                self.stats.apply(event);
+                if let Event::Item(item) = event {
+                    self.fire_alert(item.clone());
+                }
+            }
+            if let Some(ocr) = self.ocr.as_mut() {
+                ocr.note_drops(events.len());
+            }
+            self.push_stats();
         }
-        for event in &events {
-            self.stats.apply(event);
-            if let Event::Item(item) = event {
-                self.fire_alert(item.clone());
+        if exp_shared {
+            let texts: Vec<String> = lines.into_iter().map(|(line, _, _)| line).collect();
+            if !self.exp_primed {
+                // Учёт опыта включили уже после прогрева чата — сначала запоминаем
+                // старые строки, чтобы не засчитать их как новые убийства.
+                self.process_exp_lines(&texts, true);
+            } else {
+                self.process_exp_lines(&texts, false);
             }
         }
-        if let Some(ocr) = self.ocr.as_mut() {
-            ocr.note_drops(events.len());
-        }
-        self.push_stats();
         true
     }
 
@@ -1249,6 +1325,8 @@ impl Engine {
         let silence_limit = self.settings.get_i64("engine.force_silence", 4);
         let mut chat_wait: Option<Duration> = None;
         let chat_region = self.capture.resolve("chat", client_size);
+        // Один снимок/OCR на чат и опыт, если опыт идёт в том же чате.
+        let exp_shared = self.exp_shares_chat(client_size);
         if chat_region.is_none() {
             if !self.warned_no_region {
                 self.warned_no_region = true;
@@ -1265,7 +1343,7 @@ impl Engine {
                         let now = Instant::now();
                         if !self.chat_primed {
                             self.last_ocr = Some(now);
-                            if self.process_chat(&image, true) {
+                            if self.process_chat(&image, true, exp_shared) {
                                 log_info("engine", "Чат синхронизирован, слежу за новыми строками");
                                 self.chat_primed = true;
                             } else {
@@ -1299,7 +1377,7 @@ impl Engine {
                                 } else {
                                     self.silent_streak = self.silent_streak.saturating_add(1);
                                 }
-                                if !self.process_chat(&image, false) {
+                                if !self.process_chat(&image, false, exp_shared) {
                                     self.chat_detector.reset();
                                 }
                             } else if !settled {
@@ -1351,6 +1429,11 @@ impl Engine {
             self.exp_detector.reset();
             return;
         }
+        // Опыт в общем чате: отдельный захват и OCR не нужны — строки уже
+        // обработаны в process_chat из того же снимка.
+        if self.exp_shares_chat(client_size) {
+            return;
+        }
         let Some(region) = self.capture.resolve("exp", client_size) else {
             self.exp_primed = false;
             self.last_exp_ocr = None;
@@ -1383,8 +1466,7 @@ impl Engine {
                 },
                 None => return,
             };
-            self.exp_parser.prime(&lines);
-            self.exp_primed = true;
+            self.process_exp_lines(&lines, true);
             return;
         }
         if !self.exp_detector.changed(&image) {
@@ -1400,26 +1482,7 @@ impl Engine {
             },
             None => return,
         };
-        let events = self.exp_parser.parse_frame(&lines);
-        let unknown = self.exp_parser.take_unknown_monsters();
-        if !unknown.is_empty() {
-            for (name, qty) in unknown {
-                log_info("domain.exp", &format!("Неизвестный монстр пропущен (нет в справочнике): {} x{}", name, qty));
-                *self.unknown_monsters.entry(name).or_insert(0) += qty;
-            }
-            self.push_stats();
-        }
-        if events.is_empty() {
-            return;
-        }
-        for event in &events {
-            self.stats.apply_kill(&event.monster, event.exp);
-            log_info(
-                "domain.stats",
-                &format!("Добыча: опыт +{} за {} ({})", event.exp, event.monster, self.stats.location),
-            );
-        }
-        self.push_stats();
+        self.process_exp_lines(&lines, false);
     }
 
     fn emit_result(&mut self, id: Option<i64>, ok: bool, data: Option<Value>, error: &str) {
@@ -1466,7 +1529,12 @@ impl Engine {
             return;
         }
         if name == "pick_regions" {
-            let result = picker::pick_regions(&mut self.capture);
+            // Режим опыта: true — 3 области (опыт = чат), false — 4 области (как раньше).
+            let exp_same_as_chat = data
+                .get("exp_same_as_chat")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let result = picker::pick_regions(&mut self.capture, exp_same_as_chat);
             match result {
                 Ok(()) => {
                     self.capture.reload();
@@ -1703,6 +1771,22 @@ mod tests {
         assert!(Engine::should_split_location("Адамант", "Столица Варлон", 600, &std::collections::HashSet::new()));
     }
     use parser::GoldEvent;
+
+    #[test]
+    fn exp_shared_chat_scheduler_uses_one_grab_for_chat_and_exp() {
+        let chat = Region::new(0, 0, 100, 50);
+        let exp = Region::new(0, 60, 100, 100);
+        // «Опыт вместе с лутом»: один снимок/OCR на чат и опыт.
+        assert!(exp_shares_chat(true, true, Some(chat), Some(chat)));
+        // Равные прямоугольники считаются общим чатом и без флага.
+        assert!(exp_shares_chat(true, false, Some(chat), Some(chat)));
+        // Отдельный чат опыта: два захвата.
+        assert!(!exp_shares_chat(true, false, Some(chat), Some(exp)));
+        // Опыт выключен или область опыта пропущена: только чат.
+        assert!(!exp_shares_chat(false, true, Some(chat), Some(chat)));
+        assert!(!exp_shares_chat(true, false, Some(chat), None));
+        assert!(!exp_shares_chat(true, true, None, None));
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
