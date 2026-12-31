@@ -838,9 +838,11 @@ impl Engine {
             // Полная очистка: неизвестные текущей сессии + события item_unknown
             // в её журнале + история и упоминания в сохранённых сессиях.
             let cleared = self.stats.clear_unknown_with_log() + self.session.clear_unknown();
+            self.unknown_monsters.clear();
             let history_cleared = self.store.clear_unknown_history().map_err(CommandError)?;
             Ok(json!({"cleared": cleared, "history_cleared": history_cleared}))
         } else {
+            self.unknown_monsters.clear();
             Ok(json!({"cleared": self.stats.clear_unknown() + self.session.clear_unknown()}))
         }
     }
@@ -877,7 +879,19 @@ impl Engine {
                 })
             })
             .collect();
-        Ok(json!({"current": current_json, "history": history}))
+        let mut out = json!({"current": current_json, "history": history});
+        if !self.unknown_monsters.is_empty() {
+            let mut monsters: Vec<(&String, &i64)> = self.unknown_monsters.iter().collect();
+            monsters.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            let list: Vec<Value> = monsters
+                .into_iter()
+                .map(|(name, qty)| json!([name, qty]))
+                .collect();
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("monsters".to_string(), json!(list));
+            }
+        }
+        Ok(out)
     }
 
     fn cmd_get_sessions(&self, data: &Value) -> Result<Value, CommandError> {

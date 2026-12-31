@@ -107,6 +107,10 @@ pub struct ExpParser {
     newest: String,
     accepted_at: HashMap<String, i64>,
     monsters: Option<MonsterBook>,
+    /// Неопознанные монстры (сырое OCR-имя → сколько раз пропущено) за сессию.
+    unknown: std::collections::BTreeMap<String, i64>,
+    /// Идёт `prime` (старые строки чата): неопознанные в сессию не пишем.
+    priming: bool,
     pub dropped: usize,
     pub duplicates: usize,
     /// Фиксированное «текущее время» для тестов (часы, минуты, секунды).
@@ -128,6 +132,8 @@ impl ExpParser {
             newest: String::new(),
             accepted_at: HashMap::new(),
             monsters: None,
+            unknown: std::collections::BTreeMap::new(),
+            priming: false,
             dropped: 0,
             duplicates: 0,
             clock_override: None,
@@ -156,19 +162,32 @@ impl ExpParser {
         self.last_time.clear();
         self.newest.clear();
         self.accepted_at.clear();
+        self.unknown.clear();
         self.dropped = 0;
         self.duplicates = 0;
+    }
+
+    /// Неопознанные монстры (сырое имя → количество), накопленные парсером.
+    pub fn unknown_monsters(&self) -> &std::collections::BTreeMap<String, i64> {
+        &self.unknown
+    }
+
+    /// Забирает накопленных неопознанных монстров (для «Неизвестных»/статистики).
+    pub fn take_unknown_monsters(&mut self) -> std::collections::BTreeMap<String, i64> {
+        std::mem::take(&mut self.unknown)
     }
 
     /// Помечает строки текущего лога как уже обработанные, не начисляя опыт.
     pub fn prime(&mut self, lines: &[String]) -> usize {
         let mut frame: HashMap<String, i64> = HashMap::new();
         let mut count = 0usize;
+        self.priming = true;
         for line in lines {
             if self.parse_line(line, &mut frame).is_some() {
                 count += 1;
             }
         }
+        self.priming = false;
         super::log_info("domain.exp", &format!("Пропущено строк лога опыта: {}", count));
         count
     }
@@ -213,9 +232,20 @@ impl ExpParser {
             return None;
         };
         // Канонизация имени по справочнику монстров — до ключа дедупа и события.
+        // Не нашли в справочнике → убийство не идёт в аналитику, имя копится в
+        // «неопознанных монстрах» (кроме prime старых строк).
         let monster = match self.monsters.as_mut() {
-            Some(book) => book.resolve(&monster),
-            None => monster,
+            Some(book) if !book.is_empty() => match book.resolve_opt(&monster) {
+                Some(canonical) => canonical,
+                None => {
+                    if !self.priming {
+                        *self.unknown.entry(monster).or_insert(0) += 1;
+                    }
+                    self.dropped += 1;
+                    return None;
+                }
+            },
+            _ => monster,
         };
         let time_str = self.keep_time(raw_time);
         let key = format!("kill|{}|{}", monster.to_lowercase(), exp);
@@ -490,12 +520,18 @@ mod tests {
             "20:39:32 Зомби воин погибает. Получено опыта: 7.",
         ]));
         let monsters: Vec<&str> = events.iter().map(|e| e.monster.as_str()).collect();
-        assert_eq!(
-            monsters,
-            vec!["Луговая Жужа", "Жук Носорог", "Кабан", "Неизвестный моб", "Зомби Воин"]
-        );
+        assert_eq!(monsters, vec!["Луговая Жужа", "Жук Носорог", "Кабан", "Зомби Воин"]);
         assert_eq!(events[2].exp, 0, "kill-only сохраняет опыт 0");
-        assert_eq!(events[3].exp, 5);
+        assert_eq!(events[3].exp, 7);
+        // Не найден в справочнике → в аналитику не попадает, копится в неопознанных.
+        assert_eq!(parser.unknown_monsters().get("Неизвестный моб"), Some(&1));
+        let taken = parser.take_unknown_monsters();
+        assert_eq!(taken.get("Неизвестный моб"), Some(&1));
+        assert!(parser.unknown_monsters().is_empty());
+        // При prime старые строки не засоряют неопознанных.
+        let mut primed = ExpParser::new().with_monsters(test_book(0.82));
+        primed.prime(&lines(&["20:39:31 Неизвестный моб погибает. Получено опыта: 5."]));
+        assert!(primed.unknown_monsters().is_empty());
     }
 
     #[test]
@@ -529,7 +565,9 @@ mod tests {
         let events = parser.parse_frame(&lines(&[
             "20:39:28 Луковая Жужа погибает. Получено опыта: 14.",
         ]));
-        assert_eq!(events[0].monster, "Луковая Жужа", "порог 0.95 не пропускает опечатку");
+        assert!(events.is_empty(), "порог 0.95 не пропускает опечатку — в аналитику не идёт");
+        assert_eq!(parser.unknown_monsters().get("Луковая Жужа"), Some(&1));
+        parser.take_unknown_monsters();
         parser.set_monster_threshold(0.82);
         assert_eq!(parser.monster_book().unwrap().threshold, 0.82);
         let events = parser.parse_frame(&lines(&[

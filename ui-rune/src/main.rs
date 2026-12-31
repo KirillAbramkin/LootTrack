@@ -1644,6 +1644,7 @@ fn demo(s: &mut State) {
         exp: 12_345,
         exp_rate: 5_100,
         kills: vec![("Кабан".to_string(), 12), ("Луговая Жужа".to_string(), 5)],
+        unknown_monsters: vec![],
         exp_enabled: true,
         exp_hud: true,
     };

@@ -303,6 +303,7 @@ fn stats_message(
     last_event: &str,
     ocr: Option<Value>,
     item_values: &std::collections::BTreeMap<String, i64>,
+    unknown_monsters: &std::collections::BTreeMap<String, i64>,
     exp_enabled: bool,
     exp_hud: bool,
 ) -> Value {
@@ -318,6 +319,12 @@ fn stats_message(
     obj.insert("manual_paused".to_string(), json!(manual_paused));
     obj.insert("last_event".to_string(), json!(last_event));
     obj.insert("item_values".to_string(), json!(item_values));
+    // Неопознанные монстры (не найдены в справочнике) — показываются в «Неизвестных».
+    let unknown_monsters: Vec<Value> = unknown_monsters
+        .iter()
+        .map(|(name, qty)| json!([name, qty]))
+        .collect();
+    obj.insert("unknown_monsters".to_string(), json!(unknown_monsters));
     obj.insert("exp_enabled".to_string(), json!(exp_enabled));
     obj.insert("exp_hud".to_string(), json!(exp_hud));
     if let Some(ocr) = ocr {
@@ -385,6 +392,9 @@ pub struct Engine {
     pub ocr: Option<OcrEngine>,
     pub parser: ChatParser,
     pub exp_parser: ExpParser,
+    /// Неопознанные монстры текущей сессии (сырое OCR-имя → сколько раз
+    /// пропущено в аналитике): показываются в «Неизвестных» для подтверждения.
+    pub unknown_monsters: std::collections::BTreeMap<String, i64>,
     pub locations: LocationBook,
     pub grabber: ScreenGrabber,
     pub window: GameWindow,
@@ -609,6 +619,8 @@ impl Engine {
         self.stats.reset();
         // Другой профиль — другой сервер: логическая сессия HUD начинается заново.
         self.session.reset();
+        self.unknown_monsters.clear();
+        self.exp_parser.take_unknown_monsters();
         // Локация не сбрасывается: дропы нового профиля до следующего скана
         // локации не должны попадать в «Неизвестно».
         if prev_location != UNKNOWN_LOCATION {
@@ -700,6 +712,7 @@ impl Engine {
             ocr,
             parser,
             exp_parser,
+            unknown_monsters: std::collections::BTreeMap::new(),
             locations,
             grabber,
             window,
@@ -766,6 +779,7 @@ impl Engine {
             &last_event,
             ocr,
             &item_values,
+            &self.unknown_monsters,
             exp_enabled,
             exp_hud,
         );
@@ -1085,6 +1099,8 @@ impl Engine {
         let character = self.stats.character.clone();
         self.stats.reset();
         self.session.reset();
+        self.unknown_monsters.clear();
+        self.exp_parser.take_unknown_monsters();
         if character != UNKNOWN_CHARACTER {
             self.stats.set_character(&character);
         }
@@ -1385,6 +1401,14 @@ impl Engine {
             None => return,
         };
         let events = self.exp_parser.parse_frame(&lines);
+        let unknown = self.exp_parser.take_unknown_monsters();
+        if !unknown.is_empty() {
+            for (name, qty) in unknown {
+                log_info("domain.exp", &format!("Неизвестный монстр пропущен (нет в справочнике): {} x{}", name, qty));
+                *self.unknown_monsters.entry(name).or_insert(0) += qty;
+            }
+            self.push_stats();
+        }
         if events.is_empty() {
             return;
         }

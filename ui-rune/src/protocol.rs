@@ -60,6 +60,8 @@ pub struct Stats {
     pub exp_rate: i64,
     /// Убитые монстры: имя → количество.
     pub kills: Vec<(String, i64)>,
+    /// Неопознанные монстры (нет в справочнике): сырое имя → количество.
+    pub unknown_monsters: Vec<(String, i64)>,
     /// Включён ли учёт опыта/убийств (настройка `engine.exp_enabled`).
     /// Старые движки поле не присылают → false.
     pub exp_enabled: bool,
@@ -123,6 +125,23 @@ fn pairs(v: &Value, key: &str) -> Vec<(String, i64)> {
         .map(|obj| {
             obj.iter()
                 .map(|(k, val)| (k.clone(), val.as_i64().unwrap_or(0)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Список пар `[["имя", количество], ...]` (`unknown_monsters`).
+fn pair_list(v: &Value, key: &str) -> Vec<(String, i64)> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    let a = entry.as_array()?;
+                    let name = a.first()?.as_str()?.to_string();
+                    let qty = a.get(1).and_then(Value::as_i64).unwrap_or(0);
+                    Some((name, qty))
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -192,6 +211,7 @@ pub fn parse(line: &str) -> Option<Message> {
                 exp: int(&value, "exp"),
                 exp_rate: int(&value, "exp_per_hour"),
                 kills: pairs(&value, "kills"),
+                unknown_monsters: pair_list(&value, "unknown_monsters"),
                 exp_enabled,
                 exp_hud,
             }))

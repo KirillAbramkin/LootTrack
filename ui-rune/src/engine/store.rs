@@ -3877,19 +3877,26 @@ impl MonsterBook {
 
     /// Каноническое имя из справочника или сырое имя, если совпадения нет.
     pub fn resolve(&mut self, raw_name: &str) -> String {
+        self.resolve_opt(raw_name).unwrap_or_else(|| raw_name.to_string())
+    }
+
+    /// Каноническое имя из справочника; `None`, если монстр в справочнике
+    /// не найден (тогда убийство не попадает в аналитику, а имя идёт в
+    /// «неопознанные монстры»).
+    pub fn resolve_opt(&mut self, raw_name: &str) -> Option<String> {
         let key = normalize(raw_name);
         if key.is_empty() || self.norm_keys.is_empty() {
-            return raw_name.to_string();
+            return None;
         }
         if let Some(canonical) = self.index.get(&key) {
-            return canonical.clone();
+            return Some(canonical.clone());
         }
         if let Some(cached) = self.cache.get(&key) {
-            return cached.clone().unwrap_or_else(|| raw_name.to_string());
+            return cached.clone();
         }
         let found = self.fuzzy(&key);
         self.cache.insert(key, found.clone());
-        found.unwrap_or_else(|| raw_name.to_string())
+        found
     }
 
     fn fuzzy(&self, key: &str) -> Option<String> {

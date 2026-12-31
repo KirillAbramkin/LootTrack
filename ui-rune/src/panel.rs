@@ -1974,6 +1974,35 @@ fn unknown_view(s: &State) -> El {
     if s.stats.unknown_map.is_empty() {
         left = left.child(empty_state("Текущих неизвестных нет — все трофеи распознаны"));
     }
+    if !s.stats.unknown_monsters.is_empty() {
+        // Монстры, которых не нашли в справочнике: в аналитику не попадают,
+        // показываются здесь для подтверждения/исправления.
+        left = left.child(section_title("НЕОПОЗНАННЫЕ МОНСТРЫ"));
+        left = left.child(
+            text("Не найдены в справочнике монстров — пропущены в аналитике. Проверь написание или подтверди вид.")
+                .font(SECTION)
+                .color(DIM)
+                .wrap(),
+        );
+        for (name, qty) in &s.stats.unknown_monsters {
+            left = left.child(
+                row()
+                    .key(format!("unknown-monster-row-{name}"))
+                    .w_full()
+                    .gap(10.0)
+                    .padding(8.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(CARD)
+                    .child(text(format!("{name} ×{qty}")).font(BODY).color(TEXT).grow(1.0))
+                    .child(
+                        text("не в справочнике")
+                            .font(SECTION)
+                            .color(WARN),
+                    ),
+            );
+        }
+    }
     for (name, qty) in &s.stats.unknown_map {
         let name_pick = name.clone();
         let name_del = name.clone();

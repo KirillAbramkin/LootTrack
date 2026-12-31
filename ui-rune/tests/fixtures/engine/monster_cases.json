@@ -285,19 +285,9 @@
               "time": "20:39:30"
             },
             {
-              "monster": "Неизвестный моб",
-              "exp": 5,
-              "time": "20:39:31"
-            },
-            {
               "monster": "Зомби Воин",
               "exp": 7,
               "time": "20:39:32"
-            },
-            {
-              "monster": "Ужь",
-              "exp": 3,
-              "time": "20:39:33"
             },
             {
               "monster": "Уж",
@@ -305,7 +295,7 @@
               "time": "20:39:34"
             }
           ],
-          "dropped": 0,
+          "dropped": 2,
           "duplicates": 0
         }
       ]
@@ -412,14 +402,8 @@
       ],
       "expected": [
         {
-          "events": [
-            {
-              "monster": "Луковая Жужа",
-              "exp": 14,
-              "time": "20:39:28"
-            }
-          ],
-          "dropped": 0,
+          "events": [],
+          "dropped": 1,
           "duplicates": 0
         },
         {
@@ -433,7 +417,7 @@
               "time": "20:39:29"
             }
           ],
-          "dropped": 0,
+          "dropped": 1,
           "duplicates": 0
         }
       ]
